@@ -1,0 +1,33 @@
+# ---------- 密钥（绝不能提交） ----------
+.env
+.env.local
+.env.*.local
+
+# ---------- Python ----------
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+
+# ---------- 前端 ----------
+node_modules/
+dist/
+.vite/
+
+# ---------- 数据（隐私对话 / 向量库 / PG 数据卷 / 备份 / 导出 / 日志） ----------
+data/
+logs/
+exports/
+backups/
+*.dump
+*.sql.gz
+
+# ---------- 编辑器 / 系统 ----------
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
