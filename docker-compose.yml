@@ -1,0 +1,96 @@
+# Memory Bank 基础设施：Milvus v2.6.27 三件套 + PostgreSQL 16
+#
+# 基于官方 v2.6.27 standalone compose 改造：
+#   https://github.com/milvus-io/milvus/releases/download/v2.6.27/milvus-standalone-docker-compose.yml
+# 改造点（方案 §2 Docker 命名规范 / 风险 26–29、33–34）：
+#   - compose 项目名 memory-bank（`docker compose down` 只影响本项目）
+#   - 容器名全部 mb- 前缀，不与已有 sf-* / cm-* 冲突
+#   - 网络 mb-net，与已有网络隔离
+#   - 数据卷 bind mount 到 ./data/{etcd,minio,milvus,postgres}（即 E:\Memory_Bank\data\...）
+#   - 端口：Milvus 19530；PostgreSQL 127.0.0.1:55432 -> 5432；9091 不映射到主机
+#   - 内存限制：Milvus 4g / PostgreSQL 1g / etcd 512m / minio 512m
+#   - 镜像全部精确 pin，禁止 latest
+
+name: memory-bank
+
+services:
+  etcd:
+    container_name: mb-milvus-etcd
+    image: quay.io/coreos/etcd:v3.5.25
+    mem_limit: 512m
+    environment:
+      - ETCD_AUTO_COMPACTION_MODE=revision
+      - ETCD_AUTO_COMPACTION_RETENTION=1000
+      - ETCD_QUOTA_BACKEND_BYTES=4294967296
+      - ETCD_SNAPSHOT_COUNT=50000
+    volumes:
+      - ./data/etcd:/etcd
+    command: etcd -advertise-client-urls=http://etcd:2379 -listen-client-urls http://0.0.0.0:2379 --data-dir /etcd
+    healthcheck:
+      test: ["CMD", "etcdctl", "endpoint", "health"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+
+  minio:
+    container_name: mb-milvus-minio
+    image: milvusdb/minio:RELEASE.2024-12-18T13-15-44Z
+    mem_limit: 512m
+    environment:
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+    volumes:
+      - ./data/minio:/minio_data
+    command: minio server /minio_data --console-address ":9001"
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+
+  standalone:
+    container_name: mb-milvus
+    image: milvusdb/milvus:v2.6.27
+    command: ["milvus", "run", "standalone"]
+    security_opt:
+      - seccomp:unconfined
+    mem_limit: 4g
+    environment:
+      ETCD_ENDPOINTS: etcd:2379
+      MINIO_ADDRESS: minio:9000
+      MQ_TYPE: woodpecker
+    volumes:
+      - ./data/milvus:/var/lib/milvus
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9091/healthz"]
+      interval: 30s
+      start_period: 90s
+      timeout: 20s
+      retries: 3
+    ports:
+      - "19530:19530"
+    depends_on:
+      - "etcd"
+      - "minio"
+
+  postgres:
+    container_name: mb-postgres
+    image: postgres:16.16
+    mem_limit: 1g
+    environment:
+      POSTGRES_USER: memory_bank
+      POSTGRES_PASSWORD: memory_bank
+      POSTGRES_DB: memory_bank
+    ports:
+      - "127.0.0.1:55432:5432"
+    volumes:
+      - ./data/postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U memory_bank -d memory_bank"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+networks:
+  default:
+    name: mb-net
