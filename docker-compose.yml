@@ -7,9 +7,11 @@
 #   - 容器名全部 mb- 前缀，不与已有 sf-* / cm-* 冲突
 #   - 网络 mb-net，与已有网络隔离
 #   - 数据卷 bind mount 到 ./data/{etcd,minio,milvus,postgres}（即 E:\Memory_Bank\data\...）
-#   - 端口：Milvus 19530；PostgreSQL 127.0.0.1:55432 -> 5432；9091 不映射到主机
+#   - 端口：Milvus 127.0.0.1:19530；PostgreSQL 127.0.0.1:55432 -> 5432；9091 不映射到主机
 #   - 内存限制：Milvus 4g / PostgreSQL 1g / etcd 512m / minio 512m
 #   - 镜像全部精确 pin，禁止 latest
+#   - 四个服务 restart: unless-stopped（Docker Desktop 重启后自动恢复）
+#   - POSTGRES_PASSWORD 从 .env 注入，未设置则 `docker compose up` 直接报错
 
 name: memory-bank
 
@@ -17,6 +19,7 @@ services:
   etcd:
     container_name: mb-milvus-etcd
     image: quay.io/coreos/etcd:v3.5.25
+    restart: unless-stopped
     mem_limit: 512m
     environment:
       - ETCD_AUTO_COMPACTION_MODE=revision
@@ -35,6 +38,7 @@ services:
   minio:
     container_name: mb-milvus-minio
     image: milvusdb/minio:RELEASE.2024-12-18T13-15-44Z
+    restart: unless-stopped
     mem_limit: 512m
     environment:
       MINIO_ACCESS_KEY: minioadmin
@@ -51,6 +55,7 @@ services:
   standalone:
     container_name: mb-milvus
     image: milvusdb/milvus:v2.6.27
+    restart: unless-stopped
     command: ["milvus", "run", "standalone"]
     security_opt:
       - seccomp:unconfined
@@ -68,7 +73,7 @@ services:
       timeout: 20s
       retries: 3
     ports:
-      - "19530:19530"
+      - "127.0.0.1:19530:19530"
     depends_on:
       - "etcd"
       - "minio"
@@ -76,10 +81,11 @@ services:
   postgres:
     container_name: mb-postgres
     image: postgres:16.16
+    restart: unless-stopped
     mem_limit: 1g
     environment:
       POSTGRES_USER: memory_bank
-      POSTGRES_PASSWORD: memory_bank
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
       POSTGRES_DB: memory_bank
     ports:
       - "127.0.0.1:55432:5432"
