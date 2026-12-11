@@ -1,7 +1,16 @@
 # Spike 结果归档
 
 > 唯一事实源：`搭建方案.md` v1.7（已冻结）。本文件只记录 §A 前置实验与任务卡验收的**实际输出**，不改设计。
-> 由执行该实验的任务卡写入；S1、S4–S7 由对应任务卡写入，T1.10 汇总归档。
+> 由执行该实验的任务卡写入，T1.10 汇总归档；S6、S7 由后续任务卡写入。
+
+## §S1 Milvus tag 存在性（T1.3 执行，T1.10 复验）
+
+- 原始执行在 T1.3；本次接手于 T1.5，未掌握当时输出，T1.10 复验如下
+- 复验（Docker Hub）：`docker manifest inspect milvusdb/milvus:v2.6.27` → **失败**，`registry-1.docker.io` 连接超时，本机无法直连 Docker Hub
+- 复验（镜像源）：`docker manifest inspect docker.m.daocloud.io/milvusdb/milvus:v2.6.27` → 退出码 0，输出含 `"mediaType": "application/vnd.docker.distribution.manifest.list.v2+json"`（amd64/linux）
+- 本地佐证：镜像 `milvusdb/milvus:v2.6.27` 存在（RepoDigests `sha256:396499822afd…`，created 2026-11-06），`mb-milvus` 容器由它运行
+
+**结论**：tag 存在性成立（经镜像源 registry 验证）。严格按任务卡对 Docker Hub 的校验在本机网络下无法完成——本机拉镜像走 `docker.m.daocloud.io`。若要按原口径归档，需在可直连 Docker Hub 的网络下重跑。
 
 ## §S2 订单号两种写法 hit@1（T1.6）
 
@@ -138,3 +147,25 @@
 - 根因：psycopg-pool 默认 `reset=None`，`putconn` 只在连接处于未结事务时回滚，不重置会话；session 级 advisory lock 跟着连接走，回滚不影响它。
 - 因此 worker 必须按 §5.6 用**专属长连接**持锁：`acquire_worker_lock` 取连接后不放回池，`release_worker_lock` 解锁并关闭连接。"借一条用完还回池"在本环境实测就是锁泄漏。
 - 测量方法说明：同一条连接上重复 `pg_try_advisory_lock` 会返回 True（session 级锁可重入），所以必须在**另一条连接**上测，否则会误判成"锁失效"。探针结束时对池内全部连接执行 `pg_advisory_unlock_all()`，不留泄漏锁。
+
+## Step 1 各卡验收输出（T1.10 收口复验）
+
+复验时间 2026-12-11，工作目录按任务卡（`uv` / `python` / `alembic` 在 `backend`，`docker` / `git` 在仓库根）。下表命令退出码均为 0。
+
+| 任务 | 验收命令 | 关键实际输出 |
+|---|---|---|
+| T1.1 | `git check-ignore -v .env; git log --oneline -1` | `.gitignore:2:.env	.env` |
+| T1.2 | `uv sync --frozen; uv run python -c "from app.config import get_settings; print(get_settings().embedding_dim)"` | `1024` |
+| T1.3 | `docker compose up -d; docker ps --filter "name=mb-" --format "{{.Names}} {{.Status}}"` | 恰好 4 行：`mb-milvus` / `mb-milvus-etcd` / `mb-milvus-minio` / `mb-postgres`，全部 `Up (healthy)` |
+| T1.4 | `uv run alembic upgrade head; uv run alembic downgrade -1; uv run alembic upgrade head; uv run alembic current` | 三条退出码 0；`0001 (head)` |
+| T1.5 | `uv run python scripts/init_milvus.py` | 10 个字段齐全；`dense` metric_type=COSINE；两个 sparse metric_type=BM25；两个 BM25 Function |
+| T1.6 | `uv run python scripts/smoke_bm25.py` | 断言全部通过 |
+| T1.7 | `uv run python scripts/smoke_test.py --probe deepseek` | JSON 解析成功、`reasoning_tokens=0`、`finish_reason=stop`、`before_user`=200 / `first`=400 |
+| T1.8 | `uv run python scripts/smoke_test.py --probe embedding` | `dim=1024`；11 行切成 2 批（10 + 1）；两批均 1024 维 |
+| T1.9 | `uv run python scripts/smoke_test.py --probe pg` | `PostgreSQL 16.16`；首次取锁 True；还池后另一条连接取锁 False |
+
+**环境核对**
+
+- `.env` 未被追踪：`git check-ignore -v .env` 命中 `.gitignore:2`
+- `sf-*` / `cm-*`：**11 个**容器，全部 `Up`，名称与本次会话内基线一致（`cm-gitea` / `cm-postgres` / `cm-qdrant` / `sf-act-runner` / `sf-gitea` / `sf-litellm` / `sf-ollama` / `sf-portal` / `sf-postgres` / `sf-qdrant` / `sf-redis`）；`mb-*` 4 个；本项目只动过 `mb-postgres`
+- 说明：T1.3 的原始 S1 输出与 sf/cm 基线我未掌握（接手于 T1.5），上表的 sf/cm 一致性是相对**本次会话内**的快照
