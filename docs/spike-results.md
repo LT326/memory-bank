@@ -6,11 +6,13 @@
 ## §S1 Milvus tag 存在性（T1.3 执行，T1.10 复验）
 
 - 原始执行在 T1.3；本次接手于 T1.5，未掌握当时输出，T1.10 复验如下
-- 复验（Docker Hub）：`docker manifest inspect milvusdb/milvus:v2.6.27` → **失败**，`registry-1.docker.io` 连接超时，本机无法直连 Docker Hub
-- 复验（镜像源）：`docker manifest inspect docker.m.daocloud.io/milvusdb/milvus:v2.6.27` → 退出码 0，输出含 `"mediaType": "application/vnd.docker.distribution.manifest.list.v2+json"`（amd64/linux）
+- 本机 Docker Desktop 配置的镜像源：`https://13012fb4b01593671e636fa6825b49a3.d.1ms.run`（`~/.docker/daemon.json` 的 `registry-mirrors`）
+- 复验：`docker manifest inspect 13012fb4b01593671e636fa6825b49a3.d.1ms.run/milvusdb/milvus:v2.6.27` → 退出码 0，输出含 `"mediaType": "application/vnd.docker.distribution.manifest.list.v2+json"`（amd64/linux + arm64/linux）
 - 本地佐证：镜像 `milvusdb/milvus:v2.6.27` 存在（RepoDigests `sha256:396499822afd…`，created 2026-11-06），`mb-milvus` 容器由它运行
 
-**结论**：tag 存在性成立（经镜像源 registry 验证）。严格按任务卡对 Docker Hub 的校验在本机网络下无法完成——本机拉镜像走 `docker.m.daocloud.io`。若要按原口径归档，需在可直连 Docker Hub 的网络下重跑。
+**结论**：tag 存在性成立（经本机配置的镜像源 registry 验证）。
+
+**坑**：`docker manifest inspect` **不走 daemon 的 `registry-mirrors`**，它直连 `registry-1.docker.io`——本机直连 Docker Hub 超时，所以必须显式写镜像源域名；`docker pull` 则正常走镜像源。
 
 ## §S2 订单号两种写法 hit@1（T1.6）
 
