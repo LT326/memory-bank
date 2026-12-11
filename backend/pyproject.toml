@@ -14,8 +14,8 @@ dependencies = [
     "openai==3.66.0",
     # 向量库：锁 2.6 线，与 Milvus v2.6.27 服务端同线（方案 §2、风险 28）
     "pymilvus==2.6.18",
-    # 结构化存储：psycopg3 异步驱动（方案 §2、风险 11）
-    "psycopg[binary]==3.3.10",
+    # 结构化存储：psycopg3 异步驱动 + 连接池（方案 §2、风险 11、§5.6 AsyncConnectionPool）
+    "psycopg[binary,pool]==3.3.10",
     # schema 迁移（方案 §2、风险 24）
     "alembic==1.20.1",
 ]

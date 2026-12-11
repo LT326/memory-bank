@@ -114,3 +114,27 @@
 - 断言"`reasoning_tokens == 0`"**通过**，但**不能按字面写 `== 0`**：关闭思考时 API 省略整个 `completion_tokens_details` 对象，直接取属性得到 `None`。判定规则必须是"缺省或 0"。
 - 对照组证明检测器不是空转：漏关思考时该对象出现且 `reasoning_tokens > 0`。
 - 与方案 §6.2 第 1 条的表述（"官方字段，已核"）有出入，已登记为 `docs/开发文档.md` §C V19。
+
+## §T1.9 连接还池后再次取锁（T1.9）
+
+- 环境：PostgreSQL 16.16（`mb-postgres`，主机端口 15432）、psycopg 3.3.10 + psycopg-pool 3.3.4
+- 命令（工作目录 `backend`）：`uv run python scripts/smoke_test.py --probe pg`
+
+**实际输出**
+
+| 步骤 | 结果 |
+|---|---|
+| `SELECT version()` | `PostgreSQL 16.16 (Debian 16.16-1.pgdg13+1) on x86_64-pc-linux-gnu` |
+| `acquire_worker_lock` | 成功（`pg_try_advisory_lock` 返回 True） |
+| 持锁期间**另一条连接**取锁 | False（独占成立） |
+| `release_worker_lock` 之后再次取锁 | True（锁已释放） |
+| 首次 `pg_try_advisory_lock`（反模式起点） | True |
+| 同一条连接重复取锁 | True（session 级锁可重入） |
+| **持锁连接还池后，另一条连接取锁** | **False** |
+
+**结论**
+
+- "连接还池后再次取锁"的实际返回值是 **False**：锁没有释放，仍被池里那条空闲连接持有——即方案 §5.6 警告的**锁泄漏**（不是锁失效）。
+- 根因：psycopg-pool 默认 `reset=None`，`putconn` 只在连接处于未结事务时回滚，不重置会话；session 级 advisory lock 跟着连接走，回滚不影响它。
+- 因此 worker 必须按 §5.6 用**专属长连接**持锁：`acquire_worker_lock` 取连接后不放回池，`release_worker_lock` 解锁并关闭连接。"借一条用完还回池"在本环境实测就是锁泄漏。
+- 测量方法说明：同一条连接上重复 `pg_try_advisory_lock` 会返回 True（session 级锁可重入），所以必须在**另一条连接**上测，否则会误判成"锁失效"。探针结束时对池内全部连接执行 `pg_advisory_unlock_all()`，不留泄漏锁。

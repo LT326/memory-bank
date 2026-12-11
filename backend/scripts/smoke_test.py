@@ -1,8 +1,9 @@
-"""外部依赖探针（方案 §6.2 / §5.7）。
+"""外部依赖探针（方案 §6.2 / §5.7 / §5.6）。
 
 验收命令（工作目录 backend）：
   uv run python scripts/smoke_test.py --probe deepseek
   uv run python scripts/smoke_test.py --probe embedding
+  uv run python scripts/smoke_test.py --probe pg
 任一断言失败 → 退出码 1，实际输出记入 `docs/spike-results.md` 对应节。
 """
 
@@ -11,14 +12,18 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import selectors
 import sys
 from datetime import date
 from typing import Any, cast
 
 import openai
+from psycopg import AsyncConnection
+from psycopg_pool import AsyncConnectionPool
 
 from app.clients import make_dashscope_client, make_deepseek_client
 from app.config import get_settings
+from app.db import acquire_worker_lock, get_pool, release_worker_lock
 
 WEEKDAYS = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
 
@@ -46,6 +51,9 @@ EMBED_SAMPLE_LINES = [
     "上周去了趟杭州，西湖人很多",
     "我习惯每天早上六点半起床",
 ]
+
+# 探针专用 advisory lock key，避开业务键
+PG_LOCK_KEY = 20261211
 
 
 def _reasoning_tokens(usage: Any) -> tuple[int, bool]:
@@ -238,14 +246,101 @@ async def probe_embedding() -> int:
     return 0
 
 
-PROBES = {"deepseek": probe_deepseek, "embedding": probe_embedding}
+async def _try_lock(conn: AsyncConnection, key: int) -> bool:
+    async with conn.cursor() as cur:
+        await cur.execute("SELECT pg_try_advisory_lock(%s)", (key,))
+        row = await cur.fetchone()
+    return bool(row and row[0])
+
+
+async def _unlock_all(conn: AsyncConnection) -> None:
+    async with conn.cursor() as cur:
+        await cur.execute("SELECT pg_advisory_unlock_all()")
+
+
+async def _drain_and_unlock(pool: AsyncConnectionPool, size: int) -> int:
+    """借出池里全部连接并逐条 unlock_all，避免探针留下泄漏的 session 级锁。"""
+    conns = [await pool.getconn() for _ in range(size)]
+    for conn in conns:
+        await _unlock_all(conn)
+    for conn in conns:
+        await pool.putconn(conn)
+    return len(conns)
+
+
+async def probe_pg() -> int:
+    cfg = get_settings()
+    pool = await get_pool()
+    failures: list[str] = []
+
+    print("=== 连接与版本 ===")
+    conn = await pool.getconn()
+    async with conn.cursor() as cur:
+        await cur.execute("SELECT version()")
+        row = await cur.fetchone()
+    version = row[0] if row else ""
+    await pool.putconn(conn)
+    print(f"  version = {version}")
+    if "PostgreSQL 16" not in version:
+        failures.append(f"version 不含 PostgreSQL 16：{version}")
+
+    print("\n=== worker 独占锁（db.py 生产路径） ===")
+    worker_conn = await acquire_worker_lock(PG_LOCK_KEY)
+    print("  acquire_worker_lock = 成功（pg_try_advisory_lock 返回 True）")
+    other = await pool.getconn()
+    other_locked = await _try_lock(other, PG_LOCK_KEY)
+    await pool.putconn(other)
+    print(f"  持锁期间另一条连接取锁 = {other_locked}（期望 False）")
+    if other_locked:
+        failures.append("worker 持锁期间另一条连接也拿到了锁")
+    await release_worker_lock(worker_conn)
+    print("  release_worker_lock = 已解锁并关闭连接")
+    verify = await pool.getconn()
+    reacquired = await _try_lock(verify, PG_LOCK_KEY)
+    await _unlock_all(verify)
+    await pool.putconn(verify)
+    print(f"  释放后再次取锁 = {reacquired}（期望 True）")
+    if not reacquired:
+        failures.append("release_worker_lock 之后锁仍被占用")
+
+    print("\n=== 反模式实测：持锁连接还池后再取锁 ===")
+    holder = await pool.getconn()
+    observer = await pool.getconn()
+    first = await _try_lock(holder, PG_LOCK_KEY)
+    print(f"  首次 pg_try_advisory_lock = {first}")
+    if not first:
+        failures.append("首次 pg_try_advisory_lock 未返回 True")
+    reentrant = await _try_lock(holder, PG_LOCK_KEY)
+    print(f"  同一条连接重复取锁 = {reentrant}（session 级锁可重入）")
+    await pool.putconn(holder)
+    again = await _try_lock(observer, PG_LOCK_KEY)
+    print(f"  还池后另一条连接取锁 = {again}")
+    await _unlock_all(observer)
+    await pool.putconn(observer)
+    drained = await _drain_and_unlock(pool, cfg.pg_pool_max)
+    print(f"  cleanup：已对 {drained} 条池连接执行 pg_advisory_unlock_all")
+
+    print("\n=== 断言结果 ===")
+    if failures:
+        for failure in failures:
+            print(f"  FAIL {failure}")
+        return 1
+    print("  全部通过")
+    return 0
+
+
+PROBES = {"deepseek": probe_deepseek, "embedding": probe_embedding, "pg": probe_pg}
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="外部依赖探针")
     parser.add_argument("--probe", required=True, choices=sorted(PROBES))
     args = parser.parse_args()
-    return asyncio.run(PROBES[args.probe]())
+    # psycopg3 异步不能在 Windows 默认的 ProactorEventLoop 上跑，必须用 SelectorEventLoop
+    return asyncio.run(
+        PROBES[args.probe](),
+        loop_factory=lambda: asyncio.SelectorEventLoop(selectors.SelectSelector()),
+    )
 
 
 if __name__ == "__main__":
