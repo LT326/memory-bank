@@ -78,3 +78,39 @@
 - `standard` **不把中文切成单字**，而是把一串连续 CJK 当作一个 token。因此中文查询在 `sparse_raw` 上只有在整串与文档某段 CJK 完全一致时才命中（措辞不同即 0 命中），不会给每个候选发保底分——§5.3"常开第三路是安全的"论证成立，**退回方案（触发式兜底）不需要启用**。
 - 代价是 `sparse_raw` 对中文近乎"整串精确匹配"，第三路召回对中文基本只贡献标识符与英文；主要中文召回靠 `sparse`（jieba）。
 - 附带实测：冷门英文游戏名 `Balatro` / `balatro` 在 `sparse_raw` 上 top-1 均命中目标样本（Lowercase 过滤生效）。
+
+## §S4 `latest_reminder` 位置（T1.7）
+
+- 环境：`deepseek-flash`、Base URL `https://api.deepseek.com`
+- 命令（工作目录 `backend`）：`uv run python scripts/smoke_test.py --probe deepseek`
+- 消息列表：`system(人设) / user(历史) / assistant(历史) / latest_reminder / user(本轮)`；对照把 `latest_reminder` 挪到索引 0
+
+**实际输出**
+
+| 位置 | HTTP 状态码 |
+|---|---|
+| 紧挨本轮 user 消息之前（方案 §5.7 顺序 7.5） | **200** |
+| 消息列表最前（v1.4 的错法） | **400** |
+
+**结论**：§5.7 的 7.5 位置正确，"放最前返回 400"实测成立。`latest_reminder` 是 DeepSeek 扩展的非标准 role，OpenAI SDK 类型里没有，脚本用 `cast` 传入，未塞回 `system`。
+
+## §S5 `reasoning_tokens == 0`（T1.7）
+
+**实际输出**（非思考辅助调用：`temperature=0`、`max_tokens=1024`、`response_format=json_object`、`extra_body={"thinking": {"type": "disabled"}}`）
+
+- `content` 非空白、JSON 解析成功（`{"queries": [...]}`，3 条检索式），`attempts = 1`（未触发空 content 重试）
+- `finish_reason = stop`
+- `usage`：`prompt=69`、`completion=35`、`prompt_cache_hit_tokens=0`、`prompt_cache_miss_tokens=69`（本次调用在高峰时段：北京时间工作日 14:00–18:00）
+- `usage.completion_tokens_details` = **null**（整个对象缺省）→ `reasoning_tokens` 按缺省计 0
+- `message` 无 `reasoning_content` 字段
+
+**对照（开思考，同参数只改 `thinking.type=enabled`）**
+
+- `usage.completion_tokens_details.reasoning_tokens = 14`
+- `message.reasoning_content` 有内容（`'We need answer only JSON ...'`）
+
+**结论**
+
+- 断言"`reasoning_tokens == 0`"**通过**，但**不能按字面写 `== 0`**：关闭思考时 API 省略整个 `completion_tokens_details` 对象，直接取属性得到 `None`。判定规则必须是"缺省或 0"。
+- 对照组证明检测器不是空转：漏关思考时该对象出现且 `reasoning_tokens > 0`。
+- 与方案 §6.2 第 1 条的表述（"官方字段，已核"）有出入，已登记为 `docs/开发文档.md` §C V19。
