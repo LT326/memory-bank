@@ -13,6 +13,7 @@ from pymilvus import MilvusClient
 
 from app.clients import make_milvus_client
 from app.config import get_settings
+from app.text_norm import build_text_raw
 
 # 冒烟专用主键段：避开 PostgreSQL 的 chunk / fact id，脚本收尾按 pk 删除时不会误删真实数据
 SMOKE_PK_BASE = 9_000_000_001
@@ -53,7 +54,7 @@ def _dense_vector(dim: int) -> list[float]:
 
 
 def insert_samples(client: MilvusClient) -> list[int]:
-    """按 §5.3 写入样本，一律 upsert；text_raw 与 text 同内容，仅 analyzer 不同。"""
+    """按 §5.3 写入样本，一律 upsert；text_raw 走 §S2 裁决的写入规则。"""
     cfg = get_settings()
     rows = []
     for index, sample in enumerate(SAMPLES):
@@ -62,7 +63,7 @@ def insert_samples(client: MilvusClient) -> list[int]:
                 "pk": SMOKE_PK_BASE + index,
                 "kind": "chunk",
                 "text": sample["text"],
-                "text_raw": sample["text"],
+                "text_raw": build_text_raw(sample["text"]),
                 "dense": _dense_vector(cfg.embedding_dim),
                 "session_id": 1,
                 "turn_id": index + 1,
