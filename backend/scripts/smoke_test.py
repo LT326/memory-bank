@@ -1,6 +1,8 @@
 """外部依赖探针（方案 §6.2 / §5.7）。
 
-验收命令（工作目录 backend）：`uv run python scripts/smoke_test.py --probe deepseek`
+验收命令（工作目录 backend）：
+  uv run python scripts/smoke_test.py --probe deepseek
+  uv run python scripts/smoke_test.py --probe embedding
 任一断言失败 → 退出码 1，实际输出记入 `docs/spike-results.md` 对应节。
 """
 
@@ -15,7 +17,7 @@ from typing import Any, cast
 
 import openai
 
-from app.clients import make_deepseek_client
+from app.clients import make_dashscope_client, make_deepseek_client
 from app.config import get_settings
 
 WEEKDAYS = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
@@ -29,6 +31,21 @@ AUX_PROMPT = (
 
 # §6.2.4：content 只剩空格时必须重试，不能当成功
 MAX_ATTEMPTS = 3
+
+# 11 行样本：验证 10 行分片（10 + 1）
+EMBED_SAMPLE_LINES = [
+    "我昨天在京东买了一个机械键盘，手感很好",
+    "我的订单号是 SKU-20261208-A7，麻烦帮我查一下物流",
+    "我最近在玩 Balatro，真的很上头",
+    "今天中午吃的牛肉面有点咸",
+    "我妹妹在武汉读大学",
+    "我对花生过敏，千万别放",
+    "我最喜欢的电影是星际穿越",
+    "下周三下午三点有季度评审会",
+    "我养了一只叫团子的橘猫",
+    "上周去了趟杭州，西湖人很多",
+    "我习惯每天早上六点半起床",
+]
 
 
 def _reasoning_tokens(usage: Any) -> tuple[int, bool]:
@@ -165,7 +182,63 @@ async def probe_deepseek() -> int:
     return 0
 
 
-PROBES = {"deepseek": probe_deepseek}
+def chunk_texts(texts: list[str], size: int = 10) -> list[list[str]]:
+    """按百炼单次上限分片（§6.2 百炼第 2 条：单次最多 10 行）。"""
+    return [texts[start : start + size] for start in range(0, len(texts), size)]
+
+
+async def embed(texts: list[str]) -> list[list[float]]:
+    """向量化一批文本，维度显式跟随 `EMBEDDING_DIM`（风险 6：写入与查询必须同维度）。"""
+    cfg = get_settings()
+    client = make_dashscope_client(cfg)
+    response = await client.embeddings.create(
+        model=cfg.embedding_model,
+        input=texts,
+        dimensions=cfg.embedding_dim,
+    )
+    ordered = sorted(response.data, key=lambda item: item.index)
+    if len(ordered) != len(texts):
+        raise ValueError(f"返回 {len(ordered)} 条向量，输入 {len(texts)} 行")
+    return [item.embedding for item in ordered]
+
+
+async def probe_embedding() -> int:
+    cfg = get_settings()
+    failures: list[str] = []
+
+    print("=== 单条 embedding ===")
+    vectors = await embed([EMBED_SAMPLE_LINES[0]])
+    dim = len(vectors[0])
+    print(f"  dim={dim}")
+    if dim != cfg.embedding_dim:
+        failures.append(f"单条维度 {dim} != {cfg.embedding_dim}")
+
+    print("\n=== 11 行按 10 行分片 ===")
+    batches = chunk_texts(EMBED_SAMPLE_LINES, size=cfg.embedding_batch_size)
+    print(f"  批数={len(batches)} 各批行数={[len(batch) for batch in batches]}")
+    if [len(batch) for batch in batches] != [10, 1]:
+        failures.append(f"分片结果 {[len(b) for b in batches]}，期望 [10, 1]")
+
+    print("\n=== 逐批请求 ===")
+    for index, batch in enumerate(batches, start=1):
+        batch_vectors = await embed(batch)
+        dims = {len(vector) for vector in batch_vectors}
+        print(f"  批 {index}: 行数={len(batch)} 返回={len(batch_vectors)} dims={sorted(dims)}")
+        if len(batch_vectors) != len(batch):
+            failures.append(f"批 {index} 返回 {len(batch_vectors)} 条，输入 {len(batch)} 行")
+        if dims != {cfg.embedding_dim}:
+            failures.append(f"批 {index} 维度 {sorted(dims)}，期望全为 {cfg.embedding_dim}")
+
+    print("\n=== 断言结果 ===")
+    if failures:
+        for failure in failures:
+            print(f"  FAIL {failure}")
+        return 1
+    print("  全部通过")
+    return 0
+
+
+PROBES = {"deepseek": probe_deepseek, "embedding": probe_embedding}
 
 
 def main() -> int:
