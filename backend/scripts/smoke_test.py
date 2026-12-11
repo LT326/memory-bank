@@ -12,7 +12,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import selectors
 import sys
 from datetime import date
 from typing import Any, cast
@@ -24,6 +23,7 @@ from psycopg_pool import AsyncConnectionPool
 from app.clients import make_dashscope_client, make_deepseek_client
 from app.config import get_settings
 from app.db import acquire_worker_lock, get_pool, release_worker_lock
+from app.event_loop import use_selector_event_loop
 
 WEEKDAYS = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
 
@@ -336,11 +336,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="外部依赖探针")
     parser.add_argument("--probe", required=True, choices=sorted(PROBES))
     args = parser.parse_args()
-    # psycopg3 异步不能在 Windows 默认的 ProactorEventLoop 上跑，必须用 SelectorEventLoop
-    return asyncio.run(
-        PROBES[args.probe](),
-        loop_factory=lambda: asyncio.SelectorEventLoop(selectors.SelectSelector()),
-    )
+    use_selector_event_loop()
+    return asyncio.run(PROBES[args.probe]())
 
 
 if __name__ == "__main__":
