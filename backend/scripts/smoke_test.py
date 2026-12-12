@@ -481,11 +481,144 @@ async def probe_schema() -> int:
     return 0
 
 
+async def probe_facts() -> int:
+    pool = await get_pool()
+    conn = await pool.getconn()
+    failures: list[str] = []
+    session_id: int | None = None
+    probe_object = "probe-object"
+    try:
+        print("=== 部分唯一索引 ===")
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' "
+                "AND indexname = 'uq_facts_active'"
+            )
+            row = await cur.fetchone()
+        indexdef = row[0] if row else None
+        print(f"  uq_facts_active = {indexdef}")
+        if not indexdef or "UNIQUE" not in indexdef or "status = 'active'" not in indexdef:
+            failures.append("uq_facts_active 缺失，或不是带 WHERE status='active' 的唯一索引")
+
+        print("\n=== 重复确认（ON CONFLICT ... WHERE status='active'）===")
+        async with conn.cursor() as cur:
+            await cur.execute("INSERT INTO sessions (title) VALUES (%s) RETURNING id", ("facts probe",))
+            session_id = (await cur.fetchone())[0]
+            await cur.execute(
+                "INSERT INTO turns (session_id, turn_index) VALUES (%s, 1) RETURNING id",
+                (session_id,),
+            )
+            turn_id = (await cur.fetchone())[0]
+
+            await cur.execute(
+                "INSERT INTO facts (subject, predicate, object, status, evidence_turn_id, "
+                "evidence_quote, last_confirmed_at) "
+                "VALUES ('user', 'probe_predicate', %s, 'active', %s, 'first quote', "
+                "now() - interval '1 hour') "
+                "RETURNING id, confirm_count, last_confirmed_at",
+                (probe_object, turn_id),
+            )
+            first_id, first_count, first_confirmed = await cur.fetchone()
+
+            await cur.execute(
+                "INSERT INTO facts (subject, predicate, object, status, evidence_turn_id, "
+                "evidence_quote) VALUES ('user', 'probe_predicate', %s, 'active', %s, 'again') "
+                "ON CONFLICT (subject, predicate, object) WHERE status = 'active' "
+                "DO UPDATE SET updated_at = now(), last_confirmed_at = now(), "
+                "confirm_count = facts.confirm_count + 1 "
+                "RETURNING id, confirm_count, last_confirmed_at",
+                (probe_object, turn_id),
+            )
+            again_id, again_count, again_confirmed = await cur.fetchone()
+
+            await cur.execute(
+                "SELECT count(*) FROM facts WHERE subject = 'user' AND predicate = 'probe_predicate' "
+                "AND object = %s",
+                (probe_object,),
+            )
+            row_count = (await cur.fetchone())[0]
+
+        print(f"  首次插入     id={first_id} confirm_count={first_count} last_confirmed_at={first_confirmed}")
+        print(f"  重复确认     id={again_id} confirm_count={again_count} last_confirmed_at={again_confirmed}")
+        print(f"  该三元组行数 = {row_count}（期望 1，upsert 未新增行）")
+        if again_id != first_id:
+            failures.append("重复确认插入了新行，不是 upsert")
+        if again_count != first_count + 1:
+            failures.append(f"confirm_count 未递增：{first_count} -> {again_count}")
+        if again_confirmed <= first_confirmed:
+            failures.append("last_confirmed_at 未刷新")
+        if row_count != 1:
+            failures.append(f"该三元组有 {row_count} 行，期望 1")
+
+        print("\n=== 部分索引语义：非 active 不占用唯一槽位 ===")
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "INSERT INTO facts (subject, predicate, object, status, evidence_turn_id, "
+                "evidence_quote, retracted_at) "
+                "VALUES ('user', 'probe_predicate', %s, 'retracted', %s, 'retracted quote', now())",
+                (probe_object, turn_id),
+            )
+            await cur.execute(
+                "SELECT count(*) FROM facts WHERE object = %s", (probe_object,)
+            )
+            total = (await cur.fetchone())[0]
+        print(f"  同三元组 retracted 行插入成功；该 object 总行数 = {total}（期望 2）")
+        if total != 2:
+            failures.append(f"retracted 行未与 active 行共存（总行数 {total}）")
+
+        print("\n=== S6：ON CONFLICT 不带 WHERE ===")
+        async with conn.cursor() as cur:
+            try:
+                await cur.execute(
+                    "INSERT INTO facts (subject, predicate, object, status, evidence_turn_id, "
+                    "evidence_quote) VALUES ('user', 'probe_predicate', %s, 'active', %s, 's6') "
+                    "ON CONFLICT (subject, predicate, object) DO UPDATE SET updated_at = now()",
+                    (probe_object, turn_id),
+                )
+                s6_result = "执行成功（未报错）"
+            except Exception as exc:  # noqa: BLE001 - 记录实际报错是 S6 的产出
+                s6_result = f"{type(exc).__name__}: {str(exc).strip()}"
+        print(f"  实际结果 = {s6_result}")
+
+        print("\n=== status 取值约束 ===")
+        async with conn.cursor() as cur:
+            try:
+                await cur.execute(
+                    "INSERT INTO facts (subject, predicate, object, status, evidence_turn_id, "
+                    "evidence_quote) VALUES ('user', 'probe_predicate', %s, 'bogus', %s, 'x')",
+                    (probe_object, turn_id),
+                )
+                status_check = "未拒绝（异常）"
+            except CheckViolation:
+                status_check = "CheckViolation"
+        print(f"  插入 status='bogus' -> {status_check}")
+        if status_check != "CheckViolation":
+            failures.append("status 取值约束未生效")
+    finally:
+        async with conn.cursor() as cur:
+            await cur.execute("DELETE FROM facts WHERE object = %s", (probe_object,))
+            if session_id is not None:
+                await cur.execute("DELETE FROM sessions WHERE id = %s", (session_id,))
+            await cur.execute("SELECT count(*) FROM facts WHERE object = %s", (probe_object,))
+            residue = (await cur.fetchone())[0]
+        print(f"\n  cleanup：探针数据已删除（facts 残留 {residue} 行）")
+        await pool.putconn(conn)
+
+    print("\n=== 断言结果 ===")
+    if failures:
+        for failure in failures:
+            print(f"  FAIL {failure}")
+        return 1
+    print("  全部通过")
+    return 0
+
+
 PROBES = {
     "deepseek": probe_deepseek,
     "embedding": probe_embedding,
     "pg": probe_pg,
     "schema": probe_schema,
+    "facts": probe_facts,
 }
 
 

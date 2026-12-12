@@ -210,3 +210,25 @@ DETAIL:  Only roles with the SUPERUSER attribute may change the SUPERUSER attrib
 - 就地降权不可行：`memory_bank` 是集群唯一 superuser，降权后集群再无 superuser；`NOCREATEDB` 还会堵死 T6.6 的临时库恢复演练。
 - 降权写进 Alembic 迁移会自毁验收序列：首次 `upgrade head` 已把 `current_user` 降权，`downgrade -1` 之后的第二次 `upgrade head` 以非 superuser 执行 `ALTER ROLE ... NOSUPERUSER`，按探针 (a) 必然报 `permission denied to alter role`；`downgrade` 对角色状态也无定义。
 - 裁决：另建非 superuser 应用角色 `mb_app`（一次性幂等脚本 `scripts/init_pg_role.py`，不进 Alembic），`DATABASE_URL` 换 `mb_app`，`memory_bank` 保留为管理员角色（`docker exec mb-postgres psql -U memory_bank`）；`alembic_version` 属主转给 `mb_app`。
+
+## §S6 PG 部分唯一索引 + `ON CONFLICT ... WHERE` 推断（T2.2）
+
+- 环境：PostgreSQL 16.16（`mb-postgres`），连接角色 `mb_app`
+- 命令（工作目录 `backend`）：`uv run python scripts/smoke_test.py --probe facts`
+- 索引：`CREATE UNIQUE INDEX uq_facts_active ON public.facts USING btree (subject, predicate, object) WHERE (status = 'active'::text)`
+
+**实际输出**
+
+| 用例 | 实际结果 |
+|---|---|
+| 带 `WHERE status='active'` 的 `ON CONFLICT (subject, predicate, object) ... DO UPDATE` | 成功；返回同一 `id`，`confirm_count` 0 → 1，`last_confirmed_at` 从 1 小时前刷新到当前，该三元组仍只有 1 行 |
+| 同三元组插入 `status='retracted'` | 成功，与 active 行共存（该 object 共 2 行） |
+| **不带 WHERE 的 `ON CONFLICT (subject, predicate, object) DO UPDATE`** | **`InvalidColumnReference: there is no unique or exclusion constraint matching the ON CONFLICT specification`** |
+| 插入 `status='bogus'` | `CheckViolation` |
+
+**结论**
+
+- 不带 `WHERE` 的 `ON CONFLICT` **报错**（`there is no unique or exclusion constraint matching the ON CONFLICT specification`），与 §5.2 的预期一致——PG 的 inference 规则要求带上部分索引的 WHERE 条件才能命中该索引。实现里必须写 `ON CONFLICT (subject, predicate, object) WHERE status='active'`。
+- 部分索引语义成立：唯一性只在 `status='active'` 内生效，`retracted` / `superseded` 行不占用唯一槽位。
+- 重复确认走 upsert 而不是报错：同一 `id`、`confirm_count` 递增、`last_confirmed_at` 刷新、不新增行。
+- 附带：`alembic downgrade -1`（0003 → 0002）再 `upgrade head` 往返退出码均为 0，共享序列 `mb_entity_id` 不受影响。
