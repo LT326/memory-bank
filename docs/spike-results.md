@@ -171,3 +171,42 @@
 - `.env` 未被追踪：`git check-ignore -v .env` 命中 `.gitignore:2`
 - `sf-*` / `cm-*`：**11 个**容器，全部 `Up`，名称与本次会话内基线一致（`cm-gitea` / `cm-postgres` / `cm-qdrant` / `sf-act-runner` / `sf-gitea` / `sf-litellm` / `sf-ollama` / `sf-portal` / `sf-postgres` / `sf-qdrant` / `sf-redis`）；`mb-*` 4 个；本项目只动过 `mb-postgres`
 - 说明：T1.3 的原始 S1 输出与 sf/cm 基线我未掌握（接手于 T1.5），上表的 sf/cm 一致性是相对**本次会话内**的快照
+
+## §T2.1 角色与权限预检（T2.1 改卡前）
+
+- 环境：PostgreSQL 16.16（`mb-postgres`），连接角色 `memory_bank`（superuser）
+- 目的：裁决"应用账号不得是 superuser"该走 Alembic 迁移还是一次性脚本
+
+**探针 (b)：集群内 superuser 清单**
+
+```sql
+SELECT rolname FROM pg_roles WHERE rolsuper ORDER BY rolname;
+-- ['memory_bank']
+```
+
+全部角色：`memory_bank` + 14 个 `pg_*` 内置角色，**没有 `postgres` 角色**——compose `POSTGRES_USER=memory_bank` 建库时只建了这一个 superuser。
+
+**探针 (a)：非 superuser 执行 `ALTER ROLE current_user NOSUPERUSER`**
+
+```sql
+CREATE ROLE mb_probe_tmp LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
+SET ROLE mb_probe_tmp;              -- current_user=mb_probe_tmp, usesuper=false
+ALTER ROLE current_user NOSUPERUSER;
+```
+
+实际报错：
+
+```
+InsufficientPrivilege: permission denied to alter role
+DETAIL:  Only roles with the SUPERUSER attribute may change the SUPERUSER attribute.
+```
+
+（探针角色已 `DROP ROLE` 清理，无残留。）
+
+**附带确认**：`public` 下唯一的表 `alembic_version` 属主是 `memory_bank`。
+
+**结论**
+
+- 就地降权不可行：`memory_bank` 是集群唯一 superuser，降权后集群再无 superuser；`NOCREATEDB` 还会堵死 T6.6 的临时库恢复演练。
+- 降权写进 Alembic 迁移会自毁验收序列：首次 `upgrade head` 已把 `current_user` 降权，`downgrade -1` 之后的第二次 `upgrade head` 以非 superuser 执行 `ALTER ROLE ... NOSUPERUSER`，按探针 (a) 必然报 `permission denied to alter role`；`downgrade` 对角色状态也无定义。
+- 裁决：另建非 superuser 应用角色 `mb_app`（一次性幂等脚本 `scripts/init_pg_role.py`，不进 Alembic），`DATABASE_URL` 换 `mb_app`，`memory_bank` 保留为管理员角色（`docker exec mb-postgres psql -U memory_bank`）；`alembic_version` 属主转给 `mb_app`。
