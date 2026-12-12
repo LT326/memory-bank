@@ -18,6 +18,7 @@ from typing import Any, cast
 
 import openai
 from psycopg import AsyncConnection
+from psycopg.errors import CheckViolation, UniqueViolation
 from psycopg_pool import AsyncConnectionPool
 
 from app.clients import make_dashscope_client, make_deepseek_client
@@ -329,7 +330,163 @@ async def probe_pg() -> int:
     return 0
 
 
-PROBES = {"deepseek": probe_deepseek, "embedding": probe_embedding, "pg": probe_pg}
+async def _constraints(conn: AsyncConnection, table: str) -> dict[str, str]:
+    async with conn.cursor() as cur:
+        await cur.execute(
+            "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint "
+            "WHERE conrelid = %s::regclass ORDER BY conname",
+            (f"public.{table}",),
+        )
+        return {name: definition for name, definition in await cur.fetchall()}
+
+
+async def probe_schema() -> int:
+    pool = await get_pool()
+    failures: list[str] = []
+    conn = await pool.getconn()
+    session_id: int | None = None
+    try:
+        print("=== 角色与权限 ===")
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "SELECT current_user, r.rolsuper, r.rolcreatedb, r.rolcreaterole, "
+                "has_schema_privilege(current_user, 'public', 'CREATE') "
+                "FROM pg_roles r WHERE r.rolname = current_user"
+            )
+            role = await cur.fetchone()
+        print(
+            f"  current_user={role[0]} rolsuper={role[1]} rolcreatedb={role[2]} "
+            f"rolcreaterole={role[3]} create_on_public={role[4]}"
+        )
+        if role[0] != "mb_app":
+            failures.append(f"current_user = {role[0]}，期望 mb_app")
+        if role[1] or role[2] or role[3]:
+            failures.append("应用角色仍带 superuser / createdb / createrole 属性")
+        if not role[4]:
+            failures.append("mb_app 没有 public 的 CREATE 权限")
+
+        print("\n=== 表与约束 ===")
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename"
+            )
+            tables = [row[0] for row in await cur.fetchall()]
+            await cur.execute("SELECT 1 FROM pg_sequences WHERE schemaname = 'public' "
+                              "AND sequencename = 'mb_entity_id'")
+            has_sequence = await cur.fetchone() is not None
+            await cur.execute(
+                "SELECT column_default FROM information_schema.columns "
+                "WHERE table_schema = 'public' AND table_name = 'chunks' AND column_name = 'id'"
+            )
+            default_row = await cur.fetchone()
+            await cur.execute(
+                "SELECT indexname FROM pg_indexes WHERE schemaname = 'public' "
+                "AND indexname IN ('ix_messages_turn_id', 'ix_chunks_turn_id') ORDER BY indexname"
+            )
+            indexes = [row[0] for row in await cur.fetchall()]
+        print(f"  tables  = {tables}")
+        print(f"  indexes = {indexes}")
+        print(f"  mb_entity_id 序列存在 = {has_sequence}；chunks.id 默认值 = {default_row[0] if default_row else None}")
+        for table in ("sessions", "turns", "messages", "chunks"):
+            if table not in tables:
+                failures.append(f"缺表 {table}")
+        if not has_sequence:
+            failures.append("缺序列 mb_entity_id")
+        if not default_row or "mb_entity_id" not in (default_row[0] or ""):
+            failures.append("chunks.id 默认值不是 nextval('mb_entity_id')")
+        if indexes != ["ix_chunks_turn_id", "ix_messages_turn_id"]:
+            failures.append(f"索引缺失或多余：{indexes}")
+
+        turns_cons = await _constraints(conn, "turns")
+        chunks_cons = await _constraints(conn, "chunks")
+        messages_cons = await _constraints(conn, "messages")
+        for name, definition in {**turns_cons, **chunks_cons, **messages_cons}.items():
+            print(f"  {name}: {definition}")
+
+        if "uq_turns_session_turn_index" not in turns_cons:
+            failures.append("turns 缺 UNIQUE (session_id, turn_index)")
+        if "uq_chunks_turn_seq" not in chunks_cons:
+            failures.append("chunks 缺 UNIQUE (turn_id, seq)")
+        if not any("turn_index >= 1" in d for d in turns_cons.values()):
+            failures.append("turns 缺 CHECK (turn_index >= 1)")
+        for table, cons in (("turns", turns_cons), ("messages", messages_cons), ("chunks", chunks_cons)):
+            if not any(d.startswith("FOREIGN KEY") for d in cons.values()):
+                failures.append(f"{table} 缺外键")
+
+        print("\n=== 行为：唯一性与 CHECK ===")
+        async with conn.cursor() as cur:
+            await cur.execute("INSERT INTO sessions (title) VALUES (%s) RETURNING id", ("schema probe",))
+            session_id = (await cur.fetchone())[0]
+            await cur.execute(
+                "INSERT INTO turns (session_id, turn_index) VALUES (%s, 1) RETURNING id",
+                (session_id,),
+            )
+            turn_id = (await cur.fetchone())[0]
+
+            try:
+                await cur.execute(
+                    "INSERT INTO turns (session_id, turn_index) VALUES (%s, 1)", (session_id,)
+                )
+                dup_turn = "未拒绝（异常）"
+            except UniqueViolation:
+                dup_turn = "UniqueViolation"
+
+            try:
+                await cur.execute(
+                    "INSERT INTO turns (session_id, turn_index) VALUES (%s, 0)", (session_id,)
+                )
+                check_turn = "未拒绝（异常）"
+            except CheckViolation:
+                check_turn = "CheckViolation"
+
+            await cur.execute(
+                "INSERT INTO chunks (turn_id, session_id, seq, text) VALUES (%s, %s, 0, %s) RETURNING id",
+                (turn_id, session_id, "probe chunk"),
+            )
+            chunk_id = (await cur.fetchone())[0]
+            try:
+                await cur.execute(
+                    "INSERT INTO chunks (turn_id, session_id, seq, text) VALUES (%s, %s, 0, %s)",
+                    (turn_id, session_id, "dup"),
+                )
+                dup_chunk = "未拒绝（异常）"
+            except UniqueViolation:
+                dup_chunk = "UniqueViolation"
+
+        print(f"  turns 二次插入同 (session_id, turn_index)  -> {dup_turn}")
+        print(f"  turns 插入 turn_index=0                     -> {check_turn}")
+        print(f"  chunks 二次插入同 (turn_id, seq)            -> {dup_chunk}")
+        print(f"  chunks.id 来自共享序列                      -> {chunk_id}")
+        if dup_turn != "UniqueViolation":
+            failures.append("turns 的 UNIQUE (session_id, turn_index) 未生效")
+        if check_turn != "CheckViolation":
+            failures.append("turns 的 CHECK (turn_index >= 1) 未生效")
+        if dup_chunk != "UniqueViolation":
+            failures.append("chunks 的 UNIQUE (turn_id, seq) 未生效")
+    finally:
+        if session_id is not None:
+            async with conn.cursor() as cur:
+                await cur.execute("DELETE FROM sessions WHERE id = %s", (session_id,))
+                await cur.execute("SELECT count(*) FROM sessions WHERE id = %s", (session_id,))
+                residue = (await cur.fetchone())[0]
+            print(f"\n  cleanup：探针 session 已删除（残留 {residue} 行，级联清理 turns / chunks）")
+        await pool.putconn(conn)
+
+    print("\n=== 断言结果 ===")
+    if failures:
+        for failure in failures:
+            print(f"  FAIL {failure}")
+        return 1
+    print("  全部通过")
+    return 0
+
+
+PROBES = {
+    "deepseek": probe_deepseek,
+    "embedding": probe_embedding,
+    "pg": probe_pg,
+    "schema": probe_schema,
+}
 
 
 def main() -> int:
