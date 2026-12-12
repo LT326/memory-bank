@@ -14,7 +14,7 @@ import asyncio
 import json
 import logging
 import sys
-from datetime import date
+from datetime import date, datetime
 from typing import Any, cast
 
 import openai
@@ -24,7 +24,7 @@ from psycopg.pq import TransactionStatus
 from psycopg_pool import AsyncConnectionPool
 
 from app import predicates
-from app.clients import make_dashscope_client, make_deepseek_client
+from app.clients import make_dashscope_client, make_deepseek_client, make_milvus_client
 from app.config import get_settings
 from app.db import (
     acquire_worker_lock,
@@ -34,7 +34,11 @@ from app.db import (
     release_worker_lock,
     transaction,
 )
+from app.embedding import embed_texts
 from app.event_loop import use_selector_event_loop
+from app.memory import episodic
+from app.predicates import render_fact
+from app.text_norm import build_text_raw
 
 WEEKDAYS = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
 
@@ -1105,6 +1109,175 @@ async def probe_predicates() -> int:
     return 0
 
 
+async def probe_episodic() -> int:
+    cfg = get_settings()
+    failures: list[str] = []
+    client = make_milvus_client(cfg)
+    session_id: int | None = None
+    milvus_pks: list[int] = []
+    now = int(datetime.now().timestamp())
+
+    turn_texts = [
+        "我昨天在京东买了一个机械键盘，手感很好",
+        "今天中午吃的牛肉面有点咸",
+        "我最喜欢的水果是香蕉",
+        "我最近在玩 Balatro，真的很上头",
+    ]
+    query = "我昨天买的机械键盘手感怎么样，我最喜欢什么水果"
+
+    try:
+        print("=== 准备样本（PG + Milvus）===")
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "INSERT INTO sessions (title) VALUES (%s) RETURNING id",
+                ("episodic probe",),
+            )
+            session_id = (await cur.fetchone())[0]
+            turn_ids = []
+            for index, text in enumerate(turn_texts, start=1):
+                await cur.execute(
+                    "INSERT INTO turns (session_id, turn_index) VALUES (%s, %s) RETURNING id",
+                    (session_id, index),
+                )
+                turn_ids.append((await cur.fetchone())[0])
+                await cur.execute(
+                    "INSERT INTO chunks (turn_id, session_id, seq, text) VALUES (%s, %s, 0, %s) RETURNING id",
+                    (turn_ids[-1], session_id, text),
+                )
+                milvus_pks.append((await cur.fetchone())[0])
+
+            await cur.execute(
+                "INSERT INTO facts (subject, predicate, object, status, evidence_turn_id, evidence_quote) "
+                "VALUES ('user', 'likes', '香蕉', 'active', %s, '我最喜欢的水果是香蕉') RETURNING id",
+                (turn_ids[2],),
+            )
+            active_fact_id = (await cur.fetchone())[0]
+            await cur.execute(
+                "INSERT INTO facts (subject, predicate, object, status, evidence_turn_id, "
+                "evidence_quote, retracted_at) "
+                "VALUES ('user', 'likes', '苹果', 'retracted', %s, '我喜欢苹果', now()) RETURNING id",
+                (turn_ids[0],),
+            )
+            retracted_fact_id = (await cur.fetchone())[0]
+        milvus_pks.extend([active_fact_id, retracted_fact_id])
+
+        chunk_vectors = await embed_texts(turn_texts)
+        fact_texts = [
+            render_fact("user", "likes", "香蕉"),
+            render_fact("user", "likes", "苹果"),
+        ]
+        fact_vectors = await embed_texts(fact_texts)
+        rows = []
+        for index, text in enumerate(turn_texts):
+            rows.append(
+                {
+                    "pk": milvus_pks[index],
+                    "kind": "chunk",
+                    "text": text,
+                    "text_raw": build_text_raw(text),
+                    "dense": chunk_vectors[index],
+                    "session_id": session_id,
+                    "turn_id": turn_ids[index],
+                    "created_at": now - (len(turn_texts) - index) * 3600,
+                }
+            )
+        for index, text in enumerate(fact_texts):
+            rows.append(
+                {
+                    "pk": milvus_pks[len(turn_texts) + index],
+                    "kind": "fact",
+                    "text": text,
+                    "text_raw": build_text_raw(text),
+                    "dense": fact_vectors[index],
+                    "session_id": session_id,
+                    "turn_id": turn_ids[2] if index == 0 else turn_ids[0],
+                    "created_at": now - 1800,
+                }
+            )
+        client.upsert(cfg.milvus_collection, rows)
+        print(f"  session={session_id} turns={turn_ids} milvus_pks={milvus_pks}")
+
+        print("\n=== 三路召回与按 kind 配额 ===")
+        hits = await episodic.recall_paths(query)
+        for path, path_hits in hits.items():
+            chunks = [h for h in path_hits if h.kind == "chunk"]
+            facts = [h for h in path_hits if h.kind == "fact"]
+            print(f"  {path:11} chunk={len(chunks)} fact={len(facts)}")
+            if len(chunks) > cfg.retrieve_candidates:
+                failures.append(f"{path} chunk 超出配额 {cfg.retrieve_candidates}")
+            if len(facts) > cfg.retrieve_fact_candidates:
+                failures.append(f"{path} fact 超出配额 {cfg.retrieve_fact_candidates}")
+        if not any(hits[path] for path in ("dense", "sparse")):
+            failures.append("dense 与 sparse 两路都空召回")
+
+        print("\n=== 候选池（合并后保底，§C V4）===")
+        pool_recalls = episodic.rrf_fuse(hits)
+        pool_chunks = [r for r in pool_recalls if r.kind == "chunk"]
+        print(f"  候选池 {len(pool_recalls)} 条，其中 chunk {len(pool_chunks)} 条")
+        if len(pool_chunks) < cfg.retrieve_chunk_min:
+            failures.append(
+                f"候选池 chunk {len(pool_chunks)} < {cfg.retrieve_chunk_min}"
+            )
+
+        print("\n=== 检索主流程（门槛留空）===")
+        recalls = await episodic.retrieve(query)
+        for recall in recalls:
+            print(
+                f"  pk={recall.pk} kind={recall.kind} paths={','.join(recall.paths)} "
+                f"dense={recall.dense_cosine} rrf={recall.rrf:.6f} final={recall.final:.6f} "
+                f"annotation={recall.annotation}"
+            )
+        if len(recalls) > cfg.retrieve_top_k:
+            failures.append(f"返回 {len(recalls)} 条，超过 top-k {cfg.retrieve_top_k}")
+        if any(r.pk == retracted_fact_id for r in recalls):
+            failures.append("retracted 的 fact-kind 记录未被丢弃")
+        annotated = [r for r in recalls if r.annotation == episodic.CHUNK_ANNOTATION]
+        print(f"  带否认标注的 chunk = {[r.pk for r in annotated]}")
+        if not annotated:
+            failures.append("覆盖被撤回事实的 chunk 没有否认标注")
+
+        print("\n=== 时间有界加分 ===")
+        window = (now - 3 * 3600, now - 2 * 3600)
+        boosted = await episodic.retrieve(query, time_range=window)
+        in_range = [r for r in boosted if r.in_time_range]
+        print(f"  窗口 {window} 命中 {len(in_range)} 条")
+        for recall in in_range:
+            expected = episodic.apply_time_boost(recall.rrf, True, cfg.time_boost_alpha)
+            if abs(recall.final - expected) > 1e-12:
+                failures.append("时间加分与 rrf × (1 + α) 不符")
+        if not in_range:
+            failures.append("时间窗内没有候选命中")
+
+        print("\n=== dense 余弦下限（门槛填值）===")
+        strict_cfg = cfg.model_copy(update={"retrieve_cosine_floor": 0.99})
+        original = episodic.get_settings
+        episodic.get_settings = lambda: strict_cfg
+        try:
+            strict = await episodic.retrieve(query)
+        finally:
+            episodic.get_settings = original
+        print(f"  门槛留空返回 {len(recalls)} 条；门槛 0.99 返回 {len(strict)} 条")
+        if len(strict) >= len(recalls):
+            failures.append("填入 dense 余弦下限后没有拦掉任何候选")
+    finally:
+        client.delete(cfg.milvus_collection, ids=milvus_pks)
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "DELETE FROM facts WHERE id = ANY(%s)", (milvus_pks[len(turn_texts) :],)
+            )
+            if session_id is not None:
+                await cur.execute("DELETE FROM sessions WHERE id = %s", (session_id,))
+        print(f"\n  cleanup：Milvus {len(milvus_pks)} 条与 PG 探针数据已删除")
+
+    print("\n=== 断言结果 ===")
+    if failures:
+        for failure in failures:
+            print(f"  FAIL {failure}")
+        return 1
+    print("  全部通过")
+    return 0
+
+
 PROBES = {
     "deepseek": probe_deepseek,
     "embedding": probe_embedding,
@@ -1112,6 +1285,7 @@ PROBES = {
     "schema": probe_schema,
     "facts": probe_facts,
     "predicates": probe_predicates,
+    "episodic": probe_episodic,
 }
 
 
