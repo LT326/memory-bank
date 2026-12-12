@@ -1,4 +1,8 @@
-"""PostgreSQL 异步池、事务助手与 worker 独占锁（方案 §5.6、§8 db.py）。"""
+"""PostgreSQL 异步池、事务助手与 worker 独占锁（方案 §5.6、§8 db.py）。
+
+入口（脚本 / uvicorn 启动前）必须先调 `app.event_loop.use_selector_event_loop()`：
+Windows 默认的 ProactorEventLoop 不被 psycopg3 异步支持（§C V21）。
+"""
 
 from __future__ import annotations
 
@@ -12,6 +16,7 @@ from app.config import get_settings
 
 #模块级变量，进程内单例连接池
 _pool: AsyncConnectionPool | None = None
+_pool_closed = False
 
 
 def _libpq_conninfo(url: str) -> str:
@@ -22,6 +27,8 @@ def _libpq_conninfo(url: str) -> str:
 async def get_pool() -> AsyncConnectionPool:
     """返回进程内单例池，首次调用时打开（min/max 取 `.env`）。"""
     global _pool
+    if _pool_closed:
+        raise RuntimeError("连接池已关闭：close_pool() 之后不再重开")
     if _pool is None:
         cfg = get_settings()
         pool = AsyncConnectionPool(
@@ -36,6 +43,29 @@ async def get_pool() -> AsyncConnectionPool:
         await pool.open()
         _pool = pool
     return _pool
+
+
+@asynccontextmanager
+async def connection() -> AsyncIterator[AsyncConnection]:
+    """HTTP 路由用的短连接：借出即用、退出即还。
+
+    与 worker 独占连接各用各的（§5.6）；长事务不要跨 `await` 持有（风险 11）。
+    """
+    pool = await get_pool()
+    conn = await pool.getconn()
+    try:
+        yield conn
+    finally:
+        await pool.putconn(conn)
+
+
+async def close_pool() -> None:
+    """应用关停时关闭池；关闭后不再重开。"""
+    global _pool, _pool_closed
+    if _pool is not None:
+        await _pool.close()
+        _pool = None
+    _pool_closed = True
 
 
 @asynccontextmanager

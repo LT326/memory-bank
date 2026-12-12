@@ -20,12 +20,20 @@ from typing import Any, cast
 import openai
 from psycopg import AsyncConnection
 from psycopg.errors import CheckViolation, UniqueViolation
+from psycopg.pq import TransactionStatus
 from psycopg_pool import AsyncConnectionPool
 
 from app import predicates
 from app.clients import make_dashscope_client, make_deepseek_client
 from app.config import get_settings
-from app.db import acquire_worker_lock, get_pool, release_worker_lock
+from app.db import (
+    acquire_worker_lock,
+    close_pool,
+    connection,
+    get_pool,
+    release_worker_lock,
+    transaction,
+)
 from app.event_loop import use_selector_event_loop
 
 WEEKDAYS = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
@@ -322,6 +330,70 @@ async def probe_pg() -> int:
     await pool.putconn(observer)
     drained = await _drain_and_unlock(pool, cfg.pg_pool_max)
     print(f"  cleanup：已对 {drained} 条池连接执行 pg_advisory_unlock_all")
+
+    print("\n=== connection() 短连接 ===")
+    async with connection() as route_conn, route_conn.cursor() as cur:
+        await cur.execute("SELECT 1")
+        first_select = (await cur.fetchone())[0]
+    async with connection() as route_conn, route_conn.cursor() as cur:
+        await cur.execute("SELECT 2")
+        second_select = (await cur.fetchone())[0]
+    print(f"  借出/归还各一次：SELECT 1 = {first_select}；归还后再次借用：SELECT 2 = {second_select}")
+    if first_select != 1 or second_select != 2:
+        failures.append("connection() 借出/归还或归还后池可用性异常")
+
+    print("\n=== transaction() 语义 ===")
+    async with connection() as tx_conn:
+        before = TransactionStatus(tx_conn.pgconn.transaction_status).name
+        async with transaction(tx_conn) as scoped:
+            inside = TransactionStatus(scoped.pgconn.transaction_status).name
+            async with scoped.cursor() as cur:
+                await cur.execute("INSERT INTO sessions (title) VALUES (%s)", ("tx commit",))
+        after = TransactionStatus(tx_conn.pgconn.transaction_status).name
+        async with tx_conn.cursor() as cur:
+            await cur.execute("SELECT count(*) FROM sessions WHERE title = %s", ("tx commit",))
+            committed = (await cur.fetchone())[0]
+        try:
+            async with transaction(tx_conn) as scoped:
+                async with scoped.cursor() as cur:
+                    await cur.execute("INSERT INTO sessions (title) VALUES (%s)", ("tx rollback",))
+                raise RuntimeError("force rollback")
+        except RuntimeError:
+            pass
+        async with tx_conn.cursor() as cur:
+            await cur.execute("SELECT count(*) FROM sessions WHERE title = %s", ("tx rollback",))
+            rolled_back = (await cur.fetchone())[0]
+            await cur.execute("DELETE FROM sessions WHERE title IN ('tx commit', 'tx rollback')")
+    print(f"  事务前 / 事务中 / 事务后 status = {before} / {inside} / {after}")
+    print(f"  提交后可见行数 = {committed}；异常回滚后可见行数 = {rolled_back}")
+    if (before, inside, after) != ("IDLE", "INTRANS", "IDLE"):
+        failures.append("transaction() 不是显式 BEGIN/COMMIT（疑似退化成 savepoint）")
+    if committed != 1 or rolled_back != 0:
+        failures.append("transaction() 的提交 / 回滚语义不对")
+
+    print("\n=== worker 持锁时池仍可借出 max-1 条 ===")
+    worker_conn = await acquire_worker_lock(PG_LOCK_KEY)
+    borrowed = [await pool.getconn() for _ in range(cfg.pg_pool_max - 1)]
+    print(
+        f"  持锁 1 条 + 借出 {len(borrowed)} 条 = {len(borrowed) + 1}"
+        f"（池 max {cfg.pg_pool_max}）"
+    )
+    if len(borrowed) != cfg.pg_pool_max - 1:
+        failures.append("worker 持锁期间池借不出 max-1 条连接")
+    for extra in borrowed:
+        await pool.putconn(extra)
+    await release_worker_lock(worker_conn)
+
+    print("\n=== close_pool() ===")
+    await close_pool()
+    try:
+        await get_pool()
+        after_close = "未报错（异常）"
+    except RuntimeError as exc:
+        after_close = f"RuntimeError: {exc}"
+    print(f"  close_pool 后 get_pool() -> {after_close}")
+    if not after_close.startswith("RuntimeError"):
+        failures.append("close_pool 之后 get_pool 未报明确错误")
 
     print("\n=== 断言结果 ===")
     if failures:
