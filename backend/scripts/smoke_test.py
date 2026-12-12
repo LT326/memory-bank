@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import sys
 from datetime import date
 from typing import Any, cast
@@ -21,6 +22,7 @@ from psycopg import AsyncConnection
 from psycopg.errors import CheckViolation, UniqueViolation
 from psycopg_pool import AsyncConnectionPool
 
+from app import predicates
 from app.clients import make_dashscope_client, make_deepseek_client
 from app.config import get_settings
 from app.db import acquire_worker_lock, get_pool, release_worker_lock
@@ -838,12 +840,113 @@ async def probe_facts() -> int:
     return 0
 
 
+async def probe_predicates() -> int:
+    failures: list[str] = []
+    records: list[str] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record.getMessage())
+
+    handler = _Capture(level=logging.WARNING)
+    logger = logging.getLogger("app.predicates")
+    logger.addHandler(handler)
+    try:
+        print("=== predicate 词表 ===")
+        likes = predicates.get_predicate("likes")
+        by_display = predicates.get_predicate("喜欢")
+        print(f"  get_predicate('likes') = {likes}")
+        print(f"  get_predicate('喜欢')  = {by_display}")
+        if likes is None or likes.display_name != "喜欢" or likes.cardinality != "multi":
+            failures.append("likes 词条缺失或属性不对")
+        if by_display is not likes:
+            failures.append("display_name 不能反查回同一个词条")
+        pinned = {p.name: p.priority for p in predicates.PREDICATES.values() if p.pinned}
+        print(f"  pinned 词条与权重 = {pinned}")
+        if pinned != {"name": 100, "birthday": 95, "allergy": 95}:
+            failures.append(f"pinned 词条或权重与 §5.2 不符：{pinned}")
+
+        print("\n=== 表外拦截 ===")
+        records.clear()
+        unknown_predicate = predicates.get_predicate("自造谓词")
+        print(f"  get_predicate('自造谓词') = {unknown_predicate}；日志 = {records}")
+        if unknown_predicate is not None:
+            failures.append("表外 predicate 未返回 None")
+        if not any("unknown_predicate" in message for message in records):
+            failures.append("表外 predicate 未记 unknown_predicate 日志")
+
+        records.clear()
+        unknown_subject = predicates.canonical_subject("我的同事小红")
+        print(f"  canonical_subject('我的同事小红') = {unknown_subject}；日志 = {records}")
+        if unknown_subject is not None:
+            failures.append("表外 subject 未返回 None")
+        if not any("unknown_subject" in message for message in records):
+            failures.append("表外 subject 未记 unknown_subject 日志")
+
+        print("\n=== subject alias → canonical ===")
+        sisters = [predicates.canonical_subject(alias) for alias in ("妹妹", "我妹妹", "小妹")]
+        print(f"  妹妹 / 我妹妹 / 小妹 -> {sisters}")
+        if sisters != ["user.sister"] * 3:
+            failures.append(f"妹妹类 alias 未统一到 user.sister：{sisters}")
+        friend = predicates.canonical_subject("我朋友小明")
+        print(f"  我朋友小明 -> {friend}")
+        if friend != "user.friend.小明":
+            failures.append(f"朋友前缀规则不对：{friend}")
+        if predicates.canonical_subject("朋友") is not None:
+            failures.append("朋友前缀后名字为空时不应认")
+
+        print("\n=== object 归一化 ===")
+        variants = ["  Banana ", "ＢＡＮＡＮＡ", "banana"]
+        normalized = [predicates.normalize_object(value) for value in variants]
+        print(f"  {variants} -> {normalized}")
+        if len(set(normalized)) != 1:
+            failures.append(f"空白 / 全角 / 大小写差异未归一：{normalized}")
+        if predicates.normalize_object("　香蕉　") != "香蕉":
+            failures.append("全角空格未 trim")
+
+        original_aliases = dict(predicates.OBJECT_ALIASES)
+        try:
+            predicates.OBJECT_ALIASES["banana"] = "香蕉"
+            aliased = predicates.normalize_object("Banana")
+        finally:
+            predicates.OBJECT_ALIASES.clear()
+            predicates.OBJECT_ALIASES.update(original_aliases)
+        print(f"  显式别名表命中（临时注入 banana→香蕉）-> {aliased}")
+        if aliased != "香蕉":
+            failures.append("显式别名表未生效")
+
+        print("\n=== fact 渲染文本 ===")
+        rendered = predicates.render_fact("user", "likes", "香蕉")
+        print(f"  render_fact('user', 'likes', '香蕉') = {rendered!r}")
+        if rendered != "用户 喜欢 香蕉":
+            failures.append(f"渲染文本不对：{rendered!r}")
+        try:
+            predicates.render_fact("user", "自造谓词", "香蕉")
+            unknown_render = "未抛错（异常）"
+        except ValueError:
+            unknown_render = "ValueError"
+        print(f"  表外 predicate 渲染 -> {unknown_render}")
+        if unknown_render != "ValueError":
+            failures.append("表外 predicate 渲染未抛错")
+    finally:
+        logger.removeHandler(handler)
+
+    print("\n=== 断言结果 ===")
+    if failures:
+        for failure in failures:
+            print(f"  FAIL {failure}")
+        return 1
+    print("  全部通过")
+    return 0
+
+
 PROBES = {
     "deepseek": probe_deepseek,
     "embedding": probe_embedding,
     "pg": probe_pg,
     "schema": probe_schema,
     "facts": probe_facts,
+    "predicates": probe_predicates,
 }
 
 
