@@ -382,14 +382,21 @@ async def probe_schema() -> int:
             await cur.execute(
                 "SELECT indexname FROM pg_indexes WHERE schemaname = 'public' "
                 "AND indexname IN ('ix_messages_turn_id', 'ix_chunks_turn_id', "
-                "'ix_summaries_session_range', 'ix_reflections_session_range') ORDER BY indexname"
+                "'ix_summaries_session_range', 'ix_reflections_session_range', "
+                "'uq_memory_jobs_turn_stage', 'uq_memory_jobs_range') ORDER BY indexname"
             )
             indexes = [row[0] for row in await cur.fetchall()]
             await cur.execute(
+                "SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = 'public' "
+                "AND indexname IN ('uq_memory_jobs_turn_stage', 'uq_memory_jobs_range')"
+            )
+            job_indexes = {name: definition for name, definition in await cur.fetchall()}
+            await cur.execute(
                 "SELECT table_name, column_name, is_nullable, column_default "
                 "FROM information_schema.columns WHERE table_schema = 'public' "
-                "AND table_name IN ('summaries', 'reflections') "
-                "AND column_name IN ('session_id', 'range_start', 'range_end', 'stale', 'stale_reason') "
+                "AND ((table_name IN ('summaries', 'reflections') "
+                "      AND column_name IN ('session_id', 'range_start', 'range_end', 'stale', 'stale_reason')) "
+                "     OR (table_name = 'memory_jobs' AND column_name = 'session_id')) "
                 "ORDER BY table_name, column_name"
             )
             derived_columns = await cur.fetchall()
@@ -398,7 +405,15 @@ async def probe_schema() -> int:
         print(f"  mb_entity_id 序列存在 = {has_sequence}；chunks.id 默认值 = {default_row[0] if default_row else None}")
         for row in derived_columns:
             print(f"  {row[0]}.{row[1]}: nullable={row[2]} default={row[3]}")
-        for table in ("sessions", "turns", "messages", "chunks", "summaries", "reflections"):
+        for table in (
+            "sessions",
+            "turns",
+            "messages",
+            "chunks",
+            "summaries",
+            "reflections",
+            "memory_jobs",
+        ):
             if table not in tables:
                 failures.append(f"缺表 {table}")
         if not has_sequence:
@@ -410,8 +425,24 @@ async def probe_schema() -> int:
             "ix_messages_turn_id",
             "ix_reflections_session_range",
             "ix_summaries_session_range",
+            "uq_memory_jobs_range",
+            "uq_memory_jobs_turn_stage",
         ]:
             failures.append(f"索引缺失或多余：{indexes}")
+        for name, definition in job_indexes.items():
+            print(f"  {name}: {definition}")
+        turn_key = job_indexes.get("uq_memory_jobs_turn_stage", "")
+        range_key = job_indexes.get("uq_memory_jobs_range", "")
+        if "UNIQUE" not in turn_key or "(turn_id, stage)" not in turn_key:
+            failures.append("uq_memory_jobs_turn_stage 不是 (turn_id, stage) 唯一索引")
+        if "task_type = 'turn'" not in turn_key:
+            failures.append("uq_memory_jobs_turn_stage 缺 WHERE task_type='turn'")
+        if "UNIQUE" not in range_key or "(task_type, session_id, range_start, range_end)" not in range_key:
+            failures.append("uq_memory_jobs_range 不是 (task_type, session_id, range_start, range_end) 唯一索引")
+        if "task_type <> 'turn'" not in range_key:
+            failures.append("uq_memory_jobs_range 缺 WHERE task_type<>'turn'")
+        if not any(r[0] == "memory_jobs" and r[1] == "session_id" and r[2] == "NO" for r in derived_columns):
+            failures.append("memory_jobs.session_id 应为 NOT NULL")
         for table in ("summaries", "reflections"):
             for column in ("session_id", "range_start", "range_end", "stale"):
                 if not any(r[0] == table and r[1] == column and r[2] == "NO" for r in derived_columns):
@@ -431,12 +462,14 @@ async def probe_schema() -> int:
         messages_cons = await _constraints(conn, "messages")
         summaries_cons = await _constraints(conn, "summaries")
         reflections_cons = await _constraints(conn, "reflections")
+        jobs_cons = await _constraints(conn, "memory_jobs")
         for name, definition in {
             **turns_cons,
             **chunks_cons,
             **messages_cons,
             **summaries_cons,
             **reflections_cons,
+            **jobs_cons,
         }.items():
             print(f"  {name}: {definition}")
 
@@ -452,9 +485,16 @@ async def probe_schema() -> int:
             ("chunks", chunks_cons),
             ("summaries", summaries_cons),
             ("reflections", reflections_cons),
+            ("memory_jobs", jobs_cons),
         ):
             if not any(d.startswith("FOREIGN KEY") for d in cons.values()):
                 failures.append(f"{table} 缺外键")
+        if not any("FOREIGN KEY (session_id) REFERENCES sessions(id)" in d for d in jobs_cons.values()):
+            failures.append("memory_jobs.session_id 缺指向 sessions(id) 的外键")
+        if not any("task_type = 'turn'" in d and "stage IS NOT NULL" in d for d in jobs_cons.values()):
+            failures.append("memory_jobs 缺 task_type / stage 联动 CHECK")
+        if not any("'fact_index'" in d for d in jobs_cons.values()):
+            failures.append("memory_jobs 缺 stage 取值 CHECK")
         for table, cons in (("summaries", summaries_cons), ("reflections", reflections_cons)):
             if not any("UNIQUE (session_id, version)" in d for d in cons.values()):
                 failures.append(f"{table} 缺 UNIQUE (session_id, version)")
@@ -535,6 +575,83 @@ async def probe_schema() -> int:
             )
             reflection_id = (await cur.fetchone())[0]
 
+            await cur.execute(
+                "INSERT INTO memory_jobs (task_type, session_id, turn_id, stage, status) "
+                "VALUES ('turn', %s, %s, 'embed', 'pending')",
+                (session_id, turn_id),
+            )
+            try:
+                await cur.execute(
+                    "INSERT INTO memory_jobs (task_type, session_id, turn_id, stage, status) "
+                    "VALUES ('turn', %s, %s, 'embed', 'pending')",
+                    (session_id, turn_id),
+                )
+                dup_job_turn = "未拒绝（异常）"
+            except UniqueViolation:
+                dup_job_turn = "UniqueViolation"
+
+            await cur.execute(
+                "INSERT INTO memory_jobs (task_type, session_id, range_start, range_end, status) "
+                "VALUES ('summarize', %s, 1, 4, 'pending')",
+                (session_id,),
+            )
+            try:
+                await cur.execute(
+                    "INSERT INTO memory_jobs (task_type, session_id, range_start, range_end, status) "
+                    "VALUES ('summarize', %s, 1, 4, 'pending')",
+                    (session_id,),
+                )
+                dup_job_range = "未拒绝（异常）"
+            except UniqueViolation:
+                dup_job_range = "UniqueViolation"
+
+            # 两套键互不误伤：两条 turn 行共享 (task_type, session_id, range_start, range_end)，
+            # 第二个索引的 WHERE 把它们排除在外，所以都能插入
+            try:
+                await cur.execute(
+                    "INSERT INTO memory_jobs (task_type, session_id, turn_id, stage, "
+                    "range_start, range_end, status) VALUES ('turn', %s, %s, 'extract', 1, 4, 'pending')",
+                    (session_id, turn_id),
+                )
+                await cur.execute(
+                    "INSERT INTO memory_jobs (task_type, session_id, turn_id, stage, "
+                    "range_start, range_end, status) VALUES ('turn', %s, %s, 'resolve', 1, 4, 'pending')",
+                    (session_id, turn_id),
+                )
+                key_isolation = "两条 turn 行均插入成功（第二个索引不约束 turn 行）"
+            except UniqueViolation:
+                key_isolation = "被第二个索引误伤（异常）"
+
+            try:
+                await cur.execute(
+                    "INSERT INTO memory_jobs (task_type, session_id, turn_id, stage, status) "
+                    "VALUES ('turn', %s, %s, NULL, 'pending')",
+                    (session_id, turn_id),
+                )
+                shape_turn = "未拒绝（异常）"
+            except CheckViolation:
+                shape_turn = "CheckViolation"
+
+            try:
+                await cur.execute(
+                    "INSERT INTO memory_jobs (task_type, session_id, stage, range_start, range_end, status) "
+                    "VALUES ('summarize', %s, 'embed', 1, 4, 'pending')",
+                    (session_id,),
+                )
+                shape_range = "未拒绝（异常）"
+            except CheckViolation:
+                shape_range = "CheckViolation"
+
+            try:
+                await cur.execute(
+                    "INSERT INTO memory_jobs (task_type, session_id, turn_id, stage, status) "
+                    "VALUES ('turn', %s, %s, 'summarize', 'pending')",
+                    (session_id, turn_id),
+                )
+                stage_enum = "未拒绝（异常）"
+            except CheckViolation:
+                stage_enum = "CheckViolation"
+
         print(f"  turns 二次插入同 (session_id, turn_index)  -> {dup_turn}")
         print(f"  turns 插入 turn_index=0                     -> {check_turn}")
         print(f"  chunks 二次插入同 (turn_id, seq)            -> {dup_chunk}")
@@ -542,6 +659,12 @@ async def probe_schema() -> int:
         print(f"  summaries 二次插入同 (session_id, version)  -> {dup_summary}")
         print(f"  summaries 插入 range_start=0                -> {check_range}")
         print(f"  summaries.id / reflections.id               -> {summary_id} / {reflection_id}")
+        print(f"  memory_jobs 二次插入同 (turn_id, stage)     -> {dup_job_turn}")
+        print(f"  memory_jobs 二次插入同 (task_type, session_id, range) -> {dup_job_range}")
+        print(f"  memory_jobs 两套键互不误伤                  -> {key_isolation}")
+        print(f"  memory_jobs turn 任务缺 stage               -> {shape_turn}")
+        print(f"  memory_jobs 非 turn 任务带 stage            -> {shape_range}")
+        print(f"  memory_jobs stage='summarize'               -> {stage_enum}")
         if dup_turn != "UniqueViolation":
             failures.append("turns 的 UNIQUE (session_id, turn_index) 未生效")
         if check_turn != "CheckViolation":
@@ -552,6 +675,16 @@ async def probe_schema() -> int:
             failures.append("summaries 的 UNIQUE (session_id, version) 未生效")
         if check_range != "CheckViolation":
             failures.append("summaries 的 range CHECK 未生效")
+        if dup_job_turn != "UniqueViolation":
+            failures.append("memory_jobs 的 turn 键 (turn_id, stage) 未生效")
+        if dup_job_range != "UniqueViolation":
+            failures.append("memory_jobs 的非 turn 键 (task_type, session_id, range) 未生效")
+        if not key_isolation.startswith("两条 turn 行均插入成功"):
+            failures.append("memory_jobs 两套键互相误伤")
+        if shape_turn != "CheckViolation" or shape_range != "CheckViolation":
+            failures.append("memory_jobs 的 task_type / stage 联动 CHECK 未生效")
+        if stage_enum != "CheckViolation":
+            failures.append("memory_jobs 的 stage 取值 CHECK 未生效（summarize 不得进 stage 枚举）")
     finally:
         if session_id is not None:
             async with conn.cursor() as cur:
@@ -560,7 +693,7 @@ async def probe_schema() -> int:
                 residue = (await cur.fetchone())[0]
             print(
                 f"\n  cleanup：探针 session 已删除（残留 {residue} 行，"
-                "级联清理 turns / chunks / summaries / reflections）"
+                "级联清理 turns / chunks / summaries / reflections / memory_jobs）"
             )
         await pool.putconn(conn)
 
