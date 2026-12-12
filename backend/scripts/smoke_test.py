@@ -381,26 +381,63 @@ async def probe_schema() -> int:
             default_row = await cur.fetchone()
             await cur.execute(
                 "SELECT indexname FROM pg_indexes WHERE schemaname = 'public' "
-                "AND indexname IN ('ix_messages_turn_id', 'ix_chunks_turn_id') ORDER BY indexname"
+                "AND indexname IN ('ix_messages_turn_id', 'ix_chunks_turn_id', "
+                "'ix_summaries_session_range', 'ix_reflections_session_range') ORDER BY indexname"
             )
             indexes = [row[0] for row in await cur.fetchall()]
+            await cur.execute(
+                "SELECT table_name, column_name, is_nullable, column_default "
+                "FROM information_schema.columns WHERE table_schema = 'public' "
+                "AND table_name IN ('summaries', 'reflections') "
+                "AND column_name IN ('session_id', 'range_start', 'range_end', 'stale', 'stale_reason') "
+                "ORDER BY table_name, column_name"
+            )
+            derived_columns = await cur.fetchall()
         print(f"  tables  = {tables}")
         print(f"  indexes = {indexes}")
         print(f"  mb_entity_id 序列存在 = {has_sequence}；chunks.id 默认值 = {default_row[0] if default_row else None}")
-        for table in ("sessions", "turns", "messages", "chunks"):
+        for row in derived_columns:
+            print(f"  {row[0]}.{row[1]}: nullable={row[2]} default={row[3]}")
+        for table in ("sessions", "turns", "messages", "chunks", "summaries", "reflections"):
             if table not in tables:
                 failures.append(f"缺表 {table}")
         if not has_sequence:
             failures.append("缺序列 mb_entity_id")
         if not default_row or "mb_entity_id" not in (default_row[0] or ""):
             failures.append("chunks.id 默认值不是 nextval('mb_entity_id')")
-        if indexes != ["ix_chunks_turn_id", "ix_messages_turn_id"]:
+        if indexes != [
+            "ix_chunks_turn_id",
+            "ix_messages_turn_id",
+            "ix_reflections_session_range",
+            "ix_summaries_session_range",
+        ]:
             failures.append(f"索引缺失或多余：{indexes}")
+        for table in ("summaries", "reflections"):
+            for column in ("session_id", "range_start", "range_end", "stale"):
+                if not any(r[0] == table and r[1] == column and r[2] == "NO" for r in derived_columns):
+                    failures.append(f"{table}.{column} 应为 NOT NULL")
+            if not any(
+                r[0] == table and r[1] == "stale" and (r[3] or "").startswith("false")
+                for r in derived_columns
+            ):
+                failures.append(f"{table}.stale 默认值应为 false")
+            if not any(
+                r[0] == table and r[1] == "stale_reason" and r[2] == "YES" for r in derived_columns
+            ):
+                failures.append(f"{table}.stale_reason 应可空")
 
         turns_cons = await _constraints(conn, "turns")
         chunks_cons = await _constraints(conn, "chunks")
         messages_cons = await _constraints(conn, "messages")
-        for name, definition in {**turns_cons, **chunks_cons, **messages_cons}.items():
+        summaries_cons = await _constraints(conn, "summaries")
+        reflections_cons = await _constraints(conn, "reflections")
+        for name, definition in {
+            **turns_cons,
+            **chunks_cons,
+            **messages_cons,
+            **summaries_cons,
+            **reflections_cons,
+        }.items():
             print(f"  {name}: {definition}")
 
         if "uq_turns_session_turn_index" not in turns_cons:
@@ -409,9 +446,22 @@ async def probe_schema() -> int:
             failures.append("chunks 缺 UNIQUE (turn_id, seq)")
         if not any("turn_index >= 1" in d for d in turns_cons.values()):
             failures.append("turns 缺 CHECK (turn_index >= 1)")
-        for table, cons in (("turns", turns_cons), ("messages", messages_cons), ("chunks", chunks_cons)):
+        for table, cons in (
+            ("turns", turns_cons),
+            ("messages", messages_cons),
+            ("chunks", chunks_cons),
+            ("summaries", summaries_cons),
+            ("reflections", reflections_cons),
+        ):
             if not any(d.startswith("FOREIGN KEY") for d in cons.values()):
                 failures.append(f"{table} 缺外键")
+        for table, cons in (("summaries", summaries_cons), ("reflections", reflections_cons)):
+            if not any("UNIQUE (session_id, version)" in d for d in cons.values()):
+                failures.append(f"{table} 缺 UNIQUE (session_id, version)")
+            if not any("1 <= range_start" in d and "range_start <= range_end" in d for d in cons.values()):
+                failures.append(f"{table} 缺 range CHECK")
+            if not any("FOREIGN KEY (stale_reason) REFERENCES facts(id)" in d for d in cons.values()):
+                failures.append(f"{table}.stale_reason 缺指向 facts(id) 的外键")
 
         print("\n=== 行为：唯一性与 CHECK ===")
         async with conn.cursor() as cur:
@@ -453,23 +503,65 @@ async def probe_schema() -> int:
             except UniqueViolation:
                 dup_chunk = "UniqueViolation"
 
+            await cur.execute(
+                "INSERT INTO summaries (session_id, version, range_start, range_end, "
+                "topic, open_items, tone) VALUES (%s, 1, 1, 4, %s, %s, %s) RETURNING id",
+                (session_id, "topic", "none", "calm"),
+            )
+            summary_id = (await cur.fetchone())[0]
+            try:
+                await cur.execute(
+                    "INSERT INTO summaries (session_id, version, range_start, range_end, "
+                    "topic, open_items, tone) VALUES (%s, 1, 5, 8, %s, %s, %s)",
+                    (session_id, "dup", "none", "calm"),
+                )
+                dup_summary = "未拒绝（异常）"
+            except UniqueViolation:
+                dup_summary = "UniqueViolation"
+            try:
+                await cur.execute(
+                    "INSERT INTO summaries (session_id, version, range_start, range_end, "
+                    "topic, open_items, tone) VALUES (%s, 2, 0, 8, %s, %s, %s)",
+                    (session_id, "bad range", "none", "calm"),
+                )
+                check_range = "未拒绝（异常）"
+            except CheckViolation:
+                check_range = "CheckViolation"
+
+            await cur.execute(
+                "INSERT INTO reflections (session_id, version, range_start, range_end, content) "
+                "VALUES (%s, 1, 1, 1, %s) RETURNING id",
+                (session_id, "single turn reflection"),
+            )
+            reflection_id = (await cur.fetchone())[0]
+
         print(f"  turns 二次插入同 (session_id, turn_index)  -> {dup_turn}")
         print(f"  turns 插入 turn_index=0                     -> {check_turn}")
         print(f"  chunks 二次插入同 (turn_id, seq)            -> {dup_chunk}")
         print(f"  chunks.id 来自共享序列                      -> {chunk_id}")
+        print(f"  summaries 二次插入同 (session_id, version)  -> {dup_summary}")
+        print(f"  summaries 插入 range_start=0                -> {check_range}")
+        print(f"  summaries.id / reflections.id               -> {summary_id} / {reflection_id}")
         if dup_turn != "UniqueViolation":
             failures.append("turns 的 UNIQUE (session_id, turn_index) 未生效")
         if check_turn != "CheckViolation":
             failures.append("turns 的 CHECK (turn_index >= 1) 未生效")
         if dup_chunk != "UniqueViolation":
             failures.append("chunks 的 UNIQUE (turn_id, seq) 未生效")
+        if dup_summary != "UniqueViolation":
+            failures.append("summaries 的 UNIQUE (session_id, version) 未生效")
+        if check_range != "CheckViolation":
+            failures.append("summaries 的 range CHECK 未生效")
     finally:
         if session_id is not None:
             async with conn.cursor() as cur:
                 await cur.execute("DELETE FROM sessions WHERE id = %s", (session_id,))
                 await cur.execute("SELECT count(*) FROM sessions WHERE id = %s", (session_id,))
                 residue = (await cur.fetchone())[0]
-            print(f"\n  cleanup：探针 session 已删除（残留 {residue} 行，级联清理 turns / chunks）")
+            print(
+                f"\n  cleanup：探针 session 已删除（残留 {residue} 行，"
+                "级联清理 turns / chunks / summaries / reflections）"
+            )
         await pool.putconn(conn)
 
     print("\n=== 断言结果 ===")
