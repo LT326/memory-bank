@@ -76,7 +76,9 @@ def build_schema() -> CollectionSchema:
         ),
     ]
 
-    return CollectionSchema(fields=fields, functions=functions, enable_dynamic_field=False)
+    return CollectionSchema(
+        fields=fields, functions=functions, enable_dynamic_field=False
+    )
 
 
 def init_collection(client: MilvusClient, name: str) -> None:

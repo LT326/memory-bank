@@ -50,57 +50,65 @@ async def main() -> int:
 
     conn = await AsyncConnection.connect(**_admin_conninfo(env), autocommit=True)  # type: ignore[arg-type]
     async with conn, conn.cursor() as cur:
-            await cur.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (APP_ROLE,))
-            role_exists = await cur.fetchone() is not None
+        await cur.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (APP_ROLE,))
+        role_exists = await cur.fetchone() is not None
 
-            role_sql = sql.SQL(
-                "{} {} WITH LOGIN PASSWORD {} NOSUPERUSER NOCREATEDB NOCREATEROLE"
-            )
-            if role_exists:
-                await cur.execute(
-                    role_sql.format(
-                        sql.SQL("ALTER ROLE"), sql.Identifier(APP_ROLE), sql.Literal(app_password)
-                    )
+        role_sql = sql.SQL(
+            "{} {} WITH LOGIN PASSWORD {} NOSUPERUSER NOCREATEDB NOCREATEROLE"
+        )
+        if role_exists:
+            await cur.execute(
+                role_sql.format(
+                    sql.SQL("ALTER ROLE"),
+                    sql.Identifier(APP_ROLE),
+                    sql.Literal(app_password),
                 )
-                role_action = "ALTER ROLE（角色已存在，同步口令与属性）"
-            else:
-                await cur.execute(
-                    role_sql.format(
-                        sql.SQL("CREATE ROLE"), sql.Identifier(APP_ROLE), sql.Literal(app_password)
-                    )
+            )
+            role_action = "ALTER ROLE（角色已存在，同步口令与属性）"
+        else:
+            await cur.execute(
+                role_sql.format(
+                    sql.SQL("CREATE ROLE"),
+                    sql.Identifier(APP_ROLE),
+                    sql.Literal(app_password),
                 )
-                role_action = "CREATE ROLE"
-
-            await cur.execute(
-                sql.SQL("GRANT CREATE ON SCHEMA public TO {}").format(sql.Identifier(APP_ROLE))
             )
+            role_action = "CREATE ROLE"
 
-            await cur.execute(
-                "SELECT tableowner FROM pg_tables "
-                "WHERE schemaname = 'public' AND tablename = 'alembic_version'"
+        await cur.execute(
+            sql.SQL("GRANT CREATE ON SCHEMA public TO {}").format(
+                sql.Identifier(APP_ROLE)
             )
-            row = await cur.fetchone()
-            if row is None:
-                owner_action = "跳过（alembic_version 不存在，全新库尚未迁移）"
-            elif row[0] == APP_ROLE:
-                owner_action = "跳过（属主已是 mb_app）"
-            else:
-                await cur.execute(
-                    sql.SQL("ALTER TABLE alembic_version OWNER TO {}").format(
-                        sql.Identifier(APP_ROLE)
-                    )
+        )
+
+        await cur.execute(
+            "SELECT tableowner FROM pg_tables "
+            "WHERE schemaname = 'public' AND tablename = 'alembic_version'"
+        )
+        row = await cur.fetchone()
+        if row is None:
+            owner_action = "跳过（alembic_version 不存在，全新库尚未迁移）"
+        elif row[0] == APP_ROLE:
+            owner_action = "跳过（属主已是 mb_app）"
+        else:
+            await cur.execute(
+                sql.SQL("ALTER TABLE alembic_version OWNER TO {}").format(
+                    sql.Identifier(APP_ROLE)
                 )
-                owner_action = f"ALTER TABLE alembic_version OWNER TO {APP_ROLE}（原属主 {row[0]}）"
+            )
+            owner_action = (
+                f"ALTER TABLE alembic_version OWNER TO {APP_ROLE}（原属主 {row[0]}）"
+            )
 
-            await cur.execute(
-                "SELECT rolsuper, rolcreatedb, rolcreaterole FROM pg_roles WHERE rolname = %s",
-                (APP_ROLE,),
-            )
-            flags = await cur.fetchone()
-            await cur.execute(
-                "SELECT has_schema_privilege(%s, 'public', 'CREATE')", (APP_ROLE,)
-            )
-            can_create = (await cur.fetchone())[0]
+        await cur.execute(
+            "SELECT rolsuper, rolcreatedb, rolcreaterole FROM pg_roles WHERE rolname = %s",
+            (APP_ROLE,),
+        )
+        flags = await cur.fetchone()
+        await cur.execute(
+            "SELECT has_schema_privilege(%s, 'public', 'CREATE')", (APP_ROLE,)
+        )
+        can_create = (await cur.fetchone())[0]
 
     print(f"role   : {role_action}")
     print("grant  : GRANT CREATE ON SCHEMA public（天然幂等）")

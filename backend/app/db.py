@@ -14,7 +14,7 @@ from psycopg_pool import AsyncConnectionPool
 
 from app.config import get_settings
 
-#模块级变量，进程内单例连接池
+# 模块级变量，进程内单例连接池
 _pool: AsyncConnectionPool | None = None
 _pool_closed = False
 

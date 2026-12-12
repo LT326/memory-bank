@@ -33,3 +33,8 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["app"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["pg: 需要真实 PostgreSQL（本机真跑；CI 不跑，默认 deselect）"]
+addopts = "-m 'not pg'"

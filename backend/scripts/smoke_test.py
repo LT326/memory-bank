@@ -107,7 +107,9 @@ async def aux_json_call(prompt: str) -> dict:
             "prompt_tokens": getattr(usage, "prompt_tokens", None),
             "completion_tokens": getattr(usage, "completion_tokens", None),
             "prompt_cache_hit_tokens": getattr(usage, "prompt_cache_hit_tokens", None),
-            "prompt_cache_miss_tokens": getattr(usage, "prompt_cache_miss_tokens", None),
+            "prompt_cache_miss_tokens": getattr(
+                usage, "prompt_cache_miss_tokens", None
+            ),
             "attempts": attempt,
         }
         if content.strip():
@@ -242,11 +244,17 @@ async def probe_embedding() -> int:
     for index, batch in enumerate(batches, start=1):
         batch_vectors = await embed(batch)
         dims = {len(vector) for vector in batch_vectors}
-        print(f"  批 {index}: 行数={len(batch)} 返回={len(batch_vectors)} dims={sorted(dims)}")
+        print(
+            f"  批 {index}: 行数={len(batch)} 返回={len(batch_vectors)} dims={sorted(dims)}"
+        )
         if len(batch_vectors) != len(batch):
-            failures.append(f"批 {index} 返回 {len(batch_vectors)} 条，输入 {len(batch)} 行")
+            failures.append(
+                f"批 {index} 返回 {len(batch_vectors)} 条，输入 {len(batch)} 行"
+            )
         if dims != {cfg.embedding_dim}:
-            failures.append(f"批 {index} 维度 {sorted(dims)}，期望全为 {cfg.embedding_dim}")
+            failures.append(
+                f"批 {index} 维度 {sorted(dims)}，期望全为 {cfg.embedding_dim}"
+            )
 
     print("\n=== 断言结果 ===")
     if failures:
@@ -338,7 +346,9 @@ async def probe_pg() -> int:
     async with connection() as route_conn, route_conn.cursor() as cur:
         await cur.execute("SELECT 2")
         second_select = (await cur.fetchone())[0]
-    print(f"  借出/归还各一次：SELECT 1 = {first_select}；归还后再次借用：SELECT 2 = {second_select}")
+    print(
+        f"  借出/归还各一次：SELECT 1 = {first_select}；归还后再次借用：SELECT 2 = {second_select}"
+    )
     if first_select != 1 or second_select != 2:
         failures.append("connection() 借出/归还或归还后池可用性异常")
 
@@ -348,22 +358,32 @@ async def probe_pg() -> int:
         async with transaction(tx_conn) as scoped:
             inside = TransactionStatus(scoped.pgconn.transaction_status).name
             async with scoped.cursor() as cur:
-                await cur.execute("INSERT INTO sessions (title) VALUES (%s)", ("tx commit",))
+                await cur.execute(
+                    "INSERT INTO sessions (title) VALUES (%s)", ("tx commit",)
+                )
         after = TransactionStatus(tx_conn.pgconn.transaction_status).name
         async with tx_conn.cursor() as cur:
-            await cur.execute("SELECT count(*) FROM sessions WHERE title = %s", ("tx commit",))
+            await cur.execute(
+                "SELECT count(*) FROM sessions WHERE title = %s", ("tx commit",)
+            )
             committed = (await cur.fetchone())[0]
         try:
             async with transaction(tx_conn) as scoped:
                 async with scoped.cursor() as cur:
-                    await cur.execute("INSERT INTO sessions (title) VALUES (%s)", ("tx rollback",))
+                    await cur.execute(
+                        "INSERT INTO sessions (title) VALUES (%s)", ("tx rollback",)
+                    )
                 raise RuntimeError("force rollback")
         except RuntimeError:
             pass
         async with tx_conn.cursor() as cur:
-            await cur.execute("SELECT count(*) FROM sessions WHERE title = %s", ("tx rollback",))
+            await cur.execute(
+                "SELECT count(*) FROM sessions WHERE title = %s", ("tx rollback",)
+            )
             rolled_back = (await cur.fetchone())[0]
-            await cur.execute("DELETE FROM sessions WHERE title IN ('tx commit', 'tx rollback')")
+            await cur.execute(
+                "DELETE FROM sessions WHERE title IN ('tx commit', 'tx rollback')"
+            )
     print(f"  事务前 / 事务中 / 事务后 status = {before} / {inside} / {after}")
     print(f"  提交后可见行数 = {committed}；异常回滚后可见行数 = {rolled_back}")
     if (before, inside, after) != ("IDLE", "INTRANS", "IDLE"):
@@ -445,8 +465,10 @@ async def probe_schema() -> int:
                 "SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename"
             )
             tables = [row[0] for row in await cur.fetchall()]
-            await cur.execute("SELECT 1 FROM pg_sequences WHERE schemaname = 'public' "
-                              "AND sequencename = 'mb_entity_id'")
+            await cur.execute(
+                "SELECT 1 FROM pg_sequences WHERE schemaname = 'public' "
+                "AND sequencename = 'mb_entity_id'"
+            )
             has_sequence = await cur.fetchone() is not None
             await cur.execute(
                 "SELECT column_default FROM information_schema.columns "
@@ -464,7 +486,9 @@ async def probe_schema() -> int:
                 "SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = 'public' "
                 "AND indexname IN ('uq_memory_jobs_turn_stage', 'uq_memory_jobs_range')"
             )
-            job_indexes = {name: definition for name, definition in await cur.fetchall()}
+            job_indexes = {
+                name: definition for name, definition in await cur.fetchall()
+            }
             await cur.execute(
                 "SELECT table_name, column_name, is_nullable, column_default "
                 "FROM information_schema.columns WHERE table_schema = 'public' "
@@ -476,7 +500,9 @@ async def probe_schema() -> int:
             derived_columns = await cur.fetchall()
         print(f"  tables  = {tables}")
         print(f"  indexes = {indexes}")
-        print(f"  mb_entity_id 序列存在 = {has_sequence}；chunks.id 默认值 = {default_row[0] if default_row else None}")
+        print(
+            f"  mb_entity_id 序列存在 = {has_sequence}；chunks.id 默认值 = {default_row[0] if default_row else None}"
+        )
         for row in derived_columns:
             print(f"  {row[0]}.{row[1]}: nullable={row[2]} default={row[3]}")
         for table in (
@@ -511,15 +537,26 @@ async def probe_schema() -> int:
             failures.append("uq_memory_jobs_turn_stage 不是 (turn_id, stage) 唯一索引")
         if "task_type = 'turn'" not in turn_key:
             failures.append("uq_memory_jobs_turn_stage 缺 WHERE task_type='turn'")
-        if "UNIQUE" not in range_key or "(task_type, session_id, range_start, range_end)" not in range_key:
-            failures.append("uq_memory_jobs_range 不是 (task_type, session_id, range_start, range_end) 唯一索引")
+        if (
+            "UNIQUE" not in range_key
+            or "(task_type, session_id, range_start, range_end)" not in range_key
+        ):
+            failures.append(
+                "uq_memory_jobs_range 不是 (task_type, session_id, range_start, range_end) 唯一索引"
+            )
         if "task_type <> 'turn'" not in range_key:
             failures.append("uq_memory_jobs_range 缺 WHERE task_type<>'turn'")
-        if not any(r[0] == "memory_jobs" and r[1] == "session_id" and r[2] == "NO" for r in derived_columns):
+        if not any(
+            r[0] == "memory_jobs" and r[1] == "session_id" and r[2] == "NO"
+            for r in derived_columns
+        ):
             failures.append("memory_jobs.session_id 应为 NOT NULL")
         for table in ("summaries", "reflections"):
             for column in ("session_id", "range_start", "range_end", "stale"):
-                if not any(r[0] == table and r[1] == column and r[2] == "NO" for r in derived_columns):
+                if not any(
+                    r[0] == table and r[1] == column and r[2] == "NO"
+                    for r in derived_columns
+                ):
                     failures.append(f"{table}.{column} 应为 NOT NULL")
             if not any(
                 r[0] == table and r[1] == "stale" and (r[3] or "").startswith("false")
@@ -527,7 +564,8 @@ async def probe_schema() -> int:
             ):
                 failures.append(f"{table}.stale 默认值应为 false")
             if not any(
-                r[0] == table and r[1] == "stale_reason" and r[2] == "YES" for r in derived_columns
+                r[0] == table and r[1] == "stale_reason" and r[2] == "YES"
+                for r in derived_columns
             ):
                 failures.append(f"{table}.stale_reason 应可空")
 
@@ -563,23 +601,41 @@ async def probe_schema() -> int:
         ):
             if not any(d.startswith("FOREIGN KEY") for d in cons.values()):
                 failures.append(f"{table} 缺外键")
-        if not any("FOREIGN KEY (session_id) REFERENCES sessions(id)" in d for d in jobs_cons.values()):
+        if not any(
+            "FOREIGN KEY (session_id) REFERENCES sessions(id)" in d
+            for d in jobs_cons.values()
+        ):
             failures.append("memory_jobs.session_id 缺指向 sessions(id) 的外键")
-        if not any("task_type = 'turn'" in d and "stage IS NOT NULL" in d for d in jobs_cons.values()):
+        if not any(
+            "task_type = 'turn'" in d and "stage IS NOT NULL" in d
+            for d in jobs_cons.values()
+        ):
             failures.append("memory_jobs 缺 task_type / stage 联动 CHECK")
         if not any("'fact_index'" in d for d in jobs_cons.values()):
             failures.append("memory_jobs 缺 stage 取值 CHECK")
-        for table, cons in (("summaries", summaries_cons), ("reflections", reflections_cons)):
+        for table, cons in (
+            ("summaries", summaries_cons),
+            ("reflections", reflections_cons),
+        ):
             if not any("UNIQUE (session_id, version)" in d for d in cons.values()):
                 failures.append(f"{table} 缺 UNIQUE (session_id, version)")
-            if not any("1 <= range_start" in d and "range_start <= range_end" in d for d in cons.values()):
+            if not any(
+                "1 <= range_start" in d and "range_start <= range_end" in d
+                for d in cons.values()
+            ):
                 failures.append(f"{table} 缺 range CHECK")
-            if not any("FOREIGN KEY (stale_reason) REFERENCES facts(id)" in d for d in cons.values()):
+            if not any(
+                "FOREIGN KEY (stale_reason) REFERENCES facts(id)" in d
+                for d in cons.values()
+            ):
                 failures.append(f"{table}.stale_reason 缺指向 facts(id) 的外键")
 
         print("\n=== 行为：唯一性与 CHECK ===")
         async with conn.cursor() as cur:
-            await cur.execute("INSERT INTO sessions (title) VALUES (%s) RETURNING id", ("schema probe",))
+            await cur.execute(
+                "INSERT INTO sessions (title) VALUES (%s) RETURNING id",
+                ("schema probe",),
+            )
             session_id = (await cur.fetchone())[0]
             await cur.execute(
                 "INSERT INTO turns (session_id, turn_index) VALUES (%s, 1) RETURNING id",
@@ -589,7 +645,8 @@ async def probe_schema() -> int:
 
             try:
                 await cur.execute(
-                    "INSERT INTO turns (session_id, turn_index) VALUES (%s, 1)", (session_id,)
+                    "INSERT INTO turns (session_id, turn_index) VALUES (%s, 1)",
+                    (session_id,),
                 )
                 dup_turn = "未拒绝（异常）"
             except UniqueViolation:
@@ -597,7 +654,8 @@ async def probe_schema() -> int:
 
             try:
                 await cur.execute(
-                    "INSERT INTO turns (session_id, turn_index) VALUES (%s, 0)", (session_id,)
+                    "INSERT INTO turns (session_id, turn_index) VALUES (%s, 0)",
+                    (session_id,),
                 )
                 check_turn = "未拒绝（异常）"
             except CheckViolation:
@@ -732,9 +790,13 @@ async def probe_schema() -> int:
         print(f"  chunks.id 来自共享序列                      -> {chunk_id}")
         print(f"  summaries 二次插入同 (session_id, version)  -> {dup_summary}")
         print(f"  summaries 插入 range_start=0                -> {check_range}")
-        print(f"  summaries.id / reflections.id               -> {summary_id} / {reflection_id}")
+        print(
+            f"  summaries.id / reflections.id               -> {summary_id} / {reflection_id}"
+        )
         print(f"  memory_jobs 二次插入同 (turn_id, stage)     -> {dup_job_turn}")
-        print(f"  memory_jobs 二次插入同 (task_type, session_id, range) -> {dup_job_range}")
+        print(
+            f"  memory_jobs 二次插入同 (task_type, session_id, range) -> {dup_job_range}"
+        )
         print(f"  memory_jobs 两套键互不误伤                  -> {key_isolation}")
         print(f"  memory_jobs turn 任务缺 stage               -> {shape_turn}")
         print(f"  memory_jobs 非 turn 任务带 stage            -> {shape_range}")
@@ -752,18 +814,24 @@ async def probe_schema() -> int:
         if dup_job_turn != "UniqueViolation":
             failures.append("memory_jobs 的 turn 键 (turn_id, stage) 未生效")
         if dup_job_range != "UniqueViolation":
-            failures.append("memory_jobs 的非 turn 键 (task_type, session_id, range) 未生效")
+            failures.append(
+                "memory_jobs 的非 turn 键 (task_type, session_id, range) 未生效"
+            )
         if not key_isolation.startswith("两条 turn 行均插入成功"):
             failures.append("memory_jobs 两套键互相误伤")
         if shape_turn != "CheckViolation" or shape_range != "CheckViolation":
             failures.append("memory_jobs 的 task_type / stage 联动 CHECK 未生效")
         if stage_enum != "CheckViolation":
-            failures.append("memory_jobs 的 stage 取值 CHECK 未生效（summarize 不得进 stage 枚举）")
+            failures.append(
+                "memory_jobs 的 stage 取值 CHECK 未生效（summarize 不得进 stage 枚举）"
+            )
     finally:
         if session_id is not None:
             async with conn.cursor() as cur:
                 await cur.execute("DELETE FROM sessions WHERE id = %s", (session_id,))
-                await cur.execute("SELECT count(*) FROM sessions WHERE id = %s", (session_id,))
+                await cur.execute(
+                    "SELECT count(*) FROM sessions WHERE id = %s", (session_id,)
+                )
                 residue = (await cur.fetchone())[0]
             print(
                 f"\n  cleanup：探针 session 已删除（残留 {residue} 行，"
@@ -796,12 +864,21 @@ async def probe_facts() -> int:
             row = await cur.fetchone()
         indexdef = row[0] if row else None
         print(f"  uq_facts_active = {indexdef}")
-        if not indexdef or "UNIQUE" not in indexdef or "status = 'active'" not in indexdef:
-            failures.append("uq_facts_active 缺失，或不是带 WHERE status='active' 的唯一索引")
+        if (
+            not indexdef
+            or "UNIQUE" not in indexdef
+            or "status = 'active'" not in indexdef
+        ):
+            failures.append(
+                "uq_facts_active 缺失，或不是带 WHERE status='active' 的唯一索引"
+            )
 
         print("\n=== 重复确认（ON CONFLICT ... WHERE status='active'）===")
         async with conn.cursor() as cur:
-            await cur.execute("INSERT INTO sessions (title) VALUES (%s) RETURNING id", ("facts probe",))
+            await cur.execute(
+                "INSERT INTO sessions (title) VALUES (%s) RETURNING id",
+                ("facts probe",),
+            )
             session_id = (await cur.fetchone())[0]
             await cur.execute(
                 "INSERT INTO turns (session_id, turn_index) VALUES (%s, 1) RETURNING id",
@@ -837,8 +914,12 @@ async def probe_facts() -> int:
             )
             row_count = (await cur.fetchone())[0]
 
-        print(f"  首次插入     id={first_id} confirm_count={first_count} last_confirmed_at={first_confirmed}")
-        print(f"  重复确认     id={again_id} confirm_count={again_count} last_confirmed_at={again_confirmed}")
+        print(
+            f"  首次插入     id={first_id} confirm_count={first_count} last_confirmed_at={first_confirmed}"
+        )
+        print(
+            f"  重复确认     id={again_id} confirm_count={again_count} last_confirmed_at={again_confirmed}"
+        )
         print(f"  该三元组行数 = {row_count}（期望 1，upsert 未新增行）")
         if again_id != first_id:
             failures.append("重复确认插入了新行，不是 upsert")
@@ -898,7 +979,9 @@ async def probe_facts() -> int:
             await cur.execute("DELETE FROM facts WHERE object = %s", (probe_object,))
             if session_id is not None:
                 await cur.execute("DELETE FROM sessions WHERE id = %s", (session_id,))
-            await cur.execute("SELECT count(*) FROM facts WHERE object = %s", (probe_object,))
+            await cur.execute(
+                "SELECT count(*) FROM facts WHERE object = %s", (probe_object,)
+            )
             residue = (await cur.fetchone())[0]
         print(f"\n  cleanup：探针数据已删除（facts 残留 {residue} 行）")
         await pool.putconn(conn)
@@ -929,11 +1012,17 @@ async def probe_predicates() -> int:
         by_display = predicates.get_predicate("喜欢")
         print(f"  get_predicate('likes') = {likes}")
         print(f"  get_predicate('喜欢')  = {by_display}")
-        if likes is None or likes.display_name != "喜欢" or likes.cardinality != "multi":
+        if (
+            likes is None
+            or likes.display_name != "喜欢"
+            or likes.cardinality != "multi"
+        ):
             failures.append("likes 词条缺失或属性不对")
         if by_display is not likes:
             failures.append("display_name 不能反查回同一个词条")
-        pinned = {p.name: p.priority for p in predicates.PREDICATES.values() if p.pinned}
+        pinned = {
+            p.name: p.priority for p in predicates.PREDICATES.values() if p.pinned
+        }
         print(f"  pinned 词条与权重 = {pinned}")
         if pinned != {"name": 100, "birthday": 95, "allergy": 95}:
             failures.append(f"pinned 词条或权重与 §5.2 不符：{pinned}")
@@ -949,14 +1038,18 @@ async def probe_predicates() -> int:
 
         records.clear()
         unknown_subject = predicates.canonical_subject("我的同事小红")
-        print(f"  canonical_subject('我的同事小红') = {unknown_subject}；日志 = {records}")
+        print(
+            f"  canonical_subject('我的同事小红') = {unknown_subject}；日志 = {records}"
+        )
         if unknown_subject is not None:
             failures.append("表外 subject 未返回 None")
         if not any("unknown_subject" in message for message in records):
             failures.append("表外 subject 未记 unknown_subject 日志")
 
         print("\n=== subject alias → canonical ===")
-        sisters = [predicates.canonical_subject(alias) for alias in ("妹妹", "我妹妹", "小妹")]
+        sisters = [
+            predicates.canonical_subject(alias) for alias in ("妹妹", "我妹妹", "小妹")
+        ]
         print(f"  妹妹 / 我妹妹 / 小妹 -> {sisters}")
         if sisters != ["user.sister"] * 3:
             failures.append(f"妹妹类 alias 未统一到 user.sister：{sisters}")

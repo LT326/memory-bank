@@ -99,7 +99,9 @@ def print_analyzer_tokens(text: str) -> None:
     client = _client()
     name = _collection_name()
     for field, analyzer in (("text", "chinese"), ("text_raw", "standard")):
-        tokens = client.run_analyzer(texts=[text], collection_name=name, field_name=field)
+        tokens = client.run_analyzer(
+            texts=[text], collection_name=name, field_name=field
+        )
         print(f"  [{analyzer}] {tokens[0]}")
 
 
@@ -133,7 +135,9 @@ def main() -> int:
     print("\n=== 冷门英文游戏名（信息项，不参与断言） ===")
     for query in ("Balatro", "balatro"):
         hits = search_hits(client, query, "sparse_raw", limit=1)
-        print(f"  query={query!r:10} field=sparse_raw  top1_pk={hits[0]['pk'] if hits else None}")
+        print(
+            f"  query={query!r:10} field=sparse_raw  top1_pk={hits[0]['pk'] if hits else None}"
+        )
 
     failures: list[str] = []
 
