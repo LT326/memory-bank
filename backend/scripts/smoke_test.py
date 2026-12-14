@@ -1289,7 +1289,9 @@ async def probe_episodic() -> int:
 
         print("\n=== 时间有界加分（窗口来自 parse_time_window）===")
         window = episodic.parse_time_window("昨天", now_dt)
-        boosted = await episodic.retrieve(queries, time_range=window, cfg=cfg)
+        # top-k 放大到覆盖全部样本，命中集合才是结构保证而非靠 α 加分间接保证
+        wide_cfg = cfg.model_copy(update={"retrieve_top_k": len(milvus_pks)})
+        boosted = await episodic.retrieve(queries, time_range=window, cfg=wide_cfg)
         in_range = [r for r in boosted if r.in_time_range]
         print(
             f"  parse_time_window('昨天') = {window}；命中 {[r.pk for r in in_range]}"
@@ -1400,10 +1402,14 @@ async def probe_time_expr() -> int:
     print("\n=== 回归用例（审计修复）===")
     regressions = {
         "大前天": None,
+        "大上周": None,
+        "大上个月": None,
         "上上周": None,
         "上上个月": None,
         "上周五": None,
         "本周五": None,
+        "上周礼拜五": None,
+        "v2025年12月8日": None,
         "订单 SKU-2026-12-08 到哪了": None,
         "订单 2026-12-08-0012": None,
         "12026-12-08": None,
@@ -1413,6 +1419,7 @@ async def probe_time_expr() -> int:
         "2026-13-45": None,
         "版本 2026-13-45 与 2026-12-08": bounds(2026, 12, 8),
         "上周说的 2026-12-08 的事": bounds(2026, 12, 8),
+        "上周的会议": (bounds(2026, 11, 30)[0], bounds(2026, 12, 6)[1]),
     }
     for text, expected in regressions.items():
         try:

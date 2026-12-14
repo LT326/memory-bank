@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, time
+from datetime import UTC, datetime, time, timedelta
+
+import pytest
 
 from app.memory.episodic import parse_time_window
 
@@ -77,6 +79,10 @@ def test_bounds_are_local_wall_clock():
     assert datetime.fromtimestamp(end).time() == time(23, 59, 59)
 
 
+@pytest.mark.skipif(
+    datetime.now().astimezone().utcoffset() == timedelta(0),
+    reason="本地时区偏移为 0 时 aware→本地 的转换与不转换无法区分",
+)
 def test_tz_aware_now_is_converted_to_local():
     aware = datetime(2026, 12, 11, 20, 0, tzinfo=UTC)
     assert parse_time_window("昨天", aware) == parse_time_window(
@@ -85,17 +91,44 @@ def test_tz_aware_now_is_converted_to_local():
 
 
 def test_out_of_range_years_do_not_raise():
+    """越界年份只要求"不抛异常"——`0001` / `1970` / `1234` 是合法过去日期，
+    在 POSIX 上能正常返回区间，只有 Windows 拒绝负 epoch。"""
     for text in ("9999-12-31", "0001-01-01", "1970-01-01", "3001-06-01", "1234-11-22"):
-        assert parse_time_window(text, NOW) is None
+        parse_time_window(text, NOW)
+
+
+def test_future_dates_return_none():
+    assert parse_time_window("3001-06-01", NOW) is None
+    assert parse_time_window("9999-12-31", NOW) is None
+    assert parse_time_window("12月8日", datetime(2026, 1, 5, 9, 0)) is None
+
+
+def test_extreme_now_does_not_raise():
+    assert parse_time_window("本周", datetime.max) is None
+    assert parse_time_window("昨天", datetime.min) is None
 
 
 def test_variants_outside_vocabulary_return_none():
-    for text in ("大前天", "上上周", "上上个月", "上周五", "本周五"):
+    for text in (
+        "大前天",
+        "大上周",
+        "大上个月",
+        "上上周",
+        "上上个月",
+        "上周五",
+        "本周五",
+        "上周礼拜五",
+    ):
         assert parse_time_window(text, NOW) is None
 
 
 def test_identifier_shaped_strings_are_not_dates():
     for text in ("订单 SKU-2026-12-08 到哪了", "订单 2026-12-08-0012", "12026-12-08"):
+        assert parse_time_window(text, NOW) is None
+
+
+def test_year_blocked_by_anchor_does_not_downgrade_to_current_year():
+    for text in ("v2025年12月8日", "ID2025年12月8日", "12026年12月8日"):
         assert parse_time_window(text, NOW) is None
 
 
@@ -107,10 +140,6 @@ def test_first_valid_date_wins_over_invalid_candidate():
 
 def test_explicit_date_beats_keyword():
     assert parse_time_window("上周说的 2026-12-08 的事", NOW) == _bounds(2026, 12, 8)
-
-
-def test_future_date_returns_none():
-    assert parse_time_window("12月8日", datetime(2026, 1, 5, 9, 0)) is None
 
 
 def test_week_boundaries_on_monday_and_sunday():

@@ -35,13 +35,11 @@ _ISO_DATE_RE = re.compile(
 )
 _CN_DATE_RE = re.compile(r"(?<![A-Za-z0-9_-])(?:(\d{4})年)?(\d{1,2})月(\d{1,2})[日号]")
 
-# 关键词规则用负向前瞻/后顾，避免把"大前天""上上周""上上个月""上周五""本周五"误归类：
-# 这些不在六类词表里，正确行为是返回 None 交给 LLM 兜底，而不是给一个"确定但错"的区间。
-_YESTERDAY_RE = re.compile(r"昨天")
-_DAY_BEFORE_RE = re.compile(r"(?<!大)前天")
-_LAST_MONTH_RE = re.compile(r"(?<!上)上个月")
-_LAST_WEEK_RE = re.compile(r"(?<!上)上周(?![一二三四五六日天])")
-_THIS_WEEK_RE = re.compile(r"(?<!上)本周(?![一二三四五六日天])")
+# 不在六类词表里的变体：命中即返回 None 交给 LLM 兜底，不给"确定但错"的区间。
+# 代价是"本周日程""上周日本客户"这类歧义串也会被判成变体（§C V42 登记的召回代价）。
+_VARIANT_RE = re.compile(
+    r"大前天|大上周|大上个月|上上周|上上个月|(?:上周|本周)(?:礼拜)?[一二三四五六日天]"
+)
 
 
 def _range_bounds(start_day: date, end_day: date) -> tuple[int, int]:
@@ -76,7 +74,7 @@ def _safe_day_bounds(
 
 
 def _hit(rule: str, bounds: tuple[int, int]) -> tuple[int, int]:
-    """只记规则名、不记原文：上线后靠它统计误命中率。"""
+    """只记规则名、不记原文。要统计命中率时把本模块 logger 调到 DEBUG。"""
     logger.debug("time_expr rule=%s", rule)
     return bounds
 
@@ -87,10 +85,11 @@ def parse_time_window(text: str, now: datetime) -> tuple[int, int] | None:
     覆盖 §5.3 第 2 步列出的六类：昨天 / 前天 / 本周 / 上周 / 上个月 / 具体日期
     （`YYYY-MM-DD`、`M月D日`、`YYYY年M月D日`）。
 
-    - **优先级：显式日期 > 关键词**（显式日期更具体）。
+    - **优先级：显式日期 > 变体 > 关键词**（显式日期最具体）。
     - 时区基准 = 服务器本地时区；`now` 传 tz-aware 时先转成本地墙钟（§C V5）。
-    - 不在六类词表里的变体（大前天 / 上上周 / 上周五 / 未来日期 …）一律返回 `None`，
-      交给 LLM 兜底——**不要返回"确定但错"的区间**。
+    - 不在六类词表里的变体（大前天 / 大上周 / 上上周 / 上周五 / 未来日期 …）一律返回
+      `None`，交给 LLM 兜底——**不要返回"确定但错"的区间**。
+    - 任何分支都不抛异常：越界年份、极端 `now` 都退化成 `None`。
     """
     if now.tzinfo is not None:
         now = now.astimezone().replace(tzinfo=None)
@@ -103,24 +102,33 @@ def parse_time_window(text: str, now: datetime) -> tuple[int, int] | None:
             return _hit("iso_date", bounds)
     for match in _CN_DATE_RE.finditer(text):
         year_text, month_text, day_text = match.groups()
+        if year_text is None and match.start() > 0 and text[match.start() - 1] == "年":
+            # 年份被前锚定挡掉后在此处重新起匹配，不能静默降级成"当年"
+            continue
         year = int(year_text) if year_text else today.year
         bounds = _safe_day_bounds(year, int(month_text), int(day_text), today)
         if bounds is not None:
             return _hit("cn_date", bounds)
 
-    if _YESTERDAY_RE.search(text):
-        return _hit("yesterday", _day_bounds(today - timedelta(days=1)))
-    if _DAY_BEFORE_RE.search(text):
-        return _hit("day_before_yesterday", _day_bounds(today - timedelta(days=2)))
-    if _LAST_MONTH_RE.search(text):
-        last_day = today.replace(day=1) - timedelta(days=1)
-        return _hit("last_month", _range_bounds(last_day.replace(day=1), last_day))
-    if _LAST_WEEK_RE.search(text):
-        monday = today - timedelta(days=today.weekday() + 7)
-        return _hit("last_week", _range_bounds(monday, monday + timedelta(days=6)))
-    if _THIS_WEEK_RE.search(text):
-        monday = today - timedelta(days=today.weekday())
-        return _hit("this_week", _range_bounds(monday, monday + timedelta(days=6)))
+    if _VARIANT_RE.search(text):
+        return None
+
+    try:
+        if "昨天" in text:
+            return _hit("yesterday", _day_bounds(today - timedelta(days=1)))
+        if "前天" in text:
+            return _hit("day_before_yesterday", _day_bounds(today - timedelta(days=2)))
+        if "上个月" in text:
+            last_day = today.replace(day=1) - timedelta(days=1)
+            return _hit("last_month", _range_bounds(last_day.replace(day=1), last_day))
+        if "上周" in text:
+            monday = today - timedelta(days=today.weekday() + 7)
+            return _hit("last_week", _range_bounds(monday, monday + timedelta(days=6)))
+        if "本周" in text:
+            monday = today - timedelta(days=today.weekday())
+            return _hit("this_week", _range_bounds(monday, monday + timedelta(days=6)))
+    except (OverflowError, OSError):
+        return None
     return None
 
 
