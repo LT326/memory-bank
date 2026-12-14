@@ -1289,8 +1289,10 @@ async def probe_episodic() -> int:
 
         print("\n=== 时间有界加分（窗口来自 parse_time_window）===")
         window = episodic.parse_time_window("昨天", now_dt)
-        # top-k 放大到覆盖全部样本，命中集合才是结构保证而非靠 α 加分间接保证
-        wide_cfg = cfg.model_copy(update={"retrieve_top_k": len(milvus_pks)})
+        # top-k 放大到覆盖全部样本，并清掉门槛（T6.3 填值后断言仍成立），命中集合才是结构保证
+        wide_cfg = cfg.model_copy(
+            update={"retrieve_top_k": len(milvus_pks), "retrieve_cosine_floor": None}
+        )
         boosted = await episodic.retrieve(queries, time_range=window, cfg=wide_cfg)
         in_range = [r for r in boosted if r.in_time_range]
         print(
@@ -1409,7 +1411,15 @@ async def probe_time_expr() -> int:
         "上周五": None,
         "本周五": None,
         "上周礼拜五": None,
+        "上周星期六": None,
         "v2025年12月8日": None,
+        "去年12月8日": None,
+        "去年的12月8号": None,
+        "去年 12月8日": None,
+        "今年12月8日": None,
+        "12月8日09": None,
+        "2025年的12月8日": bounds(2025, 12, 8),
+        "2025年 12月8日": bounds(2025, 12, 8),
         "订单 SKU-2026-12-08 到哪了": None,
         "订单 2026-12-08-0012": None,
         "12026-12-08": None,

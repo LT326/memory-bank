@@ -30,16 +30,26 @@ RECALL_COUNT_CAP = 1000
 
 # 前后用 (?<![A-Za-z0-9_-]) / (?![A-Za-z0-9_-]) 锚定：订单号、编号里常有日期形状的串
 # （本仓库 app/text_norm.py 就把这类串当标识符处理），不加锚定会把它们误当日期。
+# CN 日期允许"年"与"月"之间有空白或"的"（"2025年的12月8日"）。
 _ISO_DATE_RE = re.compile(
     r"(?<![A-Za-z0-9_-])(\d{4})-(\d{1,2})-(\d{1,2})(?![A-Za-z0-9_-])"
 )
-_CN_DATE_RE = re.compile(r"(?<![A-Za-z0-9_-])(?:(\d{4})年)?(\d{1,2})月(\d{1,2})[日号]")
+_CN_DATE_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:(\d{4})年\s*的?\s*)?(\d{1,2})月(\d{1,2})[日号](?![A-Za-z0-9_-])"
+)
+# 无年份分支命中、但前面紧跟"XXXX年 / 去年 / 今年 / 明年 / 前年"时不能静默降级成当年
+_YEAR_PREFIX_RE = re.compile(r"(?:\d{4}|[去今明前])年\s*的?\s*$")
 
 # 不在六类词表里的变体：命中即返回 None 交给 LLM 兜底，不给"确定但错"的区间。
 # 代价是"本周日程""上周日本客户"这类歧义串也会被判成变体（§C V42 登记的召回代价）。
 _VARIANT_RE = re.compile(
-    r"大前天|大上周|大上个月|上上周|上上个月|(?:上周|本周)(?:礼拜)?[一二三四五六日天]"
+    r"大前天|大上周|大上个月|上上周|上上个月|(?:上周|本周)(?:礼拜|星期)?[一二三四五六日天]"
 )
+
+# 解析结果必须落在 epoch 为正的区间：1972 留出时区余量（UTC+14 下 1970-01-01 仍是负 epoch），
+# 既避开 Windows `.timestamp()` 的 OSError，也让契约跨平台一致——本系统的 created_at 只会是
+# "最近"，更早的日期只可能是笔误或标识符。
+_MIN_YEAR = 1972
 
 
 def _range_bounds(start_day: date, end_day: date) -> tuple[int, int]:
@@ -61,14 +71,14 @@ def _day_bounds(day: date) -> tuple[int, int]:
 def _safe_day_bounds(
     year: int, month: int, day: int, today: date
 ) -> tuple[int, int] | None:
-    """非法日期、越界年份（Windows 上 `.timestamp()` 抛 `OSError`）与未来日期都返回 `None`。"""
+    """非法日期、越界年份与未来日期都返回 `None`（跨平台一致，不抛异常）。"""
     try:
         resolved = date(year, month, day)
         bounds = _day_bounds(resolved)
     except (ValueError, OverflowError, OSError):
         return None
-    if resolved > today:
-        # 未来日期不可能有记录；与其给一个空窗口、挡住 LLM 兜底，不如返回 None
+    if resolved.year < _MIN_YEAR or resolved > today:
+        # 未来日期不可能有记录；过早的日期只会是笔误或标识符。两种都宁可返回 None 交给 LLM 兜底
         return None
     return bounds
 
@@ -102,8 +112,8 @@ def parse_time_window(text: str, now: datetime) -> tuple[int, int] | None:
             return _hit("iso_date", bounds)
     for match in _CN_DATE_RE.finditer(text):
         year_text, month_text, day_text = match.groups()
-        if year_text is None and match.start() > 0 and text[match.start() - 1] == "年":
-            # 年份被前锚定挡掉后在此处重新起匹配，不能静默降级成"当年"
+        if year_text is None and _YEAR_PREFIX_RE.search(text[: match.start()]):
+            # 前面有"2025年 / 去年"但没被识别成年份：不能静默降级成"当年"
             continue
         year = int(year_text) if year_text else today.year
         bounds = _safe_day_bounds(year, int(month_text), int(day_text), today)

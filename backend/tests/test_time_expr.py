@@ -90,11 +90,11 @@ def test_tz_aware_now_is_converted_to_local():
     )
 
 
-def test_out_of_range_years_do_not_raise():
-    """越界年份只要求"不抛异常"——`0001` / `1970` / `1234` 是合法过去日期，
-    在 POSIX 上能正常返回区间，只有 Windows 拒绝负 epoch。"""
+def test_out_of_range_years_return_none():
+    """过早 / 越界年份一律 None，契约跨平台一致（Windows 抛 OSError、POSIX 返回负 epoch，
+    实现里统一按 `_MIN_YEAR` 拒绝）。"""
     for text in ("9999-12-31", "0001-01-01", "1970-01-01", "3001-06-01", "1234-11-22"):
-        parse_time_window(text, NOW)
+        assert parse_time_window(text, NOW) is None
 
 
 def test_future_dates_return_none():
@@ -118,6 +118,8 @@ def test_variants_outside_vocabulary_return_none():
         "上周五",
         "本周五",
         "上周礼拜五",
+        "上周星期六",
+        "本周星期日",
     ):
         assert parse_time_window(text, NOW) is None
 
@@ -130,6 +132,21 @@ def test_identifier_shaped_strings_are_not_dates():
 def test_year_blocked_by_anchor_does_not_downgrade_to_current_year():
     for text in ("v2025年12月8日", "ID2025年12月8日", "12026年12月8日"):
         assert parse_time_window(text, NOW) is None
+
+
+def test_relative_year_prefix_returns_none():
+    for text in ("去年12月8日", "去年的12月8号", "去年 12月8日", "今年12月8日"):
+        assert parse_time_window(text, NOW) is None
+
+
+def test_cn_date_year_with_separators():
+    assert parse_time_window("2025年的12月8日", NOW) == _bounds(2025, 12, 8)
+    assert parse_time_window("2025年 12月8日", NOW) == _bounds(2025, 12, 8)
+
+
+def test_cn_date_tail_anchor_blocks_identifier_tail():
+    assert parse_time_window("12月8日09", NOW) is None
+    assert parse_time_window("12月8日的事", NOW) == _bounds(2026, 12, 8)
 
 
 def test_first_valid_date_wins_over_invalid_candidate():
