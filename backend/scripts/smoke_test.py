@@ -14,7 +14,7 @@ import asyncio
 import json
 import logging
 import sys
-from datetime import date, datetime
+from datetime import date, datetime, time, timedelta
 from typing import Any, cast
 
 import openai
@@ -1128,7 +1128,15 @@ async def probe_episodic() -> int:
     client = make_milvus_client(cfg)
     session_id: int | None = None
     milvus_pks: list[int] = []
-    now = int(datetime.now().timestamp())
+    now_dt = datetime.now()
+    today = now_dt.date()
+    # 两条落在昨天、两条落在今天：时间窗直接用 parse_time_window 的解析结果，验证"解析 → 消费"契约
+    chunk_times = [
+        datetime.combine(today - timedelta(days=1), time(10, 0)),
+        datetime.combine(today - timedelta(days=1), time(20, 0)),
+        datetime.combine(today, time(9, 0)),
+        datetime.combine(today, time(11, 0)),
+    ]
     records: list[str] = []
 
     class _Capture(logging.Handler):
@@ -1213,7 +1221,7 @@ async def probe_episodic() -> int:
                     "dense": chunk_vectors[index],
                     "session_id": session_id,
                     "turn_id": turn_ids[index],
-                    "created_at": now - (len(turn_texts) - index) * 3600,
+                    "created_at": int(chunk_times[index].timestamp()),
                 }
             )
         for index, text in enumerate(fact_texts):
@@ -1226,7 +1234,7 @@ async def probe_episodic() -> int:
                     "dense": fact_vectors[index],
                     "session_id": session_id,
                     "turn_id": turn_ids[2] if index == 0 else turn_ids[0],
-                    "created_at": now - 1800,
+                    "created_at": int(datetime.combine(today, time(12, 0)).timestamp()),
                 }
             )
         for row in rows:
@@ -1279,17 +1287,19 @@ async def probe_episodic() -> int:
         if not annotated:
             failures.append("覆盖被撤回事实的 chunk 没有否认标注")
 
-        print("\n=== 时间有界加分 ===")
-        window = (now - 3 * 3600, now - 2 * 3600)
+        print("\n=== 时间有界加分（窗口来自 parse_time_window）===")
+        window = episodic.parse_time_window("昨天", now_dt)
         boosted = await episodic.retrieve(queries, time_range=window, cfg=cfg)
         in_range = [r for r in boosted if r.in_time_range]
-        print(f"  窗口 {window} 命中 {len(in_range)} 条")
+        print(
+            f"  parse_time_window('昨天') = {window}；命中 {[r.pk for r in in_range]}"
+        )
         for recall in in_range:
             expected = episodic.apply_time_boost(recall.rrf, True, cfg.time_boost_alpha)
             if abs(recall.final - expected) > 1e-12:
                 failures.append("时间加分与 rrf × (1 + α) 不符")
-        if not in_range:
-            failures.append("时间窗内没有候选命中")
+        if {r.pk for r in in_range} != {milvus_pks[0], milvus_pks[1]}:
+            failures.append("时间窗命中集合与样本时间戳不一致（解析 → 消费契约破裂）")
 
         print("\n=== dense 余弦下限（门槛填值）===")
         strict_cfg = cfg.model_copy(update={"retrieve_cosine_floor": 0.99})
@@ -1386,6 +1396,32 @@ async def probe_time_expr() -> int:
         print(f"  {text!r} -> {window}")
         if window is not None:
             failures.append(f"{text!r} 应返回 None")
+
+    print("\n=== 回归用例（审计修复）===")
+    regressions = {
+        "大前天": None,
+        "上上周": None,
+        "上上个月": None,
+        "上周五": None,
+        "本周五": None,
+        "订单 SKU-2026-12-08 到哪了": None,
+        "订单 2026-12-08-0012": None,
+        "12026-12-08": None,
+        "9999-12-31": None,
+        "0001-01-01": None,
+        "1234-11-22": None,
+        "2026-13-45": None,
+        "版本 2026-13-45 与 2026-12-08": bounds(2026, 12, 8),
+        "上周说的 2026-12-08 的事": bounds(2026, 12, 8),
+    }
+    for text, expected in regressions.items():
+        try:
+            window = episodic.parse_time_window(text, now)
+        except Exception as exc:  # noqa: BLE001 - 解析器不允许抛异常
+            window = f"抛异常 {type(exc).__name__}"
+        print(f"  {text!r} -> {window}")
+        if window != expected:
+            failures.append(f"{text!r} 应为 {expected}，实际 {window}")
 
     print("\n=== 闭区间与消费契约 ===")
     start, end = episodic.parse_time_window("昨天", now)

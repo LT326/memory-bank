@@ -22,63 +22,105 @@ logger = logging.getLogger(__name__)
 CHUNK_ANNOTATION = "⚠️ 该轮部分信息已被用户后续否认/更新，以当前档案为准"
 PATHS = ("dense", "sparse", "sparse_raw")
 KINDS = ("chunk", "fact")
-# §5.3 第 9 步要求 recall_count 设上限防热门记忆霸榜。方案没给数值；recall_count 在 §5.2
-# 注入排序里只做 tie-break（排在 pinned / priority / last_confirmed_at 之后），所以上限的作用
-# 是让高频事实的计数饱和、掐断"越被召回越容易被注入"的正反馈——1000 远大于日常单条事实的
-# 召回次数，够用且有界（§C V34 已裁决）。
+# §5.3 第 9 步要求 recall_count 设上限。方案没给数值；recall_count 在 §5.2 注入排序里只做
+# tie-break（排在 pinned / priority / last_confirmed_at 之后，且该排序要到 T4.2 才实现），
+# 所以上限当前不可观测——它的作用只是让计数有界。真正影响"防热门记忆霸榜"的是 §C V34 ①
+# （chunk 侧没有加固字段），那一条仍开着。
 RECALL_COUNT_CAP = 1000
 
-_ISO_DATE_RE = re.compile(r"(\d{4})-(\d{1,2})-(\d{1,2})")
-_CN_DATE_RE = re.compile(r"(?:(\d{4})年)?(\d{1,2})月(\d{1,2})[日号]")
+# 前后用 (?<![A-Za-z0-9_-]) / (?![A-Za-z0-9_-]) 锚定：订单号、编号里常有日期形状的串
+# （本仓库 app/text_norm.py 就把这类串当标识符处理），不加锚定会把它们误当日期。
+_ISO_DATE_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(\d{4})-(\d{1,2})-(\d{1,2})(?![A-Za-z0-9_-])"
+)
+_CN_DATE_RE = re.compile(r"(?<![A-Za-z0-9_-])(?:(\d{4})年)?(\d{1,2})月(\d{1,2})[日号]")
+
+# 关键词规则用负向前瞻/后顾，避免把"大前天""上上周""上上个月""上周五""本周五"误归类：
+# 这些不在六类词表里，正确行为是返回 None 交给 LLM 兜底，而不是给一个"确定但错"的区间。
+_YESTERDAY_RE = re.compile(r"昨天")
+_DAY_BEFORE_RE = re.compile(r"(?<!大)前天")
+_LAST_MONTH_RE = re.compile(r"(?<!上)上个月")
+_LAST_WEEK_RE = re.compile(r"(?<!上)上周(?![一二三四五六日天])")
+_THIS_WEEK_RE = re.compile(r"(?<!上)本周(?![一二三四五六日天])")
 
 
-def _day_bounds(day: date) -> tuple[int, int]:
-    """闭区间 `[当天 00:00:00, 当天 23:59:59]`，epoch 秒。"""
+def _range_bounds(start_day: date, end_day: date) -> tuple[int, int]:
+    """闭区间 `[start_day 00:00:00, end_day 23:59:59]`，epoch 秒（本地时区）。
+
+    末端用 `time(23, 59, 59)` 而不是 `time.max` + 截断：写入侧的取整方式不该由解析器隐式依赖
+    （§C V38：写入侧必须 floor 到秒）。
+    """
     return (
-        int(datetime.combine(day, time.min).timestamp()),
-        int(datetime.combine(day, time.max).timestamp()),
+        int(datetime.combine(start_day, time.min).timestamp()),
+        int(datetime.combine(end_day, time(23, 59, 59)).timestamp()),
     )
 
 
-def _safe_day_bounds(year: int, month: int, day: int) -> tuple[int, int] | None:
+def _day_bounds(day: date) -> tuple[int, int]:
+    return _range_bounds(day, day)
+
+
+def _safe_day_bounds(
+    year: int, month: int, day: int, today: date
+) -> tuple[int, int] | None:
+    """非法日期、越界年份（Windows 上 `.timestamp()` 抛 `OSError`）与未来日期都返回 `None`。"""
     try:
-        return _day_bounds(date(year, month, day))
-    except ValueError:
+        resolved = date(year, month, day)
+        bounds = _day_bounds(resolved)
+    except (ValueError, OverflowError, OSError):
         return None
+    if resolved > today:
+        # 未来日期不可能有记录；与其给一个空窗口、挡住 LLM 兜底，不如返回 None
+        return None
+    return bounds
+
+
+def _hit(rule: str, bounds: tuple[int, int]) -> tuple[int, int]:
+    """只记规则名、不记原文：上线后靠它统计误命中率。"""
+    logger.debug("time_expr rule=%s", rule)
+    return bounds
 
 
 def parse_time_window(text: str, now: datetime) -> tuple[int, int] | None:
     """确定性规则解析时间表达式 → epoch 秒闭区间 `[start, end]`；解析不出返回 `None`。
 
     覆盖 §5.3 第 2 步列出的六类：昨天 / 前天 / 本周 / 上周 / 上个月 / 具体日期
-    （`YYYY-MM-DD`、`M月D日`、`YYYY年M月D日`）。时区基准 = 服务器本地时区（§C V5）；
-    复杂表达交给 LLM 兜底，本函数不做。结果直接喂 `retrieve(time_range=...)`。
+    （`YYYY-MM-DD`、`M月D日`、`YYYY年M月D日`）。
+
+    - **优先级：显式日期 > 关键词**（显式日期更具体）。
+    - 时区基准 = 服务器本地时区；`now` 传 tz-aware 时先转成本地墙钟（§C V5）。
+    - 不在六类词表里的变体（大前天 / 上上周 / 上周五 / 未来日期 …）一律返回 `None`，
+      交给 LLM 兜底——**不要返回"确定但错"的区间**。
     """
+    if now.tzinfo is not None:
+        now = now.astimezone().replace(tzinfo=None)
     today = now.date()
 
-    if "昨天" in text:
-        return _day_bounds(today - timedelta(days=1))
-    if "前天" in text:
-        return _day_bounds(today - timedelta(days=2))
-    if "上个月" in text:
-        last_day = today.replace(day=1) - timedelta(days=1)
-        return _day_bounds(last_day.replace(day=1))[0], _day_bounds(last_day)[1]
-    if "上周" in text:
-        monday = today - timedelta(days=today.weekday() + 7)
-        return _day_bounds(monday)[0], _day_bounds(monday + timedelta(days=6))[1]
-    if "本周" in text:
-        monday = today - timedelta(days=today.weekday())
-        return _day_bounds(monday)[0], _day_bounds(monday + timedelta(days=6))[1]
-
-    iso = _ISO_DATE_RE.search(text)
-    if iso:
-        year, month, day = (int(part) for part in iso.groups())
-        return _safe_day_bounds(year, month, day)
-    cn = _CN_DATE_RE.search(text)
-    if cn:
-        year_text, month_text, day_text = cn.groups()
+    for match in _ISO_DATE_RE.finditer(text):
+        year, month, day = (int(part) for part in match.groups())
+        bounds = _safe_day_bounds(year, month, day, today)
+        if bounds is not None:
+            return _hit("iso_date", bounds)
+    for match in _CN_DATE_RE.finditer(text):
+        year_text, month_text, day_text = match.groups()
         year = int(year_text) if year_text else today.year
-        return _safe_day_bounds(year, int(month_text), int(day_text))
+        bounds = _safe_day_bounds(year, int(month_text), int(day_text), today)
+        if bounds is not None:
+            return _hit("cn_date", bounds)
+
+    if _YESTERDAY_RE.search(text):
+        return _hit("yesterday", _day_bounds(today - timedelta(days=1)))
+    if _DAY_BEFORE_RE.search(text):
+        return _hit("day_before_yesterday", _day_bounds(today - timedelta(days=2)))
+    if _LAST_MONTH_RE.search(text):
+        last_day = today.replace(day=1) - timedelta(days=1)
+        return _hit("last_month", _range_bounds(last_day.replace(day=1), last_day))
+    if _LAST_WEEK_RE.search(text):
+        monday = today - timedelta(days=today.weekday() + 7)
+        return _hit("last_week", _range_bounds(monday, monday + timedelta(days=6)))
+    if _THIS_WEEK_RE.search(text):
+        monday = today - timedelta(days=today.weekday())
+        return _hit("this_week", _range_bounds(monday, monday + timedelta(days=6)))
     return None
 
 
