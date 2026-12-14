@@ -114,6 +114,14 @@ class Settings(BaseSettings):
             raise ValueError("RRF_K 必须为正")
         return value
 
+    @field_validator("rewrite_context_turns")
+    @classmethod
+    def _rewrite_turns_bounded(cls, value: int) -> int:
+        """§5.3 第 1 步要带最近 3~5 轮；配成 0 会让 `recent_turns[-0:]` 变成"全部历史"。"""
+        if not 1 <= value <= 5:
+            raise ValueError("REWRITE_CONTEXT_TURNS 必须在 1~5 内")
+        return value
+
 
 def get_settings() -> Settings:
     """构造并返回配置对象。"""

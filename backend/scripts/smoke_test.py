@@ -1496,27 +1496,41 @@ async def probe_rewrite() -> int:
             self.finish_reason = finish_reason
 
     class _FakeResponse:
-        def __init__(self, content: str) -> None:
-            self.choices = [_FakeChoice(content)]
+        def __init__(self, content: str, finish_reason: str = "stop") -> None:
+            self.choices = [_FakeChoice(content, finish_reason)]
             self.usage = SimpleNamespace(completion_tokens_details=None)
 
-    class _FakeCompletions:
-        def __init__(self) -> None:
+    class _ScriptedCompletions:
+        def __init__(self, responses: list[_FakeResponse]) -> None:
+            self.responses = list(responses)
             self.calls = 0
+            self.kwargs: list[dict] = []
 
         async def create(self, **kwargs: Any) -> _FakeResponse:
+            self.kwargs.append(kwargs)
+            index = min(self.calls, len(self.responses) - 1)
             self.calls += 1
-            if self.calls == 1:
-                return _FakeResponse("   ")
-            return _FakeResponse('{"queries": ["重试后的检索式"]}')
+            return self.responses[index]
 
     class _FakeChat:
-        def __init__(self) -> None:
-            self.completions = _FakeCompletions()
+        def __init__(self, responses: list[_FakeResponse]) -> None:
+            self.completions = _ScriptedCompletions(responses)
 
     class _FakeClient:
-        def __init__(self) -> None:
-            self.chat = _FakeChat()
+        def __init__(self, responses: list[_FakeResponse]) -> None:
+            self.chat = _FakeChat(responses)
+
+    async def run_scripted(
+        responses: list[_FakeResponse],
+    ) -> tuple[_FakeClient, list[str]]:
+        fake = _FakeClient(responses)
+        original = episodic.make_deepseek_client
+        episodic.make_deepseek_client = lambda cfg: fake
+        try:
+            result = await episodic.rewrite_queries("测试", [])
+        finally:
+            episodic.make_deepseek_client = original
+        return fake, result
 
     try:
         print("=== 查询改写（非思考 JSON）===")
@@ -1537,46 +1551,90 @@ async def probe_rewrite() -> int:
             failures.append("reasoning_tokens 不是缺省或 0（漏关思考）")
 
         print("\n=== 空 content 兜底重试 ===")
-        fake = _FakeClient()
-        original = episodic.make_deepseek_client
-        episodic.make_deepseek_client = lambda cfg: fake
-        try:
-            retried = await episodic.rewrite_queries("测试", [])
-        finally:
-            episodic.make_deepseek_client = original
+        fake, retried = await run_scripted(
+            [_FakeResponse("   "), _FakeResponse('{"queries": ["重试后的检索式"]}')]
+        )
         print(f"  调用 {fake.chat.completions.calls} 次 -> {retried}")
         if fake.chat.completions.calls != 2 or retried != ["重试后的检索式"]:
             failures.append("空 content 没有触发重试")
 
-        print("\n=== 标识符归一化（§C V18）===")
-        raw_query = "SKU-20261208-A7"
-        print(f"  归一化前 = {raw_query!r}；归一化后 = {build_text_raw(raw_query)!r}")
+        print("\n=== partial 不使用（finish_reason=length）===")
+        fake, partial = await run_scripted(
+            [_FakeResponse('{"queries": ["不该用"]}', finish_reason="length")]
+        )
+        print(f"  调用 {fake.chat.completions.calls} 次 -> {partial}")
+        if fake.chat.completions.calls != 1 or partial != []:
+            failures.append("partial 没有被丢弃，或被重试")
+
+        print("\n=== schema 不符耗尽重试 ===")
+        fake, exhausted = await run_scripted([_FakeResponse('{"queries": "abc"}')] * 3)
+        print(f"  调用 {fake.chat.completions.calls} 次 -> {exhausted}")
+        if (
+            fake.chat.completions.calls != episodic.MAX_REWRITE_ATTEMPTS
+            or exhausted != []
+        ):
+            failures.append("schema 不符没有耗尽重试后返回空列表")
+
+        print("\n=== 调用参数（§6.2 第 1、3、4 条）===")
+        fake, _ = await run_scripted([_FakeResponse('{"queries": ["a"]}')])
+        kwargs = fake.chat.completions.kwargs[0]
+        checks = {
+            "temperature=0": kwargs.get("temperature") == 0,
+            "max_tokens 显式设": isinstance(kwargs.get("max_tokens"), int),
+            "response_format=json_object": kwargs.get("response_format")
+            == {"type": "json_object"},
+            "思考关闭": kwargs.get("extra_body") == {"thinking": {"type": "disabled"}},
+        }
+        for label, ok in checks.items():
+            print(f"  {label} -> {ok}")
+        if not all(checks.values()):
+            failures.append("调用参数不符合 §6.2")
+
+        print("\n=== 标识符归一化矩阵（§C V18：文档写法 × 查询写法 × 两路 sparse）===")
         client = make_milvus_client(cfg)
-        doc_text = "我的订单号是 SKU20261208A7，麻烦帮我查一下物流"
-        pk = 9_000_000_201
-        client.upsert(
-            cfg.milvus_collection,
-            [
+        docs = {
+            "带分隔符": "我的订单号是 SKU-20261208-A7，麻烦帮我查一下物流",
+            "无分隔符": "我的订单号是 SKU20261208A7，麻烦帮我查一下物流",
+        }
+        query_forms = {"带分隔符": "SKU-20261208-A7", "无分隔符": "SKU20261208A7"}
+        doc_pks: dict[str, int] = {}
+        rows = []
+        vectors = await embed_texts(list(docs.values()))
+        for index, (label, text) in enumerate(docs.items()):
+            pk = 9_000_000_301 + index
+            doc_pks[label] = pk
+            rows.append(
                 {
                     "pk": pk,
                     "kind": "chunk",
-                    "text": doc_text,
-                    "text_raw": build_text_raw(doc_text),
-                    "dense": (await embed_texts([doc_text]))[0],
+                    "text": text,
+                    "text_raw": build_text_raw(text),
+                    "dense": vectors[index],
                     "session_id": 1,
-                    "turn_id": 1,
+                    "turn_id": index + 1,
                     "created_at": int(datetime.now().timestamp()),
                 }
-            ],
-        )
+            )
+        client.upsert(cfg.milvus_collection, rows)
         try:
-            hits = await episodic.recall_paths([raw_query], cfg)
-            raw_hits = {hit.pk for hit in hits[(0, "sparse_raw")]}
-            print(f"  文档无分隔符 + 查询带分隔符 → sparse_raw 命中 {sorted(raw_hits)}")
-            if pk not in raw_hits:
-                failures.append("V18 未修好：文档无分隔符 + 查询带分隔符仍 0 命中")
+            for doc_label, doc_pk in doc_pks.items():
+                for query_label, query in query_forms.items():
+                    hits = await episodic.recall_paths([query], cfg)
+                    in_sparse = doc_pk in {hit.pk for hit in hits[(0, "sparse")]}
+                    in_raw = doc_pk in {hit.pk for hit in hits[(0, "sparse_raw")]}
+                    print(
+                        f"  文档{doc_label} × 查询{query_label}："
+                        f"sparse={'命中' if in_sparse else '未中'} "
+                        f"sparse_raw={'命中' if in_raw else '未中'}"
+                    )
+                    if not (in_sparse or in_raw):
+                        # 契约是"四种组合都能被召回"，不要求两路都命中：标识符归 sparse_raw
+                        # （§5.3），chinese 路按设计不负责标识符
+                        failures.append(
+                            f"文档{doc_label} × 查询{query_label} 两路 sparse 都未命中"
+                        )
         finally:
-            client.delete(cfg.milvus_collection, ids=[pk])
+            client.delete(cfg.milvus_collection, ids=list(doc_pks.values()))
     finally:
         episodic_logger.removeHandler(handler)
         episodic_logger.setLevel(previous_level)

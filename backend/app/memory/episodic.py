@@ -31,6 +31,9 @@ KINDS = ("chunk", "fact")
 RECALL_COUNT_CAP = 1000
 MAX_REWRITE_QUERIES = 3
 MAX_REWRITE_ATTEMPTS = 3
+# 单条输入上限：超长粘贴会把 prompt 撑大（重试 3 次），下游 embedding 还有"每行 ≤8192 token"的硬限
+MAX_REWRITE_INPUT_CHARS = 4000
+MAX_REWRITE_QUERY_CHARS = 200
 
 # 前后用 (?<![A-Za-z0-9_-]) / (?![A-Za-z0-9_-]) 锚定：订单号、编号里常有日期形状的串
 # （本仓库 app/text_norm.py 就把这类串当标识符处理），不加锚定会把它们误当日期。
@@ -239,34 +242,78 @@ async def recall_paths(
     return hits
 
 
+def _clip(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit]
+
+
+def _parse_rewrite_payload(content: str) -> list[str] | None:
+    """解析并校验改写结果；非法（JSON 坏了 / schema 不符 / 过滤后为空）返回 `None` 交给调用方重试。"""
+    try:
+        payload = json.loads(content)
+    except (json.JSONDecodeError, RecursionError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    queries = payload.get("queries")
+    if not isinstance(queries, list) or not all(
+        isinstance(item, str) for item in queries
+    ):
+        return None
+    cleaned: list[str] = []
+    for item in queries:
+        text = _clip(item.strip(), MAX_REWRITE_QUERY_CHARS)
+        if text and text not in cleaned:
+            cleaned.append(text)
+    if not cleaned:
+        return None
+    return cleaned[:MAX_REWRITE_QUERIES]
+
+
 async def rewrite_queries(message: str, recent_turns: list[str]) -> list[str]:
     """§5.3 第 1 步：当前消息 + 最近 3~5 轮原文 → 1~3 个检索式（非思考 JSON）。
 
     强制关思考、`temperature=0`、`max_tokens` 显式设、prompt 含 `json` 字样与格式样例
-    （§6.2 第 1、3、4 条）；content 只剩空格时重试；`finish_reason != stop` 视为 partial
-    不使用（第 5 条）。任何失败都返回空列表，由调用方决定降级。
+    （§6.2 第 1、3、4 条）；content 只剩空格或 schema 不符时重试；`finish_reason != stop`
+    视为 partial 不使用（第 5 条）。**任何失败都返回空列表**——辅助调用失败不能打断主聊天
+    链路（§6.2 第 9 条、风险 13），降级由调用方决定。
     """
     cfg = get_settings()
     client = make_deepseek_client(cfg)
-    recent = "\n".join(recent_turns[-cfg.rewrite_context_turns :]) or "（无）"
+    recent = (
+        "\n".join(
+            _clip(turn, MAX_REWRITE_INPUT_CHARS)
+            for turn in recent_turns[-cfg.rewrite_context_turns :]
+        )
+        or "（无）"
+    )
     prompt = (
         "你在做检索式改写。只输出 json，不要解释。\n"
-        '格式样例：{"queries": ["检索式一", "检索式二"]}\n\n'
-        f"最近几轮对话原文：\n{recent}\n\n"
-        f"本轮用户消息：{message}\n\n"
+        '格式样例：{"queries": ["检索式一", "检索式二"]}\n'
         "要求：产出 1~3 个检索式；像“那个电影”这类指代要结合上文消解；"
-        "每个检索式是独立的关键词组合。"
+        "每个检索式是独立的关键词组合。\n\n"
+        "<<<最近几轮对话原文>>>\n"
+        f"{recent}\n"
+        "<<<本轮用户消息>>>\n"
+        f"{_clip(message, MAX_REWRITE_INPUT_CHARS)}\n"
+        "<<<结束>>>"
     )
 
     for attempt in range(1, MAX_REWRITE_ATTEMPTS + 1):
-        response = await client.chat.completions.create(
-            model=cfg.deepseek_aux_model,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0,
-            max_tokens=1024,
-            response_format={"type": "json_object"},
-            extra_body={"thinking": {"type": "disabled"}},
-        )
+        try:
+            response = await client.chat.completions.create(
+                model=cfg.deepseek_aux_model,
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0,
+                max_tokens=1024,
+                response_format={"type": "json_object"},
+                extra_body={"thinking": {"type": "disabled"}},
+            )
+        except Exception as exc:  # noqa: BLE001 - 辅助调用失败不能打断主聊天链路
+            # 只记异常类型，不记 prompt 原文（里面是用户对话）
+            logger.warning("rewrite 调用失败：%s", type(exc).__name__)
+            return []
+        if not response.choices:
+            continue
         choice = response.choices[0]
         content = choice.message.content or ""
         details = getattr(response.usage, "completion_tokens_details", None)
@@ -281,7 +328,7 @@ async def rewrite_queries(message: str, recent_turns: list[str]) -> list[str]:
             not content.strip(),
         )
         if reasoning_tokens not in (None, 0):
-            logger.warning("rewrite 漏关思考：reasoning_tokens=%s", reasoning_tokens)
+            logger.error("rewrite 漏关思考：reasoning_tokens=%s", reasoning_tokens)
         if choice.finish_reason != "stop":
             logger.warning(
                 "rewrite partial：finish_reason=%s，不使用", choice.finish_reason
@@ -289,18 +336,10 @@ async def rewrite_queries(message: str, recent_turns: list[str]) -> list[str]:
             return []
         if not content.strip():
             continue
-        try:
-            payload = json.loads(content)
-        except json.JSONDecodeError:
+        queries = _parse_rewrite_payload(content)
+        if queries is None:
             continue
-        if not isinstance(payload, dict):
-            continue
-        queries = payload.get("queries")
-        if not isinstance(queries, list) or not all(
-            isinstance(item, str) for item in queries
-        ):
-            continue
-        return [item.strip() for item in queries if item.strip()][:MAX_REWRITE_QUERIES]
+        return queries
     return []
 
 
