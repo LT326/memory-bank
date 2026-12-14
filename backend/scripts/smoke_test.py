@@ -15,6 +15,7 @@ import json
 import logging
 import sys
 from datetime import date, datetime, time, timedelta
+from types import SimpleNamespace
 from typing import Any, cast
 
 import openai
@@ -1461,6 +1462,134 @@ async def probe_time_expr() -> int:
     return 0
 
 
+async def probe_rewrite() -> int:
+    cfg = get_settings()
+    failures: list[str] = []
+    records: list[str] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record.getMessage())
+
+    handler = _Capture(level=logging.INFO)
+    episodic_logger = logging.getLogger("app.memory.episodic")
+    previous_level = episodic_logger.level
+    episodic_logger.setLevel(logging.INFO)
+    episodic_logger.addHandler(handler)
+
+    recent_turns = [
+        "用户：我最近在重看星际穿越",
+        "助手：好选择，那部片子节奏很稳。",
+        "用户：里面的配乐我很喜欢",
+        "助手：汉斯·季默的那段确实出彩。",
+        "用户：对了，我昨天还聊了另一部",
+        "助手：嗯，你说的是哪一部？",
+    ]
+
+    class _FakeMessage:
+        def __init__(self, content: str) -> None:
+            self.content = content
+
+    class _FakeChoice:
+        def __init__(self, content: str, finish_reason: str = "stop") -> None:
+            self.message = _FakeMessage(content)
+            self.finish_reason = finish_reason
+
+    class _FakeResponse:
+        def __init__(self, content: str) -> None:
+            self.choices = [_FakeChoice(content)]
+            self.usage = SimpleNamespace(completion_tokens_details=None)
+
+    class _FakeCompletions:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def create(self, **kwargs: Any) -> _FakeResponse:
+            self.calls += 1
+            if self.calls == 1:
+                return _FakeResponse("   ")
+            return _FakeResponse('{"queries": ["重试后的检索式"]}')
+
+    class _FakeChat:
+        def __init__(self) -> None:
+            self.completions = _FakeCompletions()
+
+    class _FakeClient:
+        def __init__(self) -> None:
+            self.chat = _FakeChat()
+
+    try:
+        print("=== 查询改写（非思考 JSON）===")
+        queries = await episodic.rewrite_queries(
+            "我昨天说的那个电影好看吗", recent_turns
+        )
+        print(f"  queries = {queries}")
+        if not 1 <= len(queries) <= episodic.MAX_REWRITE_QUERIES:
+            failures.append(
+                f"检索式数量 {len(queries)} 不在 1~{episodic.MAX_REWRITE_QUERIES}"
+            )
+        if not any("finish_reason=stop" in message for message in records):
+            failures.append("日志里没有 finish_reason=stop")
+        if not any(
+            "reasoning_tokens=None" in message or "reasoning_tokens=0" in message
+            for message in records
+        ):
+            failures.append("reasoning_tokens 不是缺省或 0（漏关思考）")
+
+        print("\n=== 空 content 兜底重试 ===")
+        fake = _FakeClient()
+        original = episodic.make_deepseek_client
+        episodic.make_deepseek_client = lambda cfg: fake
+        try:
+            retried = await episodic.rewrite_queries("测试", [])
+        finally:
+            episodic.make_deepseek_client = original
+        print(f"  调用 {fake.chat.completions.calls} 次 -> {retried}")
+        if fake.chat.completions.calls != 2 or retried != ["重试后的检索式"]:
+            failures.append("空 content 没有触发重试")
+
+        print("\n=== 标识符归一化（§C V18）===")
+        raw_query = "SKU-20261208-A7"
+        print(f"  归一化前 = {raw_query!r}；归一化后 = {build_text_raw(raw_query)!r}")
+        client = make_milvus_client(cfg)
+        doc_text = "我的订单号是 SKU20261208A7，麻烦帮我查一下物流"
+        pk = 9_000_000_201
+        client.upsert(
+            cfg.milvus_collection,
+            [
+                {
+                    "pk": pk,
+                    "kind": "chunk",
+                    "text": doc_text,
+                    "text_raw": build_text_raw(doc_text),
+                    "dense": (await embed_texts([doc_text]))[0],
+                    "session_id": 1,
+                    "turn_id": 1,
+                    "created_at": int(datetime.now().timestamp()),
+                }
+            ],
+        )
+        try:
+            hits = await episodic.recall_paths([raw_query], cfg)
+            raw_hits = {hit.pk for hit in hits[(0, "sparse_raw")]}
+            print(f"  文档无分隔符 + 查询带分隔符 → sparse_raw 命中 {sorted(raw_hits)}")
+            if pk not in raw_hits:
+                failures.append("V18 未修好：文档无分隔符 + 查询带分隔符仍 0 命中")
+        finally:
+            client.delete(cfg.milvus_collection, ids=[pk])
+    finally:
+        episodic_logger.removeHandler(handler)
+        episodic_logger.setLevel(previous_level)
+
+    print("\n=== 断言结果 ===")
+    if failures:
+        for failure in failures:
+            print(f"  FAIL {failure}")
+        return 1
+    print("  全部通过")
+    return 0
+
+
 PROBES = {
     "deepseek": probe_deepseek,
     "embedding": probe_embedding,
@@ -1470,6 +1599,7 @@ PROBES = {
     "predicates": probe_predicates,
     "episodic": probe_episodic,
     "time_expr": probe_time_expr,
+    "rewrite": probe_rewrite,
 }
 
 

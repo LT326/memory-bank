@@ -6,16 +6,18 @@ dense 余弦下限（唯一承重门槛）→ 时间有界加分 → top-k → �
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 
-from app.clients import make_milvus_client
+from app.clients import make_deepseek_client, make_milvus_client
 from app.config import Settings, get_settings
 from app.db import connection
 from app.embedding import embed_texts
+from app.text_norm import build_text_raw
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +29,8 @@ KINDS = ("chunk", "fact")
 # 所以上限当前不可观测——它的作用只是让计数有界。真正影响"防热门记忆霸榜"的是 §C V34 ①
 # （chunk 侧没有加固字段），那一条仍开着。
 RECALL_COUNT_CAP = 1000
+MAX_REWRITE_QUERIES = 3
+MAX_REWRITE_ATTEMPTS = 3
 
 # 前后用 (?<![A-Za-z0-9_-]) / (?![A-Za-z0-9_-]) 锚定：订单号、编号里常有日期形状的串
 # （本仓库 app/text_norm.py 就把这类串当标识符处理），不加锚定会把它们误当日期。
@@ -220,8 +224,11 @@ async def recall_paths(
 
     hits: dict[tuple[int, str], list[Hit]] = {}
     for index, (query, vector) in enumerate(zip(queries, vectors, strict=True)):
+        # §C V18：两路 sparse 喂"检索式 + 标识符去分隔符变体"，与写入侧 text_raw 对齐，
+        # 使"文档无分隔符 + 查询带分隔符"也能命中（dense 路不拼，避免稀释语义）
+        lexical = build_text_raw(query)
         for path in PATHS:
-            data = vector if path == "dense" else query
+            data = vector if path == "dense" else lexical
             path_hits: list[Hit] = []
             for kind, limit in (
                 ("chunk", chunk_limit),
@@ -230,6 +237,71 @@ async def recall_paths(
                 path_hits.extend(_search_path(client, cfg, path, data, kind, limit))
             hits[(index, path)] = path_hits
     return hits
+
+
+async def rewrite_queries(message: str, recent_turns: list[str]) -> list[str]:
+    """§5.3 第 1 步：当前消息 + 最近 3~5 轮原文 → 1~3 个检索式（非思考 JSON）。
+
+    强制关思考、`temperature=0`、`max_tokens` 显式设、prompt 含 `json` 字样与格式样例
+    （§6.2 第 1、3、4 条）；content 只剩空格时重试；`finish_reason != stop` 视为 partial
+    不使用（第 5 条）。任何失败都返回空列表，由调用方决定降级。
+    """
+    cfg = get_settings()
+    client = make_deepseek_client(cfg)
+    recent = "\n".join(recent_turns[-cfg.rewrite_context_turns :]) or "（无）"
+    prompt = (
+        "你在做检索式改写。只输出 json，不要解释。\n"
+        '格式样例：{"queries": ["检索式一", "检索式二"]}\n\n'
+        f"最近几轮对话原文：\n{recent}\n\n"
+        f"本轮用户消息：{message}\n\n"
+        "要求：产出 1~3 个检索式；像“那个电影”这类指代要结合上文消解；"
+        "每个检索式是独立的关键词组合。"
+    )
+
+    for attempt in range(1, MAX_REWRITE_ATTEMPTS + 1):
+        response = await client.chat.completions.create(
+            model=cfg.deepseek_aux_model,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0,
+            max_tokens=1024,
+            response_format={"type": "json_object"},
+            extra_body={"thinking": {"type": "disabled"}},
+        )
+        choice = response.choices[0]
+        content = choice.message.content or ""
+        details = getattr(response.usage, "completion_tokens_details", None)
+        reasoning_tokens = (
+            getattr(details, "reasoning_tokens", None) if details else None
+        )
+        logger.info(
+            "rewrite attempt=%d finish_reason=%s reasoning_tokens=%s content_blank=%s",
+            attempt,
+            choice.finish_reason,
+            reasoning_tokens,
+            not content.strip(),
+        )
+        if reasoning_tokens not in (None, 0):
+            logger.warning("rewrite 漏关思考：reasoning_tokens=%s", reasoning_tokens)
+        if choice.finish_reason != "stop":
+            logger.warning(
+                "rewrite partial：finish_reason=%s，不使用", choice.finish_reason
+            )
+            return []
+        if not content.strip():
+            continue
+        try:
+            payload = json.loads(content)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        queries = payload.get("queries")
+        if not isinstance(queries, list) or not all(
+            isinstance(item, str) for item in queries
+        ):
+            continue
+        return [item.strip() for item in queries if item.strip()][:MAX_REWRITE_QUERIES]
+    return []
 
 
 def rrf_fuse(
