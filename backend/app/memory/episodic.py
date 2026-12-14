@@ -250,7 +250,8 @@ def _parse_rewrite_payload(content: str) -> list[str] | None:
     """解析并校验改写结果；非法（JSON 坏了 / schema 不符 / 过滤后为空）返回 `None` 交给调用方重试。"""
     try:
         payload = json.loads(content)
-    except (json.JSONDecodeError, RecursionError):
+    except (ValueError, RecursionError):
+        # JSONDecodeError 是 ValueError 子类；超长整数串在 int() 时抛的也是 ValueError
         return None
     if not isinstance(payload, dict):
         return None
@@ -262,8 +263,13 @@ def _parse_rewrite_payload(content: str) -> list[str] | None:
     cleaned: list[str] = []
     for item in queries:
         text = _clip(item.strip(), MAX_REWRITE_QUERY_CHARS)
-        if text and text not in cleaned:
-            cleaned.append(text)
+        if not text or text in cleaned:
+            continue
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError:
+            continue  # 孤立代理项编码不了，送进 embedding 会炸
+        cleaned.append(text)
     if not cleaned:
         return None
     return cleaned[:MAX_REWRITE_QUERIES]
@@ -340,6 +346,7 @@ async def rewrite_queries(message: str, recent_turns: list[str]) -> list[str]:
         if queries is None:
             continue
         return queries
+    logger.warning("rewrite 失败：%d 次尝试均未得到合法检索式", MAX_REWRITE_ATTEMPTS)
     return []
 
 

@@ -118,8 +118,8 @@ class Settings(BaseSettings):
     @classmethod
     def _rewrite_turns_bounded(cls, value: int) -> int:
         """§5.3 第 1 步要带最近 3~5 轮；配成 0 会让 `recent_turns[-0:]` 变成"全部历史"。"""
-        if not 1 <= value <= 5:
-            raise ValueError("REWRITE_CONTEXT_TURNS 必须在 1~5 内")
+        if not 3 <= value <= 5:
+            raise ValueError("REWRITE_CONTEXT_TURNS 必须在 3~5 内")
         return value
 
 

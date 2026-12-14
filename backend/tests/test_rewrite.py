@@ -38,6 +38,15 @@ def test_truncates_to_three_queries():
     ]
 
 
+def test_rejects_huge_integer_payload():
+    """超长整数串在 int() 时抛 ValueError（不是 JSONDecodeError），不能穿出解析函数。"""
+    assert _parse_rewrite_payload('{"queries": ' + "9" * 5000 + "}") is None
+
+
+def test_drops_lone_surrogate_items():
+    assert _parse_rewrite_payload('{"queries": ["\\ud800", "ok"]}') == ["ok"]
+
+
 def test_clips_long_query():
     long_query = "x" * (MAX_REWRITE_QUERY_CHARS + 100)
     assert _parse_rewrite_payload(f'{{"queries": ["{long_query}"]}}') == [

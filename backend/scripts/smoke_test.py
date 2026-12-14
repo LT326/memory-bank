@@ -1500,29 +1500,35 @@ async def probe_rewrite() -> int:
             self.choices = [_FakeChoice(content, finish_reason)]
             self.usage = SimpleNamespace(completion_tokens_details=None)
 
+    class _FakeEmptyResponse:
+        def __init__(self) -> None:
+            self.choices: list[Any] = []
+            self.usage = SimpleNamespace(completion_tokens_details=None)
+
     class _ScriptedCompletions:
-        def __init__(self, responses: list[_FakeResponse]) -> None:
+        def __init__(self, responses: list[Any]) -> None:
             self.responses = list(responses)
             self.calls = 0
             self.kwargs: list[dict] = []
 
-        async def create(self, **kwargs: Any) -> _FakeResponse:
+        async def create(self, **kwargs: Any) -> Any:
             self.kwargs.append(kwargs)
             index = min(self.calls, len(self.responses) - 1)
             self.calls += 1
-            return self.responses[index]
+            item = self.responses[index]
+            if isinstance(item, Exception):
+                raise item
+            return item
 
     class _FakeChat:
-        def __init__(self, responses: list[_FakeResponse]) -> None:
+        def __init__(self, responses: list[Any]) -> None:
             self.completions = _ScriptedCompletions(responses)
 
     class _FakeClient:
-        def __init__(self, responses: list[_FakeResponse]) -> None:
+        def __init__(self, responses: list[Any]) -> None:
             self.chat = _FakeChat(responses)
 
-    async def run_scripted(
-        responses: list[_FakeResponse],
-    ) -> tuple[_FakeClient, list[str]]:
+    async def run_scripted(responses: list[Any]) -> tuple[_FakeClient, list[str]]:
         fake = _FakeClient(responses)
         original = episodic.make_deepseek_client
         episodic.make_deepseek_client = lambda cfg: fake
@@ -1565,6 +1571,20 @@ async def probe_rewrite() -> int:
         print(f"  调用 {fake.chat.completions.calls} 次 -> {partial}")
         if fake.chat.completions.calls != 1 or partial != []:
             failures.append("partial 没有被丢弃，或被重试")
+
+        print("\n=== 调用异常兜底（辅助失败不能打断主链路）===")
+        fake, failed = await run_scripted([TimeoutError("boom")])
+        print(f"  调用 {fake.chat.completions.calls} 次 -> {failed}")
+        if fake.chat.completions.calls != 1 or failed != []:
+            failures.append("API 异常没有兜底成空列表")
+
+        print("\n=== choices 为空走重试 ===")
+        fake, recovered = await run_scripted(
+            [_FakeEmptyResponse(), _FakeResponse('{"queries": ["恢复"]}')]
+        )
+        print(f"  调用 {fake.chat.completions.calls} 次 -> {recovered}")
+        if fake.chat.completions.calls != 2 or recovered != ["恢复"]:
+            failures.append("choices 为空没有走重试")
 
         print("\n=== schema 不符耗尽重试 ===")
         fake, exhausted = await run_scripted([_FakeResponse('{"queries": "abc"}')] * 3)
@@ -1616,6 +1636,13 @@ async def probe_rewrite() -> int:
                 }
             )
         client.upsert(cfg.milvus_collection, rows)
+        # 期望矩阵钉死成契约快照（实测值）：标识符归 sparse_raw，chinese 路不负责标识符
+        expected_matrix = {
+            ("带分隔符", "带分隔符"): (True, True),
+            ("带分隔符", "无分隔符"): (False, True),
+            ("无分隔符", "带分隔符"): (True, True),
+            ("无分隔符", "无分隔符"): (True, True),
+        }
         try:
             for doc_label, doc_pk in doc_pks.items():
                 for query_label, query in query_forms.items():
@@ -1627,11 +1654,11 @@ async def probe_rewrite() -> int:
                         f"sparse={'命中' if in_sparse else '未中'} "
                         f"sparse_raw={'命中' if in_raw else '未中'}"
                     )
-                    if not (in_sparse or in_raw):
-                        # 契约是"四种组合都能被召回"，不要求两路都命中：标识符归 sparse_raw
-                        # （§5.3），chinese 路按设计不负责标识符
+                    expected = expected_matrix[(doc_label, query_label)]
+                    if (in_sparse, in_raw) != expected:
                         failures.append(
-                            f"文档{doc_label} × 查询{query_label} 两路 sparse 都未命中"
+                            f"文档{doc_label} × 查询{query_label} 命中矩阵 "
+                            f"{(in_sparse, in_raw)} != 期望 {expected}"
                         )
         finally:
             client.delete(cfg.milvus_collection, ids=list(doc_pks.values()))
