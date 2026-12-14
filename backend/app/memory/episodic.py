@@ -1,16 +1,17 @@
 """情景记忆检索（方案 §5.3）。
 
-三路召回（dense / sparse / sparse_raw）→ 按 kind 分路配额 → 加权 RRF →
+多检索式 × 三路召回（dense / sparse / sparse_raw）→ 按 kind 分路配额 → 加权 RRF →
 dense 余弦下限（唯一承重门槛）→ 时间有界加分 → top-k → 召回标注与加固。
 """
 
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from app.clients import make_milvus_client
-from app.config import get_settings
+from app.config import Settings, get_settings
 from app.db import connection
 from app.embedding import embed_texts
 
@@ -18,6 +19,9 @@ logger = logging.getLogger(__name__)
 
 CHUNK_ANNOTATION = "⚠️ 该轮部分信息已被用户后续否认/更新，以当前档案为准"
 PATHS = ("dense", "sparse", "sparse_raw")
+KINDS = ("chunk", "fact")
+# §5.3 第 9 步要求 recall_count 设上限防热门记忆霸榜；上限值方案未给，先占位（§C V34）
+RECALL_COUNT_CAP = 1000
 
 
 @dataclass
@@ -52,12 +56,14 @@ class Recall:
 
 
 def _search_path(
-    client, anns_field: str, data: object, kind: str, limit: int
+    client, cfg: Settings, path: str, data: object, kind: str, limit: int
 ) -> list[Hit]:
+    if kind not in KINDS:
+        raise ValueError(f"未知 kind：{kind}")
     result = client.search(
-        collection_name=get_settings().milvus_collection,
+        collection_name=cfg.milvus_collection,
         data=[data],
-        anns_field=anns_field,
+        anns_field=path,
         limit=limit,
         filter=f"kind == '{kind}'",
         output_fields=["kind", "text", "session_id", "turn_id", "created_at"],
@@ -80,38 +86,46 @@ def _search_path(
     return hits
 
 
-async def recall_paths(query: str) -> dict[str, list[Hit]]:
-    """三路召回；每一路都按 `kind` 分别召回（§5.3 第 3 步）。
+async def recall_paths(
+    queries: Sequence[str], cfg: Settings | None = None
+) -> dict[tuple[int, str], list[Hit]]:
+    """每个检索式 × 每一路召回；每一路都按 `kind` 分别召回（§5.3 第 3 步）。
 
-    chunk 取 `RETRIEVE_CANDIDATES`、fact 只取 `RETRIEVE_FACT_CANDIDATES`——fact 配额小是防
-    短文本霸榜（风险 30），分路召回本身就保证了候选池里 chunk 的下限（§C V4：合并后保底）。
+    chunk 取 `max(RETRIEVE_CANDIDATES, RETRIEVE_CHUNK_MIN)`、fact 只取
+    `RETRIEVE_FACT_CANDIDATES`——fact 配额小是防短文本霸榜（风险 30）；chunk 侧用 max 兜底，
+    保证 `.env` 注释承诺的"候选池 chunk 保底"在调参后依然成立（§C V4：合并后保底）。
     """
-    cfg = get_settings()
+    cfg = cfg or get_settings()
     client = make_milvus_client(cfg)
-    vector = (await embed_texts([query]))[0]
+    vectors = await embed_texts(list(queries))
+    chunk_limit = max(cfg.retrieve_candidates, cfg.retrieve_chunk_min)
 
-    hits: dict[str, list[Hit]] = {}
-    for path, anns_field, data in (
-        ("dense", "dense", vector),
-        ("sparse", "sparse", query),
-        ("sparse_raw", "sparse_raw", query),
-    ):
-        path_hits: list[Hit] = []
-        for kind, limit in (
-            ("chunk", cfg.retrieve_candidates),
-            ("fact", cfg.retrieve_fact_candidates),
-        ):
-            path_hits.extend(_search_path(client, anns_field, data, kind, limit))
-        hits[path] = path_hits
+    hits: dict[tuple[int, str], list[Hit]] = {}
+    for index, (query, vector) in enumerate(zip(queries, vectors, strict=True)):
+        for path in PATHS:
+            data = vector if path == "dense" else query
+            path_hits: list[Hit] = []
+            for kind, limit in (
+                ("chunk", chunk_limit),
+                ("fact", cfg.retrieve_fact_candidates),
+            ):
+                path_hits.extend(_search_path(client, cfg, path, data, kind, limit))
+            hits[(index, path)] = path_hits
     return hits
 
 
-def rrf_fuse(hits: dict[str, list[Hit]]) -> list[Recall]:
-    """加权 RRF：`score = Σ w_i / (RRF_K + rank_i)`，rank 在每一路内部按分数降序。"""
-    cfg = get_settings()
+def rrf_fuse(
+    hits: dict[tuple[int, str], list[Hit]], cfg: Settings | None = None
+) -> list[Recall]:
+    """加权 RRF：`score = Σ w_i / (RRF_K + rank_i)`。
+
+    rank 在每个 `(检索式, 路)` 列表内部按分数降序；同一路内 chunk 与 fact 合并排序
+    （§C V37 登记了由此产生的"fact 可能压住 chunk 名次"的后果）。
+    """
+    cfg = cfg or get_settings()
     weights = {"dense": cfg.w_vec, "sparse": cfg.w_bm25, "sparse_raw": cfg.w_bm25_raw}
     recalls: dict[int, Recall] = {}
-    for path, path_hits in hits.items():
+    for (_query_index, path), path_hits in hits.items():
         for rank, hit in enumerate(
             sorted(path_hits, key=lambda h: h.score, reverse=True), start=1
         ):
@@ -127,7 +141,8 @@ def rrf_fuse(hits: dict[str, list[Hit]]) -> list[Recall]:
                 )
                 recalls[hit.pk] = recall
             recall.rrf += weights[path] / (cfg.rrf_k + rank)
-            recall.paths = (*recall.paths, path)
+            if path not in recall.paths:
+                recall.paths = (*recall.paths, path)
             if recall.best_rank is None or rank < recall.best_rank:
                 recall.best_rank = rank
             if path == "dense":
@@ -144,8 +159,22 @@ def apply_time_boost(rrf: float, in_range: bool, alpha: float) -> float:
     return rrf * (1 + alpha * (1 if in_range else 0))
 
 
+def passes_floor(recall: Recall, floor: float | None) -> bool:
+    """唯一承重门槛：dense 余弦下限。
+
+    无 dense 命中的候选拿不到余弦，**不参与判定**——否则等于把"两路都命中"重新拉回过滤，
+    而 §5.3 明确把它降级为日志标记；`sparse_raw` 的标识符路径也依赖这条放行（§C V40）。
+    """
+    return floor is None or recall.dense_cosine is None or recall.dense_cosine >= floor
+
+
 def _log_pool(pool: list[Recall]) -> None:
-    """§5.3 第 7 步：原始分数落日志；"两路都命中""rank ≤ 3"只做标记，不参与过滤。"""
+    """§5.3 第 7 步：原始分数落日志。
+
+    必须在门槛与时间加分算完之后调用——否则 `kept_by_floor` / `in_time_range` 还是默认值，
+    日志恒真，Step 6 标定 `COSINE_FLOOR` 与 §10.1 死代码检测就失去依据。
+    "两路都命中""rank ≤ 3"只做标记，不参与过滤。
+    """
     for recall in pool:
         logger.info(
             "recall pk=%s kind=%s paths=%s best_rank=%s dense=%s bm25=%s bm25_raw=%s "
@@ -154,7 +183,7 @@ def _log_pool(pool: list[Recall]) -> None:
             recall.kind,
             ",".join(recall.paths),
             recall.best_rank,
-            recall.dense_cosine,
+            "miss" if recall.dense_cosine is None else f"{recall.dense_cosine:.4f}",
             recall.bm25,
             recall.bm25_raw,
             recall.rrf,
@@ -180,6 +209,8 @@ async def _annotate_and_reinforce(recalls: list[Recall]) -> None:
     """chunk 贴否认标注；fact 命中回写 `last_recalled_at` / `recall_count`（§5.3 第 8、9 步）。"""
     turn_ids = [recall.turn_id for recall in recalls if recall.kind == "chunk"]
     fact_ids = [recall.pk for recall in recalls if recall.kind == "fact"]
+    if not turn_ids and not fact_ids:
+        return
     async with connection() as conn, conn.cursor() as cur:
         if turn_ids:
             await cur.execute(
@@ -192,32 +223,34 @@ async def _annotate_and_reinforce(recalls: list[Recall]) -> None:
                 if recall.kind == "chunk" and recall.turn_id in denied:
                     recall.annotation = CHUNK_ANNOTATION
         if fact_ids:
-            await cur.execute(
-                "UPDATE facts SET last_recalled_at = now(), recall_count = recall_count + 1 "
-                "WHERE id = ANY(%s)",
-                (fact_ids,),
-            )
+            try:
+                await cur.execute(
+                    "UPDATE facts SET last_recalled_at = now(), "
+                    "recall_count = LEAST(recall_count + 1, %s) WHERE id = ANY(%s)",
+                    (RECALL_COUNT_CAP, fact_ids),
+                )
+            except Exception:
+                logger.warning("reinforce 失败：facts=%s", fact_ids, exc_info=True)
 
 
 async def retrieve(
-    query: str, time_range: tuple[int, int] | None = None
+    queries: str | Sequence[str],
+    time_range: tuple[int, int] | None = None,
+    cfg: Settings | None = None,
 ) -> list[Recall]:
     """检索主流程。
 
-    `time_range` 是 epoch 秒的闭区间 `[start, end]`（墙钟时间窗，跨会话可比）；为 `None`
-    表示解析不出时间表达式，α 项不生效、只做 recency 级 tie-break。
+    `queries` 是第 1 步改写产出的 1~3 个检索式；`time_range` 是 epoch 秒的闭区间
+    `[start, end]`（墙钟时间窗，跨会话可比，§C V33），为 `None` 表示解析不出时间表达式，
+    α 项不生效、只做 recency 级 tie-break。
     """
-    cfg = get_settings()
-    pool = rrf_fuse(await recall_paths(query))
-    _log_pool(pool)
+    cfg = cfg or get_settings()
+    query_list = [queries] if isinstance(queries, str) else list(queries)
+    pool = rrf_fuse(await recall_paths(query_list, cfg), cfg)
 
     floor = cfg.retrieve_cosine_floor
     for recall in pool:
-        # 唯一承重门槛是 dense 余弦下限；无 dense 命中的候选不参与门槛判定——
-        # 否则等于把"两路都命中"重新拉回过滤，而 §5.3 明确把它降级为日志标记。
-        recall.kept_by_floor = (
-            floor is None or recall.dense_cosine is None or recall.dense_cosine >= floor
-        )
+        recall.kept_by_floor = passes_floor(recall, floor)
     kept = [recall for recall in pool if recall.kept_by_floor]
 
     for recall in kept:
@@ -228,6 +261,8 @@ async def retrieve(
         recall.final = apply_time_boost(
             recall.rrf, recall.in_time_range, cfg.time_boost_alpha
         )
+
+    _log_pool(pool)
 
     kept = await _drop_inactive_facts(kept)
 

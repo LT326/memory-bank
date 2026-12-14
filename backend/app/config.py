@@ -99,6 +99,22 @@ class Settings(BaseSettings):
             return None
         return value
 
+    @field_validator("time_boost_alpha")
+    @classmethod
+    def _alpha_bounded(cls, value: float) -> float:
+        """§5.3 第 6 步的形式保证只在 α ≤ 0.5 时成立（时间不可能篡位）。"""
+        if not 0 <= value <= 0.5:
+            raise ValueError("TIME_BOOST_ALPHA 必须在 [0, 0.5] 内")
+        return value
+
+    @field_validator("rrf_k")
+    @classmethod
+    def _rrf_k_positive(cls, value: int) -> int:
+        """`RRF_K <= 0` 会让 `w / (k + rank)` 在 rank 很小时除零或出负分。"""
+        if value <= 0:
+            raise ValueError("RRF_K 必须为正")
+        return value
+
 
 def get_settings() -> Settings:
     """构造并返回配置对象。"""

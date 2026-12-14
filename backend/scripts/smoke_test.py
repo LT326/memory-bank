@@ -1109,6 +1109,19 @@ async def probe_predicates() -> int:
     return 0
 
 
+def _probe_recall(dense_cosine: float | None) -> episodic.Recall:
+    """门槛规则用的构造候选——不靠凑排序分歧去触发"无 dense 命中"分支。"""
+    return episodic.Recall(
+        pk=0,
+        kind="chunk",
+        text="probe",
+        session_id=0,
+        turn_id=0,
+        created_at=0,
+        dense_cosine=dense_cosine,
+    )
+
+
 async def probe_episodic() -> int:
     cfg = get_settings()
     failures: list[str] = []
@@ -1116,6 +1129,17 @@ async def probe_episodic() -> int:
     session_id: int | None = None
     milvus_pks: list[int] = []
     now = int(datetime.now().timestamp())
+    records: list[str] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record.getMessage())
+
+    handler = _Capture(level=logging.INFO)
+    episodic_logger = logging.getLogger("app.memory.episodic")
+    previous_level = episodic_logger.level
+    episodic_logger.setLevel(logging.INFO)
+    episodic_logger.addHandler(handler)
 
     turn_texts = [
         "我昨天在京东买了一个机械键盘，手感很好",
@@ -1123,10 +1147,19 @@ async def probe_episodic() -> int:
         "我最喜欢的水果是香蕉",
         "我最近在玩 Balatro，真的很上头",
     ]
-    query = "我昨天买的机械键盘手感怎么样，我最喜欢什么水果"
+    queries = ["我昨天买的机械键盘手感怎么样", "我最喜欢什么水果"]
 
     try:
-        print("=== 准备样本（PG + Milvus）===")
+        print("=== 索引 metric 守卫（风险 18）===")
+        dense_index = client.list_indexes(cfg.milvus_collection, field_name="dense")[0]
+        metric = client.describe_index(cfg.milvus_collection, dense_index)[
+            "metric_type"
+        ]
+        print(f"  dense 索引 metric_type = {metric}")
+        if metric != "COSINE":
+            failures.append(f"dense 索引 metric_type = {metric}，期望 COSINE")
+
+        print("\n=== 准备样本（PG + Milvus）===")
         async with connection() as conn, conn.cursor() as cur:
             await cur.execute(
                 "INSERT INTO sessions (title) VALUES (%s) RETURNING id",
@@ -1141,14 +1174,16 @@ async def probe_episodic() -> int:
                 )
                 turn_ids.append((await cur.fetchone())[0])
                 await cur.execute(
-                    "INSERT INTO chunks (turn_id, session_id, seq, text) VALUES (%s, %s, 0, %s) RETURNING id",
+                    "INSERT INTO chunks (turn_id, session_id, seq, text) "
+                    "VALUES (%s, %s, 0, %s) RETURNING id",
                     (turn_ids[-1], session_id, text),
                 )
                 milvus_pks.append((await cur.fetchone())[0])
 
             await cur.execute(
-                "INSERT INTO facts (subject, predicate, object, status, evidence_turn_id, evidence_quote) "
-                "VALUES ('user', 'likes', '香蕉', 'active', %s, '我最喜欢的水果是香蕉') RETURNING id",
+                "INSERT INTO facts (subject, predicate, object, status, evidence_turn_id, "
+                "evidence_quote) VALUES ('user', 'likes', '香蕉', 'active', %s, '我最喜欢的水果是香蕉') "
+                "RETURNING id",
                 (turn_ids[2],),
             )
             active_fact_id = (await cur.fetchone())[0]
@@ -1194,33 +1229,41 @@ async def probe_episodic() -> int:
                     "created_at": now - 1800,
                 }
             )
+        for row in rows:
+            if not 1_000_000_000 < row["created_at"] < 10_000_000_000:
+                failures.append(
+                    f"created_at {row['created_at']} 不在 epoch 秒范围（§C V38）"
+                )
         client.upsert(cfg.milvus_collection, rows)
         print(f"  session={session_id} turns={turn_ids} milvus_pks={milvus_pks}")
 
-        print("\n=== 三路召回与按 kind 配额 ===")
-        hits = await episodic.recall_paths(query)
-        for path, path_hits in hits.items():
+        print("\n=== 多检索式 × 三路召回与按 kind 配额 ===")
+        hits = await episodic.recall_paths(queries, cfg)
+        for (query_index, path), path_hits in sorted(hits.items()):
             chunks = [h for h in path_hits if h.kind == "chunk"]
             facts = [h for h in path_hits if h.kind == "fact"]
-            print(f"  {path:11} chunk={len(chunks)} fact={len(facts)}")
-            if len(chunks) > cfg.retrieve_candidates:
-                failures.append(f"{path} chunk 超出配额 {cfg.retrieve_candidates}")
+            print(f"  q{query_index} {path:11} chunk={len(chunks)} fact={len(facts)}")
+            if len(chunks) > max(cfg.retrieve_candidates, cfg.retrieve_chunk_min):
+                failures.append(f"q{query_index} {path} chunk 超出配额")
             if len(facts) > cfg.retrieve_fact_candidates:
-                failures.append(f"{path} fact 超出配额 {cfg.retrieve_fact_candidates}")
-        if not any(hits[path] for path in ("dense", "sparse")):
-            failures.append("dense 与 sparse 两路都空召回")
+                failures.append(
+                    f"q{query_index} {path} fact 超出配额 {cfg.retrieve_fact_candidates}"
+                )
 
         print("\n=== 候选池（合并后保底，§C V4）===")
-        pool_recalls = episodic.rrf_fuse(hits)
+        pool_recalls = episodic.rrf_fuse(hits, cfg)
         pool_chunks = [r for r in pool_recalls if r.kind == "chunk"]
+        pool_pks = {r.pk for r in pool_recalls}
         print(f"  候选池 {len(pool_recalls)} 条，其中 chunk {len(pool_chunks)} 条")
         if len(pool_chunks) < cfg.retrieve_chunk_min:
             failures.append(
                 f"候选池 chunk {len(pool_chunks)} < {cfg.retrieve_chunk_min}"
             )
+        if retracted_fact_id not in pool_pks:
+            failures.append("retracted fact 没进候选池——'被丢弃'这条断言会是空的")
 
         print("\n=== 检索主流程（门槛留空）===")
-        recalls = await episodic.retrieve(query)
+        recalls = await episodic.retrieve(queries, cfg=cfg)
         for recall in recalls:
             print(
                 f"  pk={recall.pk} kind={recall.kind} paths={','.join(recall.paths)} "
@@ -1238,7 +1281,7 @@ async def probe_episodic() -> int:
 
         print("\n=== 时间有界加分 ===")
         window = (now - 3 * 3600, now - 2 * 3600)
-        boosted = await episodic.retrieve(query, time_range=window)
+        boosted = await episodic.retrieve(queries, time_range=window, cfg=cfg)
         in_range = [r for r in boosted if r.in_time_range]
         print(f"  窗口 {window} 命中 {len(in_range)} 条")
         for recall in in_range:
@@ -1250,16 +1293,50 @@ async def probe_episodic() -> int:
 
         print("\n=== dense 余弦下限（门槛填值）===")
         strict_cfg = cfg.model_copy(update={"retrieve_cosine_floor": 0.99})
-        original = episodic.get_settings
-        episodic.get_settings = lambda: strict_cfg
-        try:
-            strict = await episodic.retrieve(query)
-        finally:
-            episodic.get_settings = original
+        records.clear()
+        strict = await episodic.retrieve(queries, cfg=strict_cfg)
         print(f"  门槛留空返回 {len(recalls)} 条；门槛 0.99 返回 {len(strict)} 条")
         if len(strict) >= len(recalls):
             failures.append("填入 dense 余弦下限后没有拦掉任何候选")
+        if not any("kept_by_floor=False" in message for message in records):
+            failures.append("门槛填值时日志里没有 kept_by_floor=False（第 7 步无证据）")
+
+        print("\n=== 门槛规则（含无 dense 命中的分支，§C V40）===")
+        floor_cases = {
+            "无 dense 命中 + 门槛 0.99": episodic.passes_floor(
+                _probe_recall(None), 0.99
+            ),
+            "dense 0.5 + 门槛 0.99": episodic.passes_floor(_probe_recall(0.5), 0.99),
+            "dense 0.995 + 门槛 0.99": episodic.passes_floor(
+                _probe_recall(0.995), 0.99
+            ),
+            "dense 0.5 + 门槛留空": episodic.passes_floor(_probe_recall(0.5), None),
+        }
+        for label, value in floor_cases.items():
+            print(f"  {label} -> {value}")
+        if floor_cases != {
+            "无 dense 命中 + 门槛 0.99": True,
+            "dense 0.5 + 门槛 0.99": False,
+            "dense 0.995 + 门槛 0.99": True,
+            "dense 0.5 + 门槛留空": True,
+        }:
+            failures.append("门槛规则与 §C V40 不符（无 dense 命中应放行）")
+
+        print("\n=== 加固回写（§5.3 第 9 步）===")
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT recall_count, last_recalled_at FROM facts WHERE id = %s",
+                (active_fact_id,),
+            )
+            recall_count, last_recalled_at = await cur.fetchone()
+        print(
+            f"  active fact recall_count={recall_count} last_recalled_at={last_recalled_at}"
+        )
+        if recall_count < 1 or last_recalled_at is None:
+            failures.append("加固回写没生效（recall_count / last_recalled_at 未更新）")
     finally:
+        episodic_logger.removeHandler(handler)
+        episodic_logger.setLevel(previous_level)
         client.delete(cfg.milvus_collection, ids=milvus_pks)
         async with connection() as conn, conn.cursor() as cur:
             await cur.execute(

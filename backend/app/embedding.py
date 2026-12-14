@@ -24,4 +24,6 @@ async def embed_texts(texts: list[str]) -> list[list[float]]:
         vectors.extend(
             item.embedding for item in sorted(response.data, key=lambda i: i.index)
         )
+    if len(vectors) != len(texts):
+        raise ValueError(f"返回 {len(vectors)} 条向量，输入 {len(texts)} 行")
     return vectors

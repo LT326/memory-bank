@@ -211,6 +211,32 @@ DETAIL:  Only roles with the SUPERUSER attribute may change the SUPERUSER attrib
 - 降权写进 Alembic 迁移会自毁验收序列：首次 `upgrade head` 已把 `current_user` 降权，`downgrade -1` 之后的第二次 `upgrade head` 以非 superuser 执行 `ALTER ROLE ... NOSUPERUSER`，按探针 (a) 必然报 `permission denied to alter role`；`downgrade` 对角色状态也无定义。
 - 裁决：另建非 superuser 应用角色 `mb_app`（一次性幂等脚本 `scripts/init_pg_role.py`，不进 Alembic），`DATABASE_URL` 换 `mb_app`，`memory_bank` 保留为管理员角色（`docker exec mb-postgres psql -U memory_bank`）；`alembic_version` 属主转给 `mb_app`。
 
+## §T3.1 情景检索验收（T3.1）
+
+- 环境：Milvus v2.6.27、PostgreSQL 16.16（`mb-postgres`）、百炼 `text-embedding-v4`
+- 命令（工作目录 `backend`）：`uv run python scripts/smoke_test.py --probe episodic`
+- 样本：1 个 session / 4 轮 / 4 条 chunk + 2 条 fact（1 active、1 retracted，evidence 分别指向第 3 轮与第 1 轮）；2 个检索式
+
+**实际输出**
+
+| 检查 | 实际结果 |
+|---|---|
+| dense 索引 `metric_type` | `COSINE` |
+| 配额（每个 检索式 × 路） | `q0 dense` chunk=4 fact=2、`q0 sparse` chunk=4 fact=0、`q1 dense` chunk=4 fact=2、`q1 sparse` chunk=3 fact=2；两路 `sparse_raw` 均 0/0（中文检索式，与 §S3 一致） |
+| 候选池 | 6 条，其中 chunk 4 条（≥ `RETRIEVE_CHUNK_MIN`=3） |
+| 主流程（门槛留空） | 返回 5 条（= `RETRIEVE_TOP_K`）；retracted fact 先进候选池、未出现在结果里 |
+| 否认标注 | 覆盖被撤回事实的 chunk 带上"⚠️ 该轮部分信息已被用户后续否认/更新，以当前档案为准" |
+| 时间有界加分 | 窗口命中 2 条，`final = rrf × (1 + α)` |
+| 门槛填值 0.99 | 返回 0 条（留空时 5 条），日志里出现 `kept_by_floor=False` |
+| 门槛规则（含无 dense 命中） | 无 dense 命中 → True；dense 0.5 / 门槛 0.99 → False；dense 0.995 / 0.99 → True；门槛留空 → True |
+| 加固回写 | active fact `recall_count` 递增、`last_recalled_at` 非空 |
+
+**结论**
+
+- §5.3 的三路召回、按 kind 分路配额、加权 RRF、唯一承重门槛、时间有界加分、top-k、标注与加固全部落地。
+- 门槛规则抽成纯函数 `passes_floor()` 后单独验证：无 dense 命中的候选放行（§C V40），不靠凑排序分歧去触发分支。
+- 配套单测：`tests/test_episodic.py`（`apply_time_boost` / `passes_floor` / `rrf_fuse`，用 `SimpleNamespace` 顶替 `Settings`，不读 `.env`）、`tests/test_embedding.py`（分片与顺序、返回条数不符抛错）；`pytest -q` 23 passed。
+
 ## §S6 PG 部分唯一索引 + `ON CONFLICT ... WHERE` 推断（T2.2）
 
 - 环境：PostgreSQL 16.16（`mb-postgres`），连接角色 `mb_app`
