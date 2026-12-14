@@ -7,8 +7,10 @@ dense 余弦下限（唯一承重门槛）→ 时间有界加分 → top-k → �
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta
 
 from app.clients import make_milvus_client
 from app.config import Settings, get_settings
@@ -20,8 +22,64 @@ logger = logging.getLogger(__name__)
 CHUNK_ANNOTATION = "⚠️ 该轮部分信息已被用户后续否认/更新，以当前档案为准"
 PATHS = ("dense", "sparse", "sparse_raw")
 KINDS = ("chunk", "fact")
-# §5.3 第 9 步要求 recall_count 设上限防热门记忆霸榜；上限值方案未给，先占位（§C V34）
+# §5.3 第 9 步要求 recall_count 设上限防热门记忆霸榜。方案没给数值；recall_count 在 §5.2
+# 注入排序里只做 tie-break（排在 pinned / priority / last_confirmed_at 之后），所以上限的作用
+# 是让高频事实的计数饱和、掐断"越被召回越容易被注入"的正反馈——1000 远大于日常单条事实的
+# 召回次数，够用且有界（§C V34 已裁决）。
 RECALL_COUNT_CAP = 1000
+
+_ISO_DATE_RE = re.compile(r"(\d{4})-(\d{1,2})-(\d{1,2})")
+_CN_DATE_RE = re.compile(r"(?:(\d{4})年)?(\d{1,2})月(\d{1,2})[日号]")
+
+
+def _day_bounds(day: date) -> tuple[int, int]:
+    """闭区间 `[当天 00:00:00, 当天 23:59:59]`，epoch 秒。"""
+    return (
+        int(datetime.combine(day, time.min).timestamp()),
+        int(datetime.combine(day, time.max).timestamp()),
+    )
+
+
+def _safe_day_bounds(year: int, month: int, day: int) -> tuple[int, int] | None:
+    try:
+        return _day_bounds(date(year, month, day))
+    except ValueError:
+        return None
+
+
+def parse_time_window(text: str, now: datetime) -> tuple[int, int] | None:
+    """确定性规则解析时间表达式 → epoch 秒闭区间 `[start, end]`；解析不出返回 `None`。
+
+    覆盖 §5.3 第 2 步列出的六类：昨天 / 前天 / 本周 / 上周 / 上个月 / 具体日期
+    （`YYYY-MM-DD`、`M月D日`、`YYYY年M月D日`）。时区基准 = 服务器本地时区（§C V5）；
+    复杂表达交给 LLM 兜底，本函数不做。结果直接喂 `retrieve(time_range=...)`。
+    """
+    today = now.date()
+
+    if "昨天" in text:
+        return _day_bounds(today - timedelta(days=1))
+    if "前天" in text:
+        return _day_bounds(today - timedelta(days=2))
+    if "上个月" in text:
+        last_day = today.replace(day=1) - timedelta(days=1)
+        return _day_bounds(last_day.replace(day=1))[0], _day_bounds(last_day)[1]
+    if "上周" in text:
+        monday = today - timedelta(days=today.weekday() + 7)
+        return _day_bounds(monday)[0], _day_bounds(monday + timedelta(days=6))[1]
+    if "本周" in text:
+        monday = today - timedelta(days=today.weekday())
+        return _day_bounds(monday)[0], _day_bounds(monday + timedelta(days=6))[1]
+
+    iso = _ISO_DATE_RE.search(text)
+    if iso:
+        year, month, day = (int(part) for part in iso.groups())
+        return _safe_day_bounds(year, month, day)
+    cn = _CN_DATE_RE.search(text)
+    if cn:
+        year_text, month_text, day_text = cn.groups()
+        year = int(year_text) if year_text else today.year
+        return _safe_day_bounds(year, int(month_text), int(day_text))
+    return None
 
 
 @dataclass

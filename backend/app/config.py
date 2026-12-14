@@ -48,7 +48,6 @@ class Settings(BaseSettings):
     # ---------- Milvus ----------
     milvus_uri: str
     milvus_collection: str
-    milvus_metric_type: str
 
     # ---------- PostgreSQL / 备份 / 日志 ----------
     database_url: str

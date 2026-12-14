@@ -1355,6 +1355,59 @@ async def probe_episodic() -> int:
     return 0
 
 
+async def probe_time_expr() -> int:
+    failures: list[str] = []
+    now = datetime(2026, 12, 11, 15, 30)  # 星期五
+
+    def bounds(year: int, month: int, day: int) -> tuple[int, int]:
+        return (
+            int(datetime(year, month, day, 0, 0).timestamp()),
+            int(datetime(year, month, day, 23, 59, 59).timestamp()),
+        )
+
+    print("=== 六类表达式（§5.3 第 2 步）===")
+    cases = {
+        "昨天": ("我昨天说的那个电影好看吗", bounds(2026, 12, 10)),
+        "前天": ("前天买的东西", bounds(2026, 12, 9)),
+        "本周": ("本周聊了什么", (bounds(2026, 12, 7)[0], bounds(2026, 12, 13)[1])),
+        "上周": ("上周的会议", (bounds(2026, 11, 30)[0], bounds(2026, 12, 6)[1])),
+        "上个月": ("上个月去过杭州", (bounds(2026, 11, 1)[0], bounds(2026, 11, 30)[1])),
+        "具体日期": ("2026-12-08 那天的订单", bounds(2026, 12, 8)),
+    }
+    for label, (text, expected) in cases.items():
+        window = episodic.parse_time_window(text, now)
+        print(f"  {label:6} {text!r} -> {window}")
+        if window != expected:
+            failures.append(f"{label} 解析结果不对：{window} != {expected}")
+
+    print("\n=== 解析不出 ===")
+    for text in ("那个电影好看吗", "2月30日"):
+        window = episodic.parse_time_window(text, now)
+        print(f"  {text!r} -> {window}")
+        if window is not None:
+            failures.append(f"{text!r} 应返回 None")
+
+    print("\n=== 闭区间与消费契约 ===")
+    start, end = episodic.parse_time_window("昨天", now)
+    next_day_start = bounds(2026, 12, 11)[0]
+    inside = bounds(2026, 12, 10)[1]
+    outside = next_day_start
+    print(f"  start={start} end={end}（次日零点 {next_day_start}）")
+    if end != next_day_start - 1:
+        failures.append("区间不是闭区间到 23:59:59")
+    if not start <= inside <= end or start <= outside <= end:
+        failures.append("区间边界与 retrieve 的 in_range 比较不一致")
+    print(f"  边界内 {inside} 命中；边界外 {outside} 不命中")
+
+    print("\n=== 断言结果 ===")
+    if failures:
+        for failure in failures:
+            print(f"  FAIL {failure}")
+        return 1
+    print("  全部通过")
+    return 0
+
+
 PROBES = {
     "deepseek": probe_deepseek,
     "embedding": probe_embedding,
@@ -1363,6 +1416,7 @@ PROBES = {
     "facts": probe_facts,
     "predicates": probe_predicates,
     "episodic": probe_episodic,
+    "time_expr": probe_time_expr,
 }
 
 
