@@ -10,8 +10,9 @@ import json
 import logging
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import date, datetime, time, timedelta
+from typing import Any
 
 from openai import AsyncOpenAI
 
@@ -542,3 +543,88 @@ async def retrieve(
     top = kept[: cfg.retrieve_top_k]
     await _annotate_and_reinforce(top)
     return top
+
+
+async def _annotate_chunks_only(recalls: list[Recall]) -> None:
+    """只贴 chunk 否认标注、不回写 `recall_count`（调试检索只读用）。"""
+    turn_ids = [recall.turn_id for recall in recalls if recall.kind == "chunk"]
+    if not turn_ids:
+        return
+    async with connection() as conn, conn.cursor() as cur:
+        await cur.execute(
+            "SELECT DISTINCT evidence_turn_id FROM facts "
+            "WHERE evidence_turn_id = ANY(%s) "
+            "AND status IN ('retracted', 'superseded')",
+            (turn_ids,),
+        )
+        denied = {row[0] for row in await cur.fetchall()}
+    for recall in recalls:
+        if recall.kind == "chunk" and recall.turn_id in denied:
+            recall.annotation = CHUNK_ANNOTATION
+
+
+def _debug_item(recall: Recall, *, selected: bool) -> dict[str, Any]:
+    payload = asdict(recall)
+    payload["paths"] = list(recall.paths)
+    payload["selected"] = selected
+    return payload
+
+
+async def debug_search(
+    queries: str | Sequence[str],
+    time_range: tuple[int, int] | None = None,
+    cfg: Settings | None = None,
+    *,
+    clients: AppClients | None = None,
+) -> dict[str, Any]:
+    """只读检索明细（`/api/memory/search` 用）：复现召回/RRF/门槛/时间加分全流程。
+
+    不调改写 LLM、不写 `recall_count`；fact 非 active 仍丢弃；返回池中全部候选，
+    `selected = kept_by_floor 且在 top-k 内`；被门槛拦掉的候选 `kept_by_floor=false`。
+    """
+    cfg = cfg or get_settings()
+    query_list = [queries] if isinstance(queries, str) else list(queries)
+    pool = rrf_fuse(await recall_paths(query_list, cfg, clients=clients), cfg)
+    floor = cfg.retrieve_cosine_floor
+    for recall in pool:
+        recall.kept_by_floor = passes_floor(recall, floor)
+        recall.in_time_range = (
+            time_range is not None
+            and time_range[0] <= recall.created_at <= time_range[1]
+        )
+        recall.final = apply_time_boost(
+            recall.rrf, recall.in_time_range, cfg.time_boost_alpha
+        )
+    _log_pool(pool)
+
+    kept = await _drop_inactive_facts(
+        [recall for recall in pool if recall.kept_by_floor]
+    )
+    dropped = await _drop_inactive_facts(
+        [recall for recall in pool if not recall.kept_by_floor]
+    )
+
+    if time_range is None:
+
+        def sort_key(recall: Recall) -> tuple[float, int]:
+            return (-recall.final, -recall.created_at)
+    else:
+        center = (time_range[0] + time_range[1]) / 2
+
+        def sort_key(recall: Recall) -> tuple[float, float]:
+            return (-recall.final, abs(recall.created_at - center))
+
+    kept.sort(key=sort_key)
+    dropped.sort(key=sort_key)
+    top = kept[: cfg.retrieve_top_k]
+    selected_ids = {id(recall) for recall in top}
+    ordered = kept + dropped
+    await _annotate_chunks_only(ordered)
+    items = [
+        _debug_item(recall, selected=id(recall) in selected_ids) for recall in ordered
+    ]
+    return {
+        "queries": query_list,
+        "time_range": list(time_range) if time_range is not None else None,
+        "items": items,
+    }

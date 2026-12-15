@@ -23,12 +23,12 @@ from datetime import datetime
 from typing import Any
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from psycopg.errors import UniqueViolation
 from pydantic import BaseModel, field_validator
 
-from app import events, prompt
+from app import events, predicates, prompt
 from app.clients import (
     async_client_ctx,
     close_app_clients,
@@ -39,7 +39,7 @@ from app.clients import (
 from app.config import Settings, get_settings
 from app.db import close_pool, connection, transaction
 from app.event_loop import use_selector_event_loop
-from app.memory import episodic, jobs, pipeline, short_term
+from app.memory import episodic, jobs, pipeline, profile, short_term
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +93,53 @@ class ChatRequest(BaseModel):
         if not value.strip():
             raise ValueError("message 不能为空")
         return value
+
+
+class SessionCreateRequest(BaseModel):
+    title: str | None = None
+
+    @field_validator("title")
+    @classmethod
+    def _title_trim(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        trimmed = value.strip()
+        if len(trimmed) > 200:
+            raise ValueError("title 不能超过 200 字")
+        return trimmed or None
+
+
+_FACT_COLUMNS = (
+    "id, subject, predicate, object, status, retracted_at, supersedes_id, "
+    "evidence_turn_id, evidence_quote, created_at, updated_at, "
+    "last_confirmed_at, confirm_count, last_recalled_at, recall_count"
+)
+
+
+def _fact_payload(row: tuple) -> dict[str, Any]:
+    subject, predicate, obj = row[1], row[2], row[3]
+    try:
+        text = predicates.render_fact(subject, predicate, obj)
+    except ValueError:
+        text = f"{subject} {predicate} {obj}"
+    return {
+        "id": int(row[0]),
+        "subject": subject,
+        "predicate": predicate,
+        "object": obj,
+        "text": text,
+        "status": row[4],
+        "retracted_at": row[5],
+        "supersedes_id": int(row[6]) if row[6] is not None else None,
+        "evidence_turn_id": int(row[7]),
+        "evidence_quote": row[8],
+        "created_at": row[9],
+        "updated_at": row[10],
+        "last_confirmed_at": row[11],
+        "confirm_count": int(row[12]),
+        "last_recalled_at": row[13],
+        "recall_count": int(row[14]),
+    }
 
 
 def _sse(event: str, payload: dict[str, Any]) -> str:
@@ -403,6 +450,347 @@ async def _chat_event_stream(
             "usage": usage,
         },
     )
+
+
+@app.get("/api/sessions")
+async def list_sessions() -> dict[str, Any]:
+    async with connection() as conn, conn.cursor() as cur:
+        await cur.execute(
+            "SELECT id, title, created_at, updated_at FROM sessions "
+            "ORDER BY updated_at DESC, id DESC"
+        )
+        rows = await cur.fetchall()
+    return {
+        "items": [
+            {
+                "id": int(row[0]),
+                "title": row[1],
+                "created_at": row[2],
+                "updated_at": row[3],
+            }
+            for row in rows
+        ]
+    }
+
+
+@app.post("/api/sessions")
+async def create_session(payload: SessionCreateRequest) -> dict[str, Any]:
+    async with connection() as conn, transaction(conn), conn.cursor() as cur:
+        await cur.execute(
+            "INSERT INTO sessions (title) VALUES (%s) "
+            "RETURNING id, title, created_at, updated_at",
+            (payload.title,),
+        )
+        row = await cur.fetchone()
+    assert row is not None
+    return {
+        "id": int(row[0]),
+        "title": row[1],
+        "created_at": row[2],
+        "updated_at": row[3],
+    }
+
+
+@app.get("/api/history/{session_id}")
+async def get_history(session_id: int) -> dict[str, Any]:
+    async with connection() as conn, conn.cursor() as cur:
+        await cur.execute("SELECT 1 FROM sessions WHERE id = %s", (session_id,))
+        if await cur.fetchone() is None:
+            raise HTTPException(status_code=404, detail="session not found")
+        await cur.execute(
+            "SELECT id, turn_index, created_at FROM turns "
+            "WHERE session_id = %s ORDER BY turn_index ASC, id ASC",
+            (session_id,),
+        )
+        turn_rows = await cur.fetchall()
+        await cur.execute(
+            "SELECT m.turn_id, m.id, m.role, m.content, m.reasoning_content, "
+            "m.created_at FROM messages m JOIN turns t ON t.id = m.turn_id "
+            "WHERE t.session_id = %s ORDER BY t.turn_index ASC, m.id ASC",
+            (session_id,),
+        )
+        message_rows = await cur.fetchall()
+    messages_by_turn: dict[int, list[dict[str, Any]]] = {}
+    for row in message_rows:
+        messages_by_turn.setdefault(int(row[0]), []).append(
+            {
+                "id": int(row[1]),
+                "role": row[2],
+                "content": row[3],
+                "reasoning_content": row[4],
+                "created_at": row[5],
+            }
+        )
+    return {
+        "session_id": session_id,
+        "turns": [
+            {
+                "id": int(row[0]),
+                "turn_index": int(row[1]),
+                "created_at": row[2],
+                "messages": messages_by_turn.get(int(row[0]), []),
+            }
+            for row in turn_rows
+        ],
+    }
+
+
+@app.get("/api/memory/profile")
+async def list_profile_facts(
+    status: str | None = Query(default=None),
+) -> dict[str, Any]:
+    if status is not None and status not in ("active", "superseded", "retracted"):
+        raise HTTPException(status_code=422, detail="invalid status")
+    sql = f"SELECT {_FACT_COLUMNS} FROM facts"
+    params: list[Any] = []
+    if status is not None:
+        sql += " WHERE status = %s"
+        params.append(status)
+    sql += " ORDER BY (status = 'active') DESC, updated_at DESC, id DESC"
+    async with connection() as conn, conn.cursor() as cur:
+        await cur.execute(sql, params)
+        rows = await cur.fetchall()
+    return {"items": [_fact_payload(row) for row in rows]}
+
+
+@app.delete("/api/memory/profile/{fact_id}")
+async def manual_soft_delete(fact_id: int) -> dict[str, Any]:
+    """手动软删除：facts 置 retracted + stale 传播同事务；提交后清理 Milvus 并发事件。"""
+    async with connection() as conn, transaction(conn), conn.cursor() as cur:
+        await cur.execute(
+            f"SELECT {_FACT_COLUMNS} FROM facts WHERE id = %s FOR UPDATE",
+            (fact_id,),
+        )
+        row = await cur.fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="fact not found")
+        if row[4] != "active":
+            raise HTTPException(status_code=409, detail="fact not active")
+        await cur.execute(
+            "UPDATE facts SET status = 'retracted', retracted_at = now(), "
+            f"updated_at = now() WHERE id = %s RETURNING {_FACT_COLUMNS}",
+            (fact_id,),
+        )
+        updated_row = await cur.fetchone()
+        assert updated_row is not None
+        payload = _fact_payload(updated_row)
+        evidence_turn_id = int(payload["evidence_turn_id"])
+        await cur.execute(
+            "SELECT session_id FROM turns WHERE id = %s", (evidence_turn_id,)
+        )
+        turn_row = await cur.fetchone()
+        session_id = int(turn_row[0]) if turn_row is not None else None
+        await jobs.propagate_stale_in_tx(conn, fact_id)
+        summary_version: int | None = None
+        if session_id is not None:
+            await cur.execute(
+                "SELECT max(version) FROM summaries WHERE session_id = %s",
+                (session_id,),
+            )
+            summary_row = await cur.fetchone()
+            summary_version = (
+                int(summary_row[0])
+                if summary_row is not None and summary_row[0] is not None
+                else None
+            )
+    try:
+        await profile.index_facts([fact_id])
+    except Exception as exc:  # noqa: BLE001 - Milvus 清理失败只记日志，召回侧仍按 status 丢弃
+        logger.warning(
+            "手动软删除 Milvus 清理失败 fact=%s: %s", fact_id, type(exc).__name__
+        )
+    events.publish(
+        "memory_updated",
+        {
+            "turn_id": evidence_turn_id,
+            "status": "done",
+            "added": 0,
+            "updated": 0,
+            "retracted": 1,
+            "summary_version": summary_version,
+        },
+    )
+    return payload
+
+
+@app.get("/api/memory/short-term")
+async def get_short_term(session_id: int = Query(...)) -> dict[str, Any]:
+    async with connection() as conn, conn.cursor() as cur:
+        await cur.execute("SELECT 1 FROM sessions WHERE id = %s", (session_id,))
+        if await cur.fetchone() is None:
+            raise HTTPException(status_code=404, detail="session not found")
+        await cur.execute(
+            "SELECT version, range_start, range_end, topic, open_items, tone, "
+            "stale, stale_reason, created_at FROM summaries "
+            "WHERE session_id = %s ORDER BY version DESC LIMIT 1",
+            (session_id,),
+        )
+        summary_row = await cur.fetchone()
+    window = await short_term.build_window(session_id)
+    summary = (
+        {
+            "version": int(summary_row[0]),
+            "range_start": int(summary_row[1]),
+            "range_end": int(summary_row[2]),
+            "topic": summary_row[3],
+            "open_items": summary_row[4],
+            "tone": summary_row[5],
+            "stale": bool(summary_row[6]),
+            "stale_reason": summary_row[7],
+            "created_at": summary_row[8],
+        }
+        if summary_row is not None
+        else None
+    )
+    return {
+        "session_id": session_id,
+        "window": [
+            {
+                "turn_id": message.turn_id,
+                "turn_index": message.turn_index,
+                "role": message.role,
+                "content": message.content,
+            }
+            for message in window
+        ],
+        "summary": summary,
+        "summary_version": summary["version"] if summary is not None else None,
+    }
+
+
+@app.get("/api/memory/reflection")
+async def get_reflection(session_id: int = Query(...)) -> dict[str, Any]:
+    async with connection() as conn, conn.cursor() as cur:
+        await cur.execute("SELECT 1 FROM sessions WHERE id = %s", (session_id,))
+        if await cur.fetchone() is None:
+            raise HTTPException(status_code=404, detail="session not found")
+        await cur.execute(
+            "SELECT id, version, range_start, range_end, content, stale, "
+            "stale_reason, created_at FROM reflections WHERE session_id = %s "
+            "ORDER BY version DESC",
+            (session_id,),
+        )
+        rows = await cur.fetchall()
+    versions = [
+        {
+            "id": int(row[0]),
+            "version": int(row[1]),
+            "range_start": int(row[2]),
+            "range_end": int(row[3]),
+            "content": row[4],
+            "stale": bool(row[5]),
+            "stale_reason": row[6],
+            "created_at": row[7],
+        }
+        for row in rows
+    ]
+    return {
+        "session_id": session_id,
+        "latest": versions[0] if versions else None,
+        "versions": versions,
+    }
+
+
+@app.get("/api/memory/search")
+async def search_memory(q: str = Query(...)) -> dict[str, Any]:
+    query = q.strip()
+    if not query:
+        raise HTTPException(status_code=422, detail="q 不能为空")
+    cfg = get_settings()
+    try:
+        time_range = episodic.parse_time_window(query, datetime.now().astimezone())
+        result = await episodic.debug_search(query, time_range=time_range, cfg=cfg)
+    except Exception as exc:
+        logger.warning("search 失败：%s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="search unavailable") from exc
+    return {"query": query, **result}
+
+
+@app.get("/api/memory/jobs")
+async def list_jobs(
+    session_id: int | None = Query(default=None),
+    turn_id: int | None = Query(default=None),
+    status: str | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+) -> dict[str, Any]:
+    if status is not None and status not in jobs.JOB_STATUSES:
+        raise HTTPException(status_code=422, detail="invalid status")
+    clauses: list[str] = []
+    params: list[Any] = []
+    if session_id is not None:
+        clauses.append("session_id = %s")
+        params.append(session_id)
+    if turn_id is not None:
+        clauses.append("turn_id = %s")
+        params.append(turn_id)
+    if status is not None:
+        clauses.append("status = %s")
+        params.append(status)
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    sql = (
+        "SELECT id, task_type, session_id, turn_id, stage, range_start, "
+        "range_end, trigger_turn_id, status, attempts, error, heartbeat_at, "
+        f"created_at, updated_at FROM memory_jobs{where} "
+        "ORDER BY id DESC LIMIT %s"
+    )
+    params.append(limit)
+    async with connection() as conn, conn.cursor() as cur:
+        await cur.execute(sql, params)
+        rows = await cur.fetchall()
+    return {
+        "items": [
+            {
+                "id": int(row[0]),
+                "task_type": row[1],
+                "session_id": int(row[2]),
+                "turn_id": int(row[3]) if row[3] is not None else None,
+                "stage": row[4],
+                "range_start": int(row[5]) if row[5] is not None else None,
+                "range_end": int(row[6]) if row[6] is not None else None,
+                "trigger_turn_id": int(row[7]) if row[7] is not None else None,
+                "status": row[8],
+                "attempts": int(row[9]),
+                "error": row[10],
+                "heartbeat_at": row[11],
+                "created_at": row[12],
+                "updated_at": row[13],
+            }
+            for row in rows
+        ]
+    }
+
+
+@app.post("/api/memory/retry/{turn_id}")
+async def retry_turn(turn_id: int) -> dict[str, Any]:
+    async with connection() as conn, conn.cursor() as cur:
+        await cur.execute("SELECT 1 FROM turns WHERE id = %s", (turn_id,))
+        if await cur.fetchone() is None:
+            raise HTTPException(status_code=404, detail="turn not found")
+        await cur.execute(
+            "SELECT stage, status FROM memory_jobs "
+            "WHERE task_type = 'turn' AND turn_id = %s ORDER BY id",
+            (turn_id,),
+        )
+        before = [(row[0], row[1]) for row in await cur.fetchall()]
+    if not before:
+        raise HTTPException(status_code=404, detail="turn has no jobs")
+    try:
+        await jobs.enqueue_turn_jobs(turn_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="turn not found") from exc
+    async with connection() as conn, conn.cursor() as cur:
+        await cur.execute(
+            "SELECT stage, status FROM memory_jobs "
+            "WHERE task_type = 'turn' AND turn_id = %s ORDER BY id",
+            (turn_id,),
+        )
+        after = {row[0]: row[1] for row in await cur.fetchall()}
+    requeued = [
+        stage
+        for stage, status in before
+        if status != "pending" and after.get(stage) == "pending"
+    ]
+    return {"turn_id": turn_id, "requeued": requeued}
 
 
 @app.post("/api/chat")

@@ -63,6 +63,9 @@ class SummaryDraft:
     open_items: str
     tone: str
     full_refresh: bool
+    # §C V51：prepare 时观测到的最新版 stale 状态，persist 事务内复查用于发现并发 retract
+    observed_latest_stale: bool = False
+    observed_stale_reason: int | None = None
 
 
 @dataclass(frozen=True)
@@ -457,17 +460,39 @@ async def prepare_summary(
         open_items=open_items,
         tone=tone,
         full_refresh=plan.full_refresh,
+        observed_latest_stale=bool(latest.stale) if latest is not None else False,
+        observed_stale_reason=latest.stale_reason if latest is not None else None,
     )
 
 
 async def persist_summary(conn: AsyncConnection, draft: SummaryDraft) -> Summary:
-    """把摘要草稿写入 `summaries`；传入调用方连接，外层已有事务时退化为 savepoint。"""
+    """把摘要草稿写入 `summaries`；传入调用方连接，外层已有事务时退化为 savepoint。
+
+    §C V51：若 prepare 期间发生 retract/supersede（旧最新版出现/变化了 stale），
+    新版本以 `stale=true` 继承原因落库且不清除旧 stale，由 pipeline 同事务补入队重算；
+    正常或针对已观测 stale 的全量重算则插入 fresh 版本并清旧 stale。
+    """
     try:
         async with transaction(conn), conn.cursor() as cur:
             await cur.execute(
+                "SELECT version, stale, stale_reason FROM summaries "
+                "WHERE session_id = %s AND version < %s "
+                "ORDER BY version DESC LIMIT 1 FOR UPDATE",
+                (draft.session_id, draft.version),
+            )
+            previous = await cur.fetchone()
+            inherited_stale = False
+            inherited_reason: int | None = None
+            if previous is not None and bool(previous[1]):
+                observed_stale = bool(getattr(draft, "observed_latest_stale", False))
+                observed_reason = getattr(draft, "observed_stale_reason", None)
+                if not observed_stale or previous[2] != observed_reason:
+                    inherited_stale = True
+                    inherited_reason = previous[2]
+            await cur.execute(
                 "INSERT INTO summaries (session_id, version, range_start, "
-                "range_end, topic, open_items, tone) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s) "
+                "range_end, topic, open_items, tone, stale, stale_reason) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) "
                 "RETURNING id, stale, stale_reason",
                 (
                     draft.session_id,
@@ -477,15 +502,18 @@ async def persist_summary(conn: AsyncConnection, draft: SummaryDraft) -> Summary
                     draft.topic,
                     draft.open_items,
                     draft.tone,
+                    inherited_stale,
+                    inherited_reason,
                 ),
             )
             inserted = await cur.fetchone()
-            # §5.8：新版本落库即完成重算，同一事务内清掉本 session 旧版本的 stale 标记
-            await cur.execute(
-                "UPDATE summaries SET stale = false, stale_reason = NULL "
-                "WHERE session_id = %s AND version < %s AND stale = true",
-                (draft.session_id, draft.version),
-            )
+            if not inherited_stale:
+                # §5.8：新版本落库即完成重算，同一事务内清掉旧版本的 stale 标记
+                await cur.execute(
+                    "UPDATE summaries SET stale = false, stale_reason = NULL "
+                    "WHERE session_id = %s AND version < %s AND stale = true",
+                    (draft.session_id, draft.version),
+                )
     except IntegrityError as exc:
         raise SummarizeError("summarize version conflict") from exc
     logger.info(

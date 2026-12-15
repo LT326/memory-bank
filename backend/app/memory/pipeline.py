@@ -270,8 +270,18 @@ async def _run_summarize_job(job: jobs.Job, conn: AsyncConnection) -> None:
         logger.info("summarize job=%s 未达触发条件，标记 done", job.id)
         return
     async with transaction(conn):
-        await short_term.persist_summary(conn, draft)
+        saved = await short_term.persist_summary(conn, draft)
         await jobs.mark_done(conn, job.id)
+        if getattr(saved, "stale", False):
+            # §C V51：prepare 期间发生 retract/supersede，新版本保持 stale 并补入队重算
+            await jobs._enqueue_recompute_in_tx(
+                conn,
+                job.session_id,
+                "summarize",
+                int(saved.range_start),
+                int(saved.range_end),
+                trigger_turn_id=job.trigger_turn_id,
+            )
     logger.info(
         "summarize job=%s session=%s version=%d",
         job.id,
@@ -291,8 +301,18 @@ async def _run_reflect_job(job: jobs.Job, conn: AsyncConnection) -> None:
         logger.info("reflect job=%s 无可用轮次，标记 done", job.id)
         return
     async with transaction(conn):
-        await reflection.persist_reflection(conn, draft)
+        saved = await reflection.persist_reflection(conn, draft)
         await jobs.mark_done(conn, job.id)
+        if getattr(saved, "stale", False):
+            # §C V51：prepare 期间发生 retract/supersede，新版本保持 stale 并补入队重算
+            await jobs._enqueue_recompute_in_tx(
+                conn,
+                job.session_id,
+                "reflect",
+                int(saved.range_start),
+                int(saved.range_end),
+                trigger_turn_id=job.trigger_turn_id,
+            )
     logger.info(
         "reflect job=%s session=%s version=%d",
         job.id,

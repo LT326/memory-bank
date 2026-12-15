@@ -5691,6 +5691,729 @@ async def probe_events() -> int:
     return 0
 
 
+async def probe_api_read() -> int:
+    """T4.4：只读接口、手动软删除、重试入口、V51 竞态加固（真 PG/Milvus/百炼）。"""
+    cfg = get_settings()
+    failures: list[str] = []
+
+    def check(condition: bool, message: str) -> None:
+        if condition:
+            print(f"  OK   {message}")
+        else:
+            failures.append(message)
+            print(f"  FAIL {message}")
+
+    async def find_probe_sessions() -> list[int]:
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT id FROM sessions WHERE title LIKE 'api_read probe%'"
+            )
+            return [int(row[0]) for row in await cur.fetchall()]
+
+    old_ids = await find_probe_sessions()
+    old_residue = await _chat_probe_cleanup(cfg, old_ids)
+    print(f"=== 清理上次残留的 api_read 探针数据 ===\n  残留：{old_residue}")
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = int(sock.getsockname()[1])
+    backend_dir = Path(__file__).resolve().parents[1]
+    log_path = Path(tempfile.gettempdir()) / f"mb_api_read_probe_{os.getpid()}.log"
+    env = os.environ.copy()
+    env["APP_HOST"] = "127.0.0.1"
+    env["APP_PORT"] = str(port)
+    env["DEEPSEEK_API_KEY"] = "sk-probe-invalid-key"
+    env["DEEPSEEK_MAX_RETRIES"] = "0"
+    env["DEEPSEEK_TIMEOUT_SEC"] = "5"
+    log_file = log_path.open("w", encoding="utf-8")
+    proc: subprocess.Popen | None = None
+    session_ids: list[int] = []
+    milvus = make_milvus_client(cfg)
+
+    def http(
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
+    ) -> tuple[int, Any]:
+        with httpx2.Client(timeout=60.0) as client:
+            response = client.request(
+                method,
+                f"http://127.0.0.1:{port}{path}",
+                params=params,
+                json=json_body,
+            )
+            try:
+                body = response.json()
+            except ValueError:
+                body = response.text
+            return response.status_code, body
+
+    try:
+        proc = subprocess.Popen(  # noqa: ASYNC220 - Windows Selector 循环不支持 asyncio 子进程
+            [sys.executable, "-m", "app.main"],
+            cwd=str(backend_dir),
+            env=env,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+        )
+        ready = False
+        deadline = time_module.time() + 30.0
+        while time_module.time() < deadline:
+            if proc.poll() is not None:
+                break
+            try:
+                status_code, _ = http("GET", "/openapi.json")
+            except (httpx2.HTTPError, OSError):
+                await asyncio.sleep(0.3)
+                continue
+            if status_code == 200:
+                ready = True
+                break
+            await asyncio.sleep(0.3)
+        check(ready, "服务启动并在 30s 内就绪")
+        if not ready:
+            log_file.flush()
+            tail = log_path.read_text(encoding="utf-8", errors="replace")[-2000:]
+            print("  server log tail:\n" + tail)
+            return 1
+
+        # ---------- 造数：S1 主会话 / R 重试会话 / V51 竞态会话 ----------
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "INSERT INTO sessions (title) VALUES ('api_read probe A') RETURNING id"
+            )
+            sid = int((await cur.fetchone())[0])
+            session_ids.append(sid)
+            turns: dict[int, int] = {}
+            for index in range(1, 10):
+                await cur.execute(
+                    "INSERT INTO turns (session_id, turn_index) VALUES (%s, %s) "
+                    "RETURNING id",
+                    (sid, index),
+                )
+                tid = int((await cur.fetchone())[0])
+                turns[index] = tid
+                await cur.execute(
+                    "INSERT INTO messages (turn_id, role, content) "
+                    "VALUES (%s, 'user', %s), (%s, 'assistant', %s)",
+                    (
+                        tid,
+                        f"A_第{index}轮用户",
+                        tid,
+                        f"A_第{index}轮助手",
+                    ),
+                )
+            await cur.execute(
+                "SELECT FLOOR(EXTRACT(EPOCH FROM created_at))::BIGINT "
+                "FROM turns WHERE id = %s",
+                (turns[5],),
+            )
+            turn5_epoch = int((await cur.fetchone())[0])
+
+            async def insert_fact(
+                predicate: str,
+                obj: str,
+                turn_id: int,
+                *,
+                status_value: str = "active",
+            ) -> int:
+                if status_value == "retracted":
+                    await cur.execute(
+                        "INSERT INTO facts (subject, predicate, object, status, "
+                        "retracted_at, evidence_turn_id, evidence_quote) "
+                        "VALUES ('user', %s, %s, 'retracted', now(), %s, %s) "
+                        "RETURNING id",
+                        (predicate, obj, turn_id, f"证据:{obj}"),
+                    )
+                else:
+                    await cur.execute(
+                        "INSERT INTO facts (subject, predicate, object, status, "
+                        "evidence_turn_id, evidence_quote) "
+                        "VALUES ('user', %s, %s, %s, %s, %s) RETURNING id",
+                        (predicate, obj, status_value, turn_id, f"证据:{obj}"),
+                    )
+                return int((await cur.fetchone())[0])
+
+            await insert_fact("name", "探针ap-小明", turns[1])
+            search_fact_id = await insert_fact("likes", "探针ap-搜索香蕉", turns[5])
+            delete_fact_id = await insert_fact("likes", "探针ap-删除苹果", turns[5])
+            await insert_fact(
+                "likes", "探针ap-旧橘子", turns[1], status_value="superseded"
+            )
+            await insert_fact(
+                "likes", "探针ap-旧梨", turns[1], status_value="retracted"
+            )
+            await cur.execute(
+                "INSERT INTO summaries (session_id, version, range_start, range_end, "
+                "topic, open_items, tone) VALUES "
+                "(%s, 1, 1, 3, '旧摘要', '旧未决', '平静'), "
+                "(%s, 2, 1, 5, '新摘要', '新未决', '轻松')",
+                (sid, sid),
+            )
+            await cur.execute(
+                "INSERT INTO reflections (session_id, version, range_start, "
+                "range_end, content) VALUES "
+                "(%s, 1, 1, 5, '旧画像'), (%s, 2, 1, 9, '新画像')",
+                (sid, sid),
+            )
+            chunk_text = "探针ap-搜索香蕉 是用户喜欢的水果"
+            await cur.execute(
+                "INSERT INTO chunks (turn_id, session_id, seq, text) "
+                "VALUES (%s, %s, 0, %s) RETURNING id",
+                (turns[5], sid, chunk_text),
+            )
+            chunk_id = int((await cur.fetchone())[0])
+
+        search_fact_text = predicates.render_fact("user", "likes", "探针ap-搜索香蕉")
+        delete_fact_text = predicates.render_fact("user", "likes", "探针ap-删除苹果")
+        vectors = await embed_texts([chunk_text, search_fact_text, delete_fact_text])
+        milvus.upsert(
+            cfg.milvus_collection,
+            [
+                {
+                    "pk": chunk_id,
+                    "kind": "chunk",
+                    "text": chunk_text,
+                    "text_raw": build_text_raw(chunk_text),
+                    "dense": vectors[0],
+                    "session_id": sid,
+                    "turn_id": turns[5],
+                    "created_at": turn5_epoch,
+                },
+                {
+                    "pk": search_fact_id,
+                    "kind": "fact",
+                    "text": search_fact_text,
+                    "text_raw": build_text_raw(search_fact_text),
+                    "dense": vectors[1],
+                    "session_id": sid,
+                    "turn_id": turns[5],
+                    "created_at": turn5_epoch,
+                },
+                {
+                    "pk": delete_fact_id,
+                    "kind": "fact",
+                    "text": delete_fact_text,
+                    "text_raw": build_text_raw(delete_fact_text),
+                    "dense": vectors[2],
+                    "session_id": sid,
+                    "turn_id": turns[5],
+                    "created_at": turn5_epoch,
+                },
+            ],
+        )
+
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "INSERT INTO sessions (title) VALUES ('api_read probe retry') "
+                "RETURNING id"
+            )
+            sid_r = int((await cur.fetchone())[0])
+            session_ids.append(sid_r)
+            await cur.execute(
+                "INSERT INTO turns (session_id, turn_index) VALUES (%s, 1) "
+                "RETURNING id",
+                (sid_r,),
+            )
+            turn_r1 = int((await cur.fetchone())[0])
+            for stage, status_value in (
+                ("embed", "done"),
+                ("extract", "failed"),
+                ("resolve", "done"),
+                ("fact_index", "done"),
+            ):
+                await cur.execute(
+                    "INSERT INTO memory_jobs (task_type, session_id, turn_id, "
+                    "stage, status, error) VALUES ('turn', %s, %s, %s, %s, %s)",
+                    (
+                        sid_r,
+                        turn_r1,
+                        stage,
+                        status_value,
+                        "probe failure" if status_value == "failed" else None,
+                    ),
+                )
+
+            await cur.execute(
+                "INSERT INTO sessions (title) VALUES ('api_read probe race') "
+                "RETURNING id"
+            )
+            sid_v = int((await cur.fetchone())[0])
+            session_ids.append(sid_v)
+            race_turns: dict[int, int] = {}
+            for index in range(1, 6):
+                await cur.execute(
+                    "INSERT INTO turns (session_id, turn_index) VALUES (%s, %s) "
+                    "RETURNING id",
+                    (sid_v, index),
+                )
+                race_turns[index] = int((await cur.fetchone())[0])
+            await cur.execute(
+                "INSERT INTO facts (subject, predicate, object, status, "
+                "evidence_turn_id, evidence_quote) "
+                "VALUES ('user', 'likes', '探针ap-竞态香蕉', 'active', %s, %s) "
+                "RETURNING id",
+                (race_turns[5], "证据:竞态"),
+            )
+            race_fact_id = int((await cur.fetchone())[0])
+            await cur.execute(
+                "INSERT INTO summaries (session_id, version, range_start, range_end, "
+                "topic, open_items, tone, stale, stale_reason) "
+                "VALUES (%s, 1, 1, 5, '竞态摘要', '无', '平静', true, %s)",
+                (sid_v, race_fact_id),
+            )
+            await cur.execute(
+                "INSERT INTO memory_jobs (task_type, session_id, range_start, "
+                "range_end, trigger_turn_id, status, attempts, heartbeat_at) "
+                "VALUES ('summarize', %s, 1, 5, %s, 'running', 1, now()) "
+                "RETURNING id",
+                (sid_v, race_turns[5]),
+            )
+            race_job_id = int((await cur.fetchone())[0])
+
+        # ---------- sessions / history ----------
+        print("\n=== sessions / history ===")
+        code, body = http("GET", "/api/sessions")
+        check(
+            code == 200
+            and any(item["id"] == sid for item in body["items"])
+            and set(body["items"][0]) == {"id", "title", "created_at", "updated_at"},
+            "GET /api/sessions 列表形状正确且含探针会话",
+        )
+        code, body = http(
+            "POST", "/api/sessions", json_body={"title": "  api_read probe B  "}
+        )
+        check(
+            code == 200 and body.get("title") == "api_read probe B",
+            "POST /api/sessions 创建并 trim title",
+        )
+        if code == 200:
+            session_ids.append(int(body["id"]))
+        code, body = http("GET", f"/api/history/{sid}")
+        check(
+            code == 200
+            and body["session_id"] == sid
+            and len(body["turns"]) == 9
+            and [t["turn_index"] for t in body["turns"]] == list(range(1, 10))
+            and all(len(t["messages"]) == 2 for t in body["turns"])
+            and set(body["turns"][0]["messages"][0])
+            == {"id", "role", "content", "reasoning_content", "created_at"},
+            "GET /api/history 分组/顺序/字段正确",
+        )
+        check(http("GET", "/api/history/999999999")[0] == 404, "history 不存在会话 404")
+
+        # ---------- profile ----------
+        print("\n=== profile ===")
+        code, body = http("GET", "/api/memory/profile")
+        items = body["items"] if code == 200 else []
+        by_obj = {item["object"]: item for item in items}
+        check(
+            code == 200
+            and "探针ap-删除苹果" in by_obj
+            and by_obj["探针ap-删除苹果"]["text"] == "用户 喜欢 探针ap-删除苹果"
+            and by_obj["探针ap-删除苹果"]["status"] == "active"
+            and "evidence_quote" in by_obj["探针ap-删除苹果"],
+            "GET /api/memory/profile 含全部字段与渲染文本",
+        )
+        check(
+            any(
+                item["status"] == "superseded" and item["object"] == "探针ap-旧橘子"
+                for item in items
+            )
+            and any(
+                item["status"] == "retracted" and item["object"] == "探针ap-旧梨"
+                for item in items
+            ),
+            "profile 含 superseded / retracted 行",
+        )
+        code, body = http("GET", "/api/memory/profile", params={"status": "superseded"})
+        check(
+            code == 200
+            and body["items"]
+            and all(item["status"] == "superseded" for item in body["items"]),
+            "profile status 过滤生效",
+        )
+        check(
+            http("GET", "/api/memory/profile", params={"status": "bogus"})[0] == 422,
+            "profile 非法 status 422",
+        )
+
+        # ---------- short-term / reflection ----------
+        print("\n=== short-term / reflection ===")
+        code, body = http("GET", "/api/memory/short-term", params={"session_id": sid})
+        check(
+            code == 200
+            and len(body["window"]) == 16
+            and body["window"][0]["turn_index"] == 2
+            and body["summary_version"] == 2
+            and body["summary"]["version"] == 2
+            and body["summary"]["stale"] is False,
+            "short-term 窗口 8 轮 16 条 + summary_version=2",
+        )
+        check(
+            http("GET", "/api/memory/short-term", params={"session_id": 999999999})[0]
+            == 404,
+            "short-term 不存在会话 404",
+        )
+        code, body = http("GET", "/api/memory/reflection", params={"session_id": sid})
+        check(
+            code == 200
+            and body["latest"]["version"] == 2
+            and [v["version"] for v in body["versions"]] == [2, 1],
+            "reflection 最新版与历史版本倒序",
+        )
+        check(
+            http("GET", "/api/memory/reflection", params={"session_id": 999999999})[0]
+            == 404,
+            "reflection 不存在会话 404",
+        )
+
+        # ---------- jobs / retry ----------
+        print("\n=== jobs / retry ===")
+        code, body = http("GET", "/api/memory/jobs", params={"session_id": sid_r})
+        check(
+            code == 200
+            and len(body["items"]) == 4
+            and [item["id"] for item in body["items"]]
+            == sorted([item["id"] for item in body["items"]], reverse=True)
+            and all(
+                "created_at" in item and "updated_at" in item for item in body["items"]
+            ),
+            "GET /api/memory/jobs 排序与字段正确",
+        )
+        code, body = http(
+            "GET",
+            "/api/memory/jobs",
+            params={"session_id": sid_r, "status": "failed", "limit": 2},
+        )
+        check(
+            code == 200
+            and len(body["items"]) == 1
+            and body["items"][0]["stage"] == "extract",
+            "jobs status/turn 过滤与 limit 生效",
+        )
+        check(
+            http("GET", "/api/memory/jobs", params={"status": "bogus"})[0] == 422,
+            "jobs 非法 status 422",
+        )
+        check(
+            http("GET", "/api/memory/jobs", params={"limit": 0})[0] == 422
+            and http("GET", "/api/memory/jobs", params={"limit": 501})[0] == 422,
+            "jobs limit 越界 422",
+        )
+        code, body = http("POST", f"/api/memory/retry/{turn_r1}")
+        check(
+            code == 200
+            and body["turn_id"] == turn_r1
+            and body["requeued"] == ["extract", "resolve", "fact_index"],
+            "retry 复位 failed 及下游 done stage",
+        )
+        deadline = time_module.time() + 20.0
+        all_done = False
+        while time_module.time() < deadline:
+            code, body = http("GET", "/api/memory/jobs", params={"session_id": sid_r})
+            if code == 200 and all(item["status"] == "done" for item in body["items"]):
+                all_done = True
+                break
+            await asyncio.sleep(0.3)
+        check(all_done, "retry 后 4 个 stage 全部 done（空轮次免 LLM）")
+        code, body = http("POST", f"/api/memory/retry/{turn_r1}")
+        check(code == 200 and body["requeued"] == [], "全 done 时 retry 幂等返回空")
+        check(
+            http("POST", "/api/memory/retry/999999999")[0] == 404, "retry 未知 turn 404"
+        )
+
+        # ---------- search ----------
+        print("\n=== search ===")
+        code, body = http("GET", "/api/memory/search", params={"q": "探针ap-搜索香蕉"})
+        expected_item_keys = {
+            "pk",
+            "kind",
+            "text",
+            "session_id",
+            "turn_id",
+            "created_at",
+            "dense_cosine",
+            "bm25",
+            "bm25_raw",
+            "paths",
+            "best_rank",
+            "rrf",
+            "final",
+            "in_time_range",
+            "kept_by_floor",
+            "annotation",
+            "selected",
+        }
+        items = body.get("items", []) if code == 200 else []
+        check(
+            code == 200
+            and body["query"] == "探针ap-搜索香蕉"
+            and body["queries"] == ["探针ap-搜索香蕉"]
+            and body["time_range"] is None,
+            "search 基本响应结构正确",
+        )
+        check(
+            bool(items)
+            and all(set(item) == expected_item_keys for item in items)
+            and any(
+                item["pk"] == chunk_id and item["kind"] == "chunk" for item in items
+            )
+            and any(
+                item["pk"] == search_fact_id and item["kind"] == "fact"
+                for item in items
+            ),
+            "search 返回全部候选与字段集合（含 chunk / fact）",
+        )
+        check(
+            any(item["selected"] for item in items)
+            and all(isinstance(item["selected"], bool) for item in items),
+            "search selected 标记存在",
+        )
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT recall_count, last_recalled_at FROM facts WHERE id = %s",
+                (search_fact_id,),
+            )
+            recall_count, last_recalled = await cur.fetchone()
+        check(
+            int(recall_count) == 0 and last_recalled is None,
+            "search 只读：未回写 recall_count / last_recalled_at",
+        )
+        code, body = http(
+            "GET", "/api/memory/search", params={"q": "昨天 探针ap-搜索香蕉"}
+        )
+        check(
+            code == 200
+            and isinstance(body.get("time_range"), list)
+            and len(body["time_range"]) == 2
+            and body["time_range"][0] <= body["time_range"][1],
+            "search 解析时间窗为 epoch 闭区间",
+        )
+
+        # ---------- DELETE 手动软删除 + stale 传播 ----------
+        print("\n=== DELETE 手动软删除 ===")
+        code, body = http("DELETE", f"/api/memory/profile/{delete_fact_id}")
+        check(
+            code == 200
+            and body["status"] == "retracted"
+            and body["retracted_at"] is not None,
+            "DELETE 返回 retracted 事实行",
+        )
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT version, stale, stale_reason FROM summaries "
+                "WHERE session_id = %s ORDER BY version",
+                (sid,),
+            )
+            summary_state = list(await cur.fetchall())
+            await cur.execute(
+                "SELECT version, stale, stale_reason FROM reflections "
+                "WHERE session_id = %s ORDER BY version",
+                (sid,),
+            )
+            reflection_state = list(await cur.fetchall())
+        check(
+            summary_state[0][1] is False
+            and summary_state[1][1] is True
+            and summary_state[1][2] == delete_fact_id,
+            "覆盖 turn5 的最新 summary 被标 stale 且指向 fact",
+        )
+        check(
+            reflection_state[0][1] is True
+            and reflection_state[1][1] is True
+            and reflection_state[1][2] == delete_fact_id,
+            "覆盖 turn5 的 reflections 被标 stale 且指向 fact",
+        )
+        deadline = time_module.time() + 15.0
+        jobs_settled = False
+        while time_module.time() < deadline:
+            async with connection() as conn, conn.cursor() as cur:
+                await cur.execute(
+                    "SELECT task_type, status, range_start, range_end "
+                    "FROM memory_jobs WHERE session_id = %s "
+                    "AND task_type IN ('summarize', 'reflect') ORDER BY task_type",
+                    (sid,),
+                )
+                cross_rows = list(await cur.fetchall())
+                await cur.execute(
+                    "SELECT count(*) FROM memory_jobs WHERE session_id = %s "
+                    "AND status IN ('pending', 'running')",
+                    (sid,),
+                )
+                busy = int((await cur.fetchone())[0])
+            if cross_rows and busy == 0:
+                jobs_settled = True
+                break
+            await asyncio.sleep(0.3)
+        check(
+            jobs_settled
+            and len(cross_rows) == 2
+            and {(row[0], row[2], row[3]) for row in cross_rows}
+            == {("summarize", 1, 5), ("reflect", 1, 9)},
+            "重算 job 按最新版 range 入队（summarize 1-5 / reflect 1-9）",
+        )
+        milvus_rows = milvus.query(
+            collection_name=cfg.milvus_collection,
+            filter=f"pk in [{delete_fact_id}]",
+            output_fields=["pk"],
+            consistency_level="Strong",
+        )
+        check(milvus_rows == [], "DELETE 后 Milvus 对应 pk 已清理")
+        check(
+            http("DELETE", f"/api/memory/profile/{delete_fact_id}")[0] == 409,
+            "二次 DELETE 409",
+        )
+        check(
+            http("DELETE", "/api/memory/profile/999999999")[0] == 404,
+            "未知 fact DELETE 404",
+        )
+        code, body = http("GET", "/api/memory/reflection", params={"session_id": sid})
+        check(
+            code == 200 and body["latest"]["stale"] is True,
+            "reflection 接口即时反映 stale=true",
+        )
+
+        # ---------- V51 竞态：prepare 后 persist 前出现 stale ----------
+        print("\n=== V51 竞态加固 ===")
+        race_draft = short_term.SummaryDraft(
+            session_id=sid_v,
+            version=2,
+            range_start=1,
+            range_end=5,
+            topic="竞态新摘要",
+            open_items="无",
+            tone="平静",
+            full_refresh=False,
+            observed_latest_stale=False,
+            observed_stale_reason=None,
+        )
+
+        async def fake_prepare_summary(
+            session_id_arg: int,
+            *,
+            force: bool = False,
+            range_end: int | None = None,
+            client: Any = None,
+        ) -> short_term.SummaryDraft:
+            return race_draft
+
+        original_prepare = short_term.prepare_summary
+        short_term.prepare_summary = fake_prepare_summary
+        try:
+            race_job = await jobs.get_job(race_job_id)
+            assert race_job is not None
+            async with connection() as conn:
+                await pipeline._run_summarize_job(race_job, conn)
+        finally:
+            short_term.prepare_summary = original_prepare
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT version, stale, stale_reason FROM summaries "
+                "WHERE session_id = %s ORDER BY version",
+                (sid_v,),
+            )
+            race_versions = list(await cur.fetchall())
+            await cur.execute(
+                "SELECT status FROM memory_jobs WHERE id = %s", (race_job_id,)
+            )
+            race_job_status = (await cur.fetchone())[0]
+        check(
+            len(race_versions) == 2
+            and bool(race_versions[1][1]) is True
+            and race_versions[1][2] == race_fact_id
+            and bool(race_versions[0][1]) is True,
+            "竞态：新版本保持 stale 继承 reason 且不清旧 stale",
+        )
+        check(
+            race_job_status == "pending",
+            f"竞态：已 done 的同键 job 被复位 pending（实际 {race_job_status}）",
+        )
+        recovery_draft = short_term.SummaryDraft(
+            session_id=sid_v,
+            version=3,
+            range_start=1,
+            range_end=5,
+            topic="恢复摘要",
+            open_items="无",
+            tone="平静",
+            full_refresh=True,
+            observed_latest_stale=True,
+            observed_stale_reason=race_fact_id,
+        )
+        async with connection() as conn:
+            saved = await short_term.persist_summary(conn, recovery_draft)
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT version, stale FROM summaries WHERE session_id = %s "
+                "ORDER BY version",
+                (sid_v,),
+            )
+            recovered = list(await cur.fetchall())
+        check(
+            saved.stale is False
+            and len(recovered) == 3
+            and all(row[1] is False for row in recovered),
+            "针对已观测 stale 的全量重算写 fresh 版本并清旧 stale",
+        )
+        deadline = time_module.time() + 20.0
+        settled = False
+        while time_module.time() < deadline:
+            async with connection() as conn, conn.cursor() as cur:
+                await cur.execute(
+                    "SELECT count(*) FROM memory_jobs WHERE session_id = ANY(%s) "
+                    "AND status IN ('pending', 'running')",
+                    (session_ids,),
+                )
+                busy = int((await cur.fetchone())[0])
+            if busy == 0:
+                settled = True
+                break
+            await asyncio.sleep(0.3)
+        check(settled, "探针结束前流水线 job 已收敛（无 pending/running）")
+    finally:
+        stop_tail = ""
+        try:
+            residue = await _chat_probe_cleanup(cfg, session_ids)
+            print(f"\n  cleanup：{residue}")
+            if any(residue.values()):
+                failures.append(f"api_read 探针清理不完整: {residue}")
+        finally:
+            if proc is not None:
+                if proc.poll() is not None:
+                    log_file.flush()
+                    stop_tail = (
+                        "\n  server log tail:\n"
+                        + log_path.read_text(encoding="utf-8", errors="replace")[-2000:]
+                    )
+                proc.terminate()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=10)
+            close_milvus = getattr(milvus, "close", None)
+            if callable(close_milvus):
+                close_milvus()
+            log_file.close()
+            try:
+                log_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if stop_tail:
+                print(stop_tail)
+
+    print("\n=== 断言结果 ===")
+    if failures:
+        for failure in failures:
+            print(f"  FAIL {failure}")
+        return 1
+    print("  全部通过")
+    return 0
+
+
 PROBES = {
     "deepseek": probe_deepseek,
     "embedding": probe_embedding,
@@ -5711,6 +6434,7 @@ PROBES = {
     "chat": probe_chat,
     "prompt": probe_prompt,
     "events": probe_events,
+    "api_read": probe_api_read,
 }
 
 
