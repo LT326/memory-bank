@@ -1,0 +1,400 @@
+"""短期记忆：8 轮窗口 + 滚动摘要（方案 §5.1 / §5.6 第 4 条 / §5.8 / §C V24）。
+
+- 窗口：最近 `SHORT_TERM_WINDOW_TURNS` 轮完整原文（默认 8 轮）。
+- 滚动摘要：溢出轮次攒够 `SUMMARY_BATCH_TURNS` 轮才触发；输入含被压缩轮次原文
+  （增量合并上一版摘要）；每 `SUMMARY_FULL_REFRESH_EVERY` 次从原文全量重摘；
+  三段结构化输出（topic / open_items / tone），总长受 `SUMMARY_MAX_TOKENS` 约束。
+- 落库：`summaries` 的 range 是会话内 `turn_index` 闭区间（§C V24），version 单调递增。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from dataclasses import dataclass
+
+from psycopg import AsyncConnection
+
+from app.clients import make_deepseek_client
+from app.config import get_settings
+from app.db import connection, transaction
+
+logger = logging.getLogger(__name__)
+
+MAX_SUMMARY_ATTEMPTS = 3
+
+
+@dataclass(frozen=True)
+class Message:
+    id: int
+    turn_id: int
+    turn_index: int
+    role: str
+    content: str
+
+
+@dataclass(frozen=True)
+class Summary:
+    id: int
+    session_id: int
+    version: int
+    range_start: int
+    range_end: int
+    topic: str
+    open_items: str
+    tone: str
+    stale: bool = False
+    stale_reason: int | None = None
+
+
+class SummarizeError(RuntimeError):
+    """滚动摘要 LLM 调用失败或多次重试仍无合法 JSON，交调用方回滚/重试。"""
+
+
+@dataclass(frozen=True)
+class _SummaryPlan:
+    version: int
+    range_start: int
+    range_end: int
+    full_refresh: bool
+    raw_start: int
+
+
+def _plan_summary(
+    latest: Summary | None,
+    *,
+    first_overflow: int,
+    overflow_end: int,
+    new_turn_count: int,
+    batch_turns: int,
+    refresh_every: int,
+) -> _SummaryPlan | None:
+    """纯触发规则：攒够一批才出下一版；每 refresh_every 版从原文全量重摘。"""
+    if new_turn_count < batch_turns:
+        return None
+    version = latest.version + 1 if latest is not None else 1
+    range_start = latest.range_start if latest is not None else first_overflow
+    full_refresh = refresh_every > 0 and version % refresh_every == 0
+    raw_start = range_start if full_refresh or latest is None else latest.range_end + 1
+    return _SummaryPlan(
+        version=version,
+        range_start=range_start,
+        range_end=overflow_end,
+        full_refresh=full_refresh,
+        raw_start=raw_start,
+    )
+
+
+async def build_window(session_id: int) -> list[Message]:
+    """返回该会话最近 `SHORT_TERM_WINDOW_TURNS` 轮的完整原文，按时间正序。"""
+    cfg = get_settings()
+    async with connection() as conn, conn.cursor() as cur:
+        await cur.execute(
+            "SELECT m.id, m.turn_id, t.turn_index, m.role, m.content "
+            "FROM messages m JOIN turns t ON t.id = m.turn_id "
+            "JOIN ("
+            "SELECT id FROM turns WHERE session_id = %s "
+            "ORDER BY turn_index DESC LIMIT %s"
+            ") recent ON recent.id = t.id "
+            "ORDER BY t.turn_index ASC, m.id ASC",
+            (session_id, cfg.short_term_window_turns),
+        )
+        rows = await cur.fetchall()
+    return [
+        Message(
+            id=int(row[0]),
+            turn_id=int(row[1]),
+            turn_index=int(row[2]),
+            role=row[3],
+            content=row[4],
+        )
+        for row in rows
+    ]
+
+
+def _parse_summary_payload(content: str) -> tuple[str, str, str] | None:
+    """解析三段结构化摘要；非法 JSON / 缺字段 / 空白字段返回 `None` 交调用方重试。"""
+    try:
+        payload = json.loads(content)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    values: list[str] = []
+    for key in ("topic", "open_items", "tone"):
+        value = payload.get(key)
+        if not isinstance(value, str) or not value.strip():
+            return None
+        values.append(value.strip())
+    return values[0], values[1], values[2]
+
+
+def _format_turns(rows: list[tuple]) -> str:
+    lines: list[str] = []
+    current_turn: int | None = None
+    for turn_index, role, content in rows:
+        if turn_index != current_turn:
+            lines.append(f"[第{turn_index}轮]")
+            current_turn = int(turn_index)
+        lines.append(f"{role}: {content}")
+    return "\n".join(lines) or "（无）"
+
+
+def _build_summary_prompt(
+    *,
+    raw_turns: str,
+    previous: Summary | None,
+    full_refresh: bool,
+    max_tokens: int,
+) -> str:
+    previous_block = ""
+    if previous is not None and not full_refresh:
+        previous_block = (
+            "<<<上一版摘要（覆盖较早轮次，用于滚动合并）>>>\n"
+            f"话题：{previous.topic}\n"
+            f"未决事项：{previous.open_items}\n"
+            f"情绪基调：{previous.tone}\n"
+        )
+    mode = (
+        "这是全量重摘：只依据下面的全部原文重新生成，不要参考旧摘要。"
+        if full_refresh
+        else "把上一版摘要与下面的新增原文合并成新的滚动摘要。"
+    )
+    raw_label = "全部溢出轮次原文" if full_refresh else "本轮新增溢出轮次原文"
+    return (
+        "你在做短期记忆滚动摘要。只输出 json，不要解释。\n"
+        '格式样例：{"topic": "话题摘要", "open_items": "未决事项摘要", '
+        '"tone": "情绪基调摘要"}\n'
+        f"要求：{mode}\n"
+        f"1. 输出 topic / open_items / tone 三个字段，总长度不超过 {max_tokens} token；"
+        "没有未决事项就写“无”。\n"
+        "2. 不重述长期档案 facts 中的事实；尤其不得重述已撤回（retracted）"
+        "或已更新（superseded）的事实。\n"
+        "3. 只依据给定原文与已有摘要，不编造未出现的信息。\n\n"
+        f"{previous_block}"
+        f"<<<{raw_label}>>>\n{raw_turns}\n<<<结束>>>"
+    )
+
+
+async def _generate_summary(
+    prompt: str,
+    *,
+    version: int,
+    range_start: int,
+    range_end: int,
+    full_refresh: bool,
+    max_tokens: int,
+) -> tuple[str, str, str]:
+    cfg = get_settings()
+    client = make_deepseek_client(cfg)
+    for attempt in range(1, MAX_SUMMARY_ATTEMPTS + 1):
+        try:
+            response = await client.chat.completions.create(
+                model=cfg.deepseek_aux_model,
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0,
+                max_tokens=max_tokens,
+                response_format={"type": "json_object"},
+                extra_body={"thinking": {"type": "disabled"}},
+            )
+        except Exception as exc:
+            logger.warning("summarize 调用失败：%s", type(exc).__name__)
+            raise SummarizeError("summarize LLM call failed") from exc
+        if not response.choices:
+            continue
+        choice = response.choices[0]
+        content = choice.message.content or ""
+        usage = getattr(response, "usage", None)
+        details = getattr(usage, "completion_tokens_details", None)
+        reasoning_tokens = (
+            getattr(details, "reasoning_tokens", None) if details else None
+        )
+        completion_tokens = getattr(usage, "completion_tokens", None)
+        logger.info(
+            "summarize attempt=%d version=%d range=%d-%d full_refresh=%s "
+            "finish_reason=%s reasoning_tokens=%s completion_tokens=%s "
+            "content_blank=%s",
+            attempt,
+            version,
+            range_start,
+            range_end,
+            full_refresh,
+            choice.finish_reason,
+            reasoning_tokens,
+            completion_tokens,
+            not content.strip(),
+        )
+        if reasoning_tokens not in (None, 0):
+            logger.error("summarize 漏关思考：reasoning_tokens=%s", reasoning_tokens)
+        if choice.finish_reason != "stop":
+            logger.warning(
+                "summarize partial：finish_reason=%s，不使用", choice.finish_reason
+            )
+            raise SummarizeError(f"summarize partial: {choice.finish_reason}")
+        if isinstance(completion_tokens, int) and completion_tokens > max_tokens:
+            logger.warning(
+                "summarize 超长：completion_tokens=%s > max_tokens=%s",
+                completion_tokens,
+                max_tokens,
+            )
+            continue
+        if not content.strip():
+            continue
+        parsed = _parse_summary_payload(content)
+        if parsed is None:
+            continue
+        return parsed
+    logger.warning(
+        "summarize 失败：%d 次尝试均未得到合法三段 JSON", MAX_SUMMARY_ATTEMPTS
+    )
+    raise SummarizeError("summarize LLM returned no valid summary")
+
+
+async def _maybe_summarize(session_id: int, conn: AsyncConnection) -> Summary | None:
+    cfg = get_settings()
+    window_turns = cfg.short_term_window_turns
+    batch_turns = cfg.summary_batch_turns
+    refresh_every = cfg.summary_full_refresh_every
+    max_tokens = cfg.summary_max_tokens
+
+    async with conn.cursor() as cur:
+        await cur.execute(
+            "SELECT max(turn_index) FROM turns WHERE session_id = %s",
+            (session_id,),
+        )
+        row = await cur.fetchone()
+        max_turn_index = row[0] if row else None
+        if max_turn_index is None:
+            return None
+        overflow_end = int(max_turn_index) - window_turns
+        if overflow_end < 1:
+            return None
+
+        await cur.execute(
+            "SELECT id, session_id, version, range_start, range_end, topic, "
+            "open_items, tone, stale, stale_reason FROM summaries "
+            "WHERE session_id = %s ORDER BY version DESC LIMIT 1",
+            (session_id,),
+        )
+        latest_row = await cur.fetchone()
+        latest = (
+            Summary(
+                id=int(latest_row[0]),
+                session_id=int(latest_row[1]),
+                version=int(latest_row[2]),
+                range_start=int(latest_row[3]),
+                range_end=int(latest_row[4]),
+                topic=latest_row[5],
+                open_items=latest_row[6],
+                tone=latest_row[7],
+                stale=bool(latest_row[8]),
+                stale_reason=latest_row[9],
+            )
+            if latest_row is not None
+            else None
+        )
+        last_end = latest.range_end if latest is not None else 0
+
+        await cur.execute(
+            "SELECT count(*) FROM turns WHERE session_id = %s "
+            "AND turn_index > %s AND turn_index <= %s",
+            (session_id, last_end, overflow_end),
+        )
+        new_turn_count = int((await cur.fetchone())[0])
+        if new_turn_count < batch_turns:
+            return None
+
+        await cur.execute(
+            "SELECT min(turn_index), max(turn_index) FROM turns "
+            "WHERE session_id = %s AND turn_index <= %s",
+            (session_id, overflow_end),
+        )
+        min_row = await cur.fetchone()
+        first_overflow = int(min_row[0])
+        actual_end = int(min_row[1])
+        plan = _plan_summary(
+            latest,
+            first_overflow=first_overflow,
+            overflow_end=actual_end,
+            new_turn_count=new_turn_count,
+            batch_turns=batch_turns,
+            refresh_every=refresh_every,
+        )
+        if plan is None:
+            return None
+
+        await cur.execute(
+            "SELECT t.turn_index, m.role, m.content FROM turns t "
+            "JOIN messages m ON m.turn_id = t.id "
+            "WHERE t.session_id = %s AND t.turn_index BETWEEN %s AND %s "
+            "ORDER BY t.turn_index ASC, m.id ASC",
+            (session_id, plan.raw_start, plan.range_end),
+        )
+        raw_rows = list(await cur.fetchall())
+
+    prompt = _build_summary_prompt(
+        raw_turns=_format_turns(raw_rows),
+        previous=latest,
+        full_refresh=plan.full_refresh,
+        max_tokens=max_tokens,
+    )
+    topic, open_items, tone = await _generate_summary(
+        prompt,
+        version=plan.version,
+        range_start=plan.range_start,
+        range_end=plan.range_end,
+        full_refresh=plan.full_refresh,
+        max_tokens=max_tokens,
+    )
+
+    async with transaction(conn), conn.cursor() as cur:
+        await cur.execute(
+            "INSERT INTO summaries (session_id, version, range_start, "
+            "range_end, topic, open_items, tone) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s) "
+            "RETURNING id, stale, stale_reason",
+            (
+                session_id,
+                plan.version,
+                plan.range_start,
+                plan.range_end,
+                topic,
+                open_items,
+                tone,
+            ),
+        )
+        inserted = await cur.fetchone()
+    logger.info(
+        "summary written session=%s version=%d range=%d-%d full_refresh=%s",
+        session_id,
+        plan.version,
+        plan.range_start,
+        plan.range_end,
+        plan.full_refresh,
+    )
+    return Summary(
+        id=int(inserted[0]),
+        session_id=session_id,
+        version=plan.version,
+        range_start=plan.range_start,
+        range_end=plan.range_end,
+        topic=topic,
+        open_items=open_items,
+        tone=tone,
+        stale=bool(inserted[1]),
+        stale_reason=inserted[2],
+    )
+
+
+async def maybe_summarize(
+    session_id: int, conn: AsyncConnection | None = None
+) -> Summary | None:
+    """溢出轮次攒够一批才生成滚动摘要；未达阈值返回 `None`。
+
+    传入 `conn` 时复用该连接（外层已有事务则 `transaction(conn)` 退化为 savepoint，
+    供 T3.9 把摘要写入与 `stage=done` 放进同一 PostgreSQL 事务，§5.6 第 4 条）。
+    """
+    if conn is not None:
+        return await _maybe_summarize(session_id, conn)
+    async with connection() as own_conn:
+        return await _maybe_summarize(session_id, own_conn)

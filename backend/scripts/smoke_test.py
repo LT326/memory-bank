@@ -13,6 +13,7 @@ import argparse
 import asyncio
 import json
 import logging
+import re
 import sys
 from datetime import date, datetime, time, timedelta
 from types import SimpleNamespace
@@ -37,7 +38,7 @@ from app.db import (
 )
 from app.embedding import embed_texts
 from app.event_loop import use_selector_event_loop
-from app.memory import episodic, profile
+from app.memory import episodic, profile, short_term
 from app.predicates import render_fact
 from app.text_norm import build_text_raw
 
@@ -2721,6 +2722,394 @@ async def probe_fact_index() -> int:
     return 0
 
 
+async def probe_short_term() -> int:
+    cfg = get_settings()
+    failures: list[str] = []
+    records: list[str] = []
+    session_ids: list[int] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record.getMessage())
+
+    handler = _Capture(level=logging.INFO)
+    short_term_logger = logging.getLogger("app.memory.short_term")
+    previous_level = short_term_logger.level
+    short_term_logger.setLevel(logging.INFO)
+    short_term_logger.addHandler(handler)
+
+    class _FakeMessage:
+        def __init__(self, content: str) -> None:
+            self.content = content
+
+    class _FakeChoice:
+        def __init__(self, content: str, finish_reason: str = "stop") -> None:
+            self.message = _FakeMessage(content)
+            self.finish_reason = finish_reason
+
+    class _FakeResponse:
+        def __init__(
+            self,
+            content: str,
+            finish_reason: str = "stop",
+            completion_tokens: int = 80,
+        ) -> None:
+            self.choices = [_FakeChoice(content, finish_reason)]
+            self.usage = SimpleNamespace(
+                completion_tokens_details=None,
+                completion_tokens=completion_tokens,
+            )
+
+    class _ScriptedCompletions:
+        def __init__(self, responses: list[Any]) -> None:
+            self.responses = list(responses)
+            self.calls = 0
+            self.kwargs: list[dict] = []
+
+        async def create(self, **kwargs: Any) -> Any:
+            self.kwargs.append(kwargs)
+            index = min(self.calls, len(self.responses) - 1)
+            self.calls += 1
+            item = self.responses[index]
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+    class _FakeChat:
+        def __init__(self, responses: list[Any]) -> None:
+            self.completions = _ScriptedCompletions(responses)
+
+    class _FakeClient:
+        def __init__(self, responses: list[Any]) -> None:
+            self.chat = _FakeChat(responses)
+
+    async def scripted(
+        session_id: int,
+        responses: list[Any],
+        conn: AsyncConnection | None = None,
+    ):
+        fake = _FakeClient(responses)
+        original = short_term.make_deepseek_client
+        short_term.make_deepseek_client = lambda cfg: fake
+        try:
+            result = await short_term.maybe_summarize(session_id, conn=conn)
+        finally:
+            short_term.make_deepseek_client = original
+        return fake, result
+
+    def payload(tag: str) -> str:
+        return json.dumps(
+            {
+                "topic": f"模拟话题{tag}",
+                "open_items": f"未决{tag}",
+                "tone": f"情绪{tag}",
+            },
+            ensure_ascii=False,
+        )
+
+    def user_text(index: int) -> str:
+        return f"ST_USER_{index} 我们讨论话题{index}"
+
+    def assistant_text(index: int) -> str:
+        return f"ST_ASSISTANT_{index} 已记录内容{index}"
+
+    async def add_turns(session_id: int, start: int, count: int) -> None:
+        async with connection() as conn, conn.cursor() as cur:
+            for index in range(start, start + count):
+                await cur.execute(
+                    "INSERT INTO turns (session_id, turn_index) "
+                    "VALUES (%s, %s) RETURNING id",
+                    (session_id, index),
+                )
+                tid = (await cur.fetchone())[0]
+                await cur.execute(
+                    "INSERT INTO messages (turn_id, role, content) "
+                    "VALUES (%s, 'user', %s), (%s, 'assistant', %s)",
+                    (tid, user_text(index), tid, assistant_text(index)),
+                )
+
+    async def create_session(title: str, turns: int) -> int:
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "INSERT INTO sessions (title) VALUES (%s) RETURNING id",
+                (title,),
+            )
+            sid = int((await cur.fetchone())[0])
+        session_ids.append(sid)
+        await add_turns(sid, 1, turns)
+        return sid
+
+    async def summary_rows(session_id: int) -> list[tuple]:
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT version, range_start, range_end, topic, open_items, tone, "
+                "stale FROM summaries WHERE session_id = %s ORDER BY version",
+                (session_id,),
+            )
+            return list(await cur.fetchall())
+
+    try:
+        session_id = await create_session("short_term probe", 11)
+        print(f"=== 样本 session={session_id} 初始 11 轮 ===")
+
+        print("\n=== 攒够 4 轮溢出才触发摘要 ===")
+        fake, early = await scripted(session_id, [TimeoutError("不应调用")])
+        print(
+            f"  11 轮（溢出 3 轮）：result={early} "
+            f"调用次数={fake.chat.completions.calls}"
+        )
+        if early is not None or fake.chat.completions.calls != 0:
+            failures.append("溢出未攒够 4 轮时不应调用 LLM")
+
+        await add_turns(session_id, 12, 1)
+        records.clear()
+        live = await short_term.maybe_summarize(session_id)
+        print(
+            f"  12 轮（溢出 4 轮）真实摘要：version={live.version if live else None} "
+            f"range={live.range_start if live else None}-{live.range_end if live else None} "
+            f"topic={live.topic if live else None!r} "
+            f"open_items={live.open_items if live else None!r} "
+            f"tone={live.tone if live else None!r}"
+        )
+        if (
+            live is None
+            or live.version != 1
+            or (live.range_start, live.range_end) != (1, 4)
+            or not (live.topic and live.open_items and live.tone)
+        ):
+            failures.append("首次摘要未生成或 version/range/三段字段不符")
+        attempt_logs = [msg for msg in records if "summarize attempt=" in msg]
+        token_matches = [
+            int(match.group(1))
+            for msg in attempt_logs
+            if "completion_tokens=" in msg
+            and (match := re.search(r"completion_tokens=(\d+)", msg))
+        ]
+        print(
+            f"  真实调用日志：finish_reason=stop={any('finish_reason=stop' in m for m in attempt_logs)} "
+            f"reasoning_tokens 缺省/0="
+            f"{any('reasoning_tokens=None' in m or 'reasoning_tokens=0' in m for m in attempt_logs)} "
+            f"completion_tokens={token_matches}"
+        )
+        if not any("finish_reason=stop" in msg for msg in attempt_logs):
+            failures.append("真实摘要日志里没有 finish_reason=stop")
+        if not any(
+            "reasoning_tokens=None" in msg or "reasoning_tokens=0" in msg
+            for msg in attempt_logs
+        ):
+            failures.append("真实摘要 reasoning_tokens 不是缺省或 0（漏关思考）")
+        if not token_matches or any(
+            tokens > cfg.summary_max_tokens for tokens in token_matches
+        ):
+            failures.append(
+                f"真实摘要 completion_tokens 超过 {cfg.summary_max_tokens} 或缺失"
+            )
+        rows = await summary_rows(session_id)
+        print(f"  summaries 行数={len(rows)} 首行={rows[0][:3] if rows else None}")
+        if len(rows) != 1 or rows[0][:3] != (1, 1, 4) or rows[0][6]:
+            failures.append("summaries 首行 version/range/stale 不符")
+
+        print("\n=== 相同轮数重复调用不重摘 ===")
+        fake, again = await scripted(session_id, [TimeoutError("不应调用")])
+        print(f"  再调用 result={again} 调用次数={fake.chat.completions.calls}")
+        if again is not None or fake.chat.completions.calls != 0:
+            failures.append("相同溢出进度重复调用又生成了摘要")
+
+        print("\n=== 滚动摘要：增量合并上一版 + 输入含新压缩轮次原文 ===")
+        await add_turns(session_id, 13, 3)
+        fake, early_again = await scripted(session_id, [TimeoutError("不应调用")])
+        print(
+            f"  15 轮（新增溢出 3 轮）：result={early_again} "
+            f"调用次数={fake.chat.completions.calls}"
+        )
+        if early_again is not None or fake.chat.completions.calls != 0:
+            failures.append("新增溢出不足 4 轮时不应触发摘要")
+
+        await add_turns(session_id, 16, 1)
+        records.clear()
+        fake_v2, v2 = await scripted(session_id, [_FakeResponse(payload("v2"))])
+        kwargs_v2 = fake_v2.chat.completions.kwargs[0]
+        prompt_v2 = kwargs_v2["messages"][0]["content"]
+        print(
+            f"  16 轮 模拟摘要 v2：version={v2.version if v2 else None} "
+            f"range={v2.range_start if v2 else None}-{v2.range_end if v2 else None} "
+            f"调用次数={fake_v2.chat.completions.calls}"
+        )
+        prompt_ok_v2 = (
+            user_text(5) in prompt_v2
+            and assistant_text(8) in prompt_v2
+            and user_text(4) not in prompt_v2
+            and live.topic in prompt_v2
+            and live.open_items in prompt_v2
+            and live.tone in prompt_v2
+        )
+        print(
+            f"  prompt 含第 5~8 轮原文={user_text(5) in prompt_v2 and assistant_text(8) in prompt_v2} "
+            f"含上一版摘要={live.topic in prompt_v2} "
+            f"不含窗口内第 4 轮原文={user_text(4) not in prompt_v2}"
+        )
+        if (
+            v2 is None
+            or v2.version != 2
+            or (v2.range_start, v2.range_end) != (1, 8)
+            or not prompt_ok_v2
+        ):
+            failures.append("增量滚动摘要 prompt/range/version 不符")
+        param_checks = {
+            "temperature=0": kwargs_v2.get("temperature") == 0,
+            "max_tokens=SUMMARY_MAX_TOKENS": kwargs_v2.get("max_tokens")
+            == cfg.summary_max_tokens,
+            "response_format=json_object": kwargs_v2.get("response_format")
+            == {"type": "json_object"},
+            "思考关闭": kwargs_v2.get("extra_body")
+            == {"thinking": {"type": "disabled"}},
+            "prompt 含 json 与不重述 facts": "json" in prompt_v2
+            and "不重述长期档案 facts" in prompt_v2,
+        }
+        for label, ok in param_checks.items():
+            print(f"  {label} -> {ok}")
+        if not all(param_checks.values()):
+            failures.append("摘要调用参数不符合 §6.2 / 限长要求")
+        if not any("full_refresh=False" in msg for msg in records):
+            failures.append("日志里缺少 full_refresh=False")
+
+        for turn_start, tag, expected_end in ((17, "v3", 12), (21, "v4", 16)):
+            await add_turns(session_id, turn_start, 4)
+            _, result = await scripted(session_id, [_FakeResponse(payload(tag))])
+            if (
+                result is None
+                or result.version != expected_end // 4
+                or (result.range_start, result.range_end) != (1, expected_end)
+            ):
+                failures.append(f"{tag} 摘要 version/range 不符")
+
+        await add_turns(session_id, 25, 4)
+        records.clear()
+        fake_v5, v5 = await scripted(session_id, [_FakeResponse(payload("v5"))])
+        prompt_v5 = fake_v5.chat.completions.kwargs[0]["messages"][0]["content"]
+        print(
+            f"  第 5 次摘要：version={v5.version if v5 else None} "
+            f"range={v5.range_start if v5 else None}-{v5.range_end if v5 else None} "
+            f"全量重摘日志={any('full_refresh=True' in m for m in records)}"
+        )
+        full_ok = (
+            user_text(1) in prompt_v5
+            and assistant_text(20) in prompt_v5
+            and "模拟话题v4" not in prompt_v5
+            and "未决v4" not in prompt_v5
+            and "情绪v4" not in prompt_v5
+        )
+        print(
+            f"  v5 prompt 含第 1~20 轮原文={user_text(1) in prompt_v5 and assistant_text(20) in prompt_v5} "
+            f"不含上一版摘要={'模拟话题v4' not in prompt_v5}"
+        )
+        if (
+            v5 is None
+            or v5.version != 5
+            or (v5.range_start, v5.range_end) != (1, 20)
+            or not full_ok
+            or not any("full_refresh=True" in msg for msg in records)
+        ):
+            failures.append("第 5 次未按全量重摘（原文 1~20、不带上一版摘要）")
+
+        rows = await summary_rows(session_id)
+        expected_ranges = [
+            (1, 1, 4),
+            (2, 1, 8),
+            (3, 1, 12),
+            (4, 1, 16),
+            (5, 1, 20),
+        ]
+        actual_ranges = [tuple(row[:3]) for row in rows]
+        print(f"  summaries 全部行 version/range={actual_ranges}")
+        if actual_ranges != expected_ranges or any(row[6] for row in rows):
+            failures.append("summaries 版本链或 range 不正确 / stale 非 false")
+
+        print("\n=== 窗口：最近 8 轮完整原文（16 条）===")
+        window = await short_term.build_window(session_id)
+        turn_indices = [message.turn_index for message in window]
+        role_counts = {
+            role: sum(1 for message in window if message.role == role)
+            for role in ("user", "assistant")
+        }
+        print(
+            f"  消息数={len(window)} 轮次={sorted(set(turn_indices))} "
+            f"角色计数={role_counts}"
+        )
+        if (
+            len(window) != 16
+            or sorted(set(turn_indices)) != list(range(21, 29))
+            or role_counts != {"user": 8, "assistant": 8}
+            or window[0].content != user_text(21)
+            or window[-1].content != assistant_text(28)
+        ):
+            failures.append("窗口不是最近 8 轮（16 条）完整原文或顺序不对")
+
+        print("\n=== 与调用方同事务（外层回滚时摘要写入一并回滚）===")
+        rollback_session = await create_session("short_term rollback probe", 12)
+
+        class _Rollback(Exception):
+            pass
+
+        try:
+            async with connection() as rb_conn:
+                try:
+                    async with transaction(rb_conn):
+                        fake_tx, _tx_result = await scripted(
+                            rollback_session,
+                            [_FakeResponse(payload("TX"))],
+                            conn=rb_conn,
+                        )
+                        raise _Rollback
+                except _Rollback:
+                    pass
+                tx_rows = await summary_rows(rollback_session)
+        except Exception as exc:  # noqa: BLE001 - 记录真实失败
+            failures.append(f"同事务回滚检查异常：{type(exc).__name__}: {exc}")
+            tx_rows = []
+            fake_tx = None
+        print(
+            f"  模拟生成调用了 LLM={bool(fake_tx and fake_tx.chat.completions.calls == 1)}；"
+            f"回滚后 summaries 残留={len(tx_rows)}"
+        )
+        if tx_rows or not fake_tx or fake_tx.chat.completions.calls != 1:
+            failures.append("maybe_summarize(conn=...) 未遵守外层事务回滚")
+    finally:
+        short_term_logger.removeHandler(handler)
+        short_term_logger.setLevel(previous_level)
+        if session_ids:
+            async with connection() as conn, conn.cursor() as cur:
+                await cur.execute(
+                    "DELETE FROM sessions WHERE id = ANY(%s)", (session_ids,)
+                )
+                await cur.execute(
+                    "SELECT count(*) FROM summaries WHERE session_id = ANY(%s)",
+                    (session_ids,),
+                )
+                summary_residue = (await cur.fetchone())[0]
+                await cur.execute(
+                    "SELECT count(*) FROM turns WHERE session_id = ANY(%s)",
+                    (session_ids,),
+                )
+                turn_residue = (await cur.fetchone())[0]
+            print(
+                f"\n  cleanup：摘要残留 {summary_residue} 行、turn 残留 {turn_residue} 行，"
+                f"sessions 已删除"
+            )
+            if summary_residue or turn_residue:
+                failures.append(
+                    f"探针清理不完整：summaries={summary_residue} turns={turn_residue}"
+                )
+
+    print("\n=== 断言结果 ===")
+    if failures:
+        for failure in failures:
+            print(f"  FAIL {failure}")
+        return 1
+    print("  全部通过")
+    return 0
+
+
 PROBES = {
     "deepseek": probe_deepseek,
     "embedding": probe_embedding,
@@ -2734,6 +3123,7 @@ PROBES = {
     "extract": probe_extract,
     "resolve": probe_resolve,
     "fact_index": probe_fact_index,
+    "short_term": probe_short_term,
 }
 
 
