@@ -2016,6 +2016,454 @@ async def probe_extract() -> int:
     return 0
 
 
+async def probe_resolve() -> int:
+    failures: list[str] = []
+    records: list[str] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record.getMessage())
+
+    handler = _Capture(level=logging.INFO)
+    profile_logger = logging.getLogger("app.memory.profile")
+    previous_level = profile_logger.level
+    profile_logger.setLevel(logging.INFO)
+    profile_logger.addHandler(handler)
+
+    class _FakeMessage:
+        def __init__(self, content: str) -> None:
+            self.content = content
+
+    class _FakeChoice:
+        def __init__(self, content: str, finish_reason: str = "stop") -> None:
+            self.message = _FakeMessage(content)
+            self.finish_reason = finish_reason
+
+    class _FakeResponse:
+        def __init__(self, content: str, finish_reason: str = "stop") -> None:
+            self.choices = [_FakeChoice(content, finish_reason)]
+            self.usage = SimpleNamespace(completion_tokens_details=None)
+
+    class _FakeEmptyResponse:
+        def __init__(self) -> None:
+            self.choices: list[Any] = []
+            self.usage = SimpleNamespace(completion_tokens_details=None)
+
+    class _ScriptedCompletions:
+        def __init__(self, responses: list[Any]) -> None:
+            self.responses = list(responses)
+            self.calls = 0
+            self.kwargs: list[dict] = []
+
+        async def create(self, **kwargs: Any) -> Any:
+            self.kwargs.append(kwargs)
+            index = min(self.calls, len(self.responses) - 1)
+            self.calls += 1
+            item = self.responses[index]
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+    class _FakeChat:
+        def __init__(self, responses: list[Any]) -> None:
+            self.completions = _ScriptedCompletions(responses)
+
+    class _FakeClient:
+        def __init__(self, responses: list[Any]) -> None:
+            self.chat = _FakeChat(responses)
+
+    async def rows_for(
+        conn: AsyncConnection, predicate: str, obj: str
+    ) -> list[tuple[Any, ...]]:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "SELECT id, status, supersedes_id, confirm_count, last_confirmed_at, "
+                "retracted_at FROM facts WHERE subject = 'user' AND predicate = %s "
+                "AND object = %s ORDER BY id",
+                (predicate, obj),
+            )
+            return list(await cur.fetchall())
+
+    def cand(subject: str, predicate: str, obj: str, quote: str, turn_id: int):
+        return profile.FactCandidate(subject, predicate, obj, turn_id, quote)
+
+    async def run_scripted_resolve(
+        responses: list[Any],
+        candidates: list[profile.FactCandidate],
+    ) -> tuple[_FakeClient, profile.ResolveResult]:
+        fake = _FakeClient(responses)
+        original = profile.make_deepseek_client
+        profile.make_deepseek_client = lambda cfg: fake
+        try:
+            async with connection() as conn:
+                result = await profile.resolve(candidates, conn)
+        finally:
+            profile.make_deepseek_client = original
+        return fake, result
+
+    session_id: int | None = None
+    turn_id = 0
+    banana = "探针-香蕉"
+    orange = "探针-橘子"
+    apple = "探针-苹果"
+
+    try:
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "INSERT INTO sessions (title) VALUES (%s) RETURNING id",
+                ("resolve probe",),
+            )
+            session_id = (await cur.fetchone())[0]
+            await cur.execute(
+                "INSERT INTO turns (session_id, turn_index) VALUES (%s, 1) RETURNING id",
+                (session_id,),
+            )
+            turn_id = (await cur.fetchone())[0]
+        print(f"=== 准备样本 session={session_id} turn={turn_id} ===")
+
+        async with connection() as conn:
+            print("\n=== multi → ADD：我也喜欢橘子，不覆盖香蕉 ===")
+            seed = await profile.resolve(
+                [cand("user", "likes", banana, "我喜欢香蕉", turn_id)], conn
+            )
+            second = await profile.resolve(
+                [cand("我", "喜欢", orange, "我也喜欢橘子", turn_id)], conn
+            )
+            banana_rows = await rows_for(conn, "likes", banana)
+            orange_rows = await rows_for(conn, "likes", orange)
+            print(
+                f"  香蕉写入 actions={[(a.action, a.fact_id) for a in seed.actions]} "
+                f"active={[r[0] for r in banana_rows if r[1] == 'active']}"
+            )
+            print(
+                f"  橘子写入 actions={[(a.action, a.reason) for a in second.actions]} "
+                f"active={[r[0] for r in orange_rows if r[1] == 'active']}"
+            )
+            if not (
+                banana_rows
+                and orange_rows
+                and banana_rows[0][1] == "active"
+                and orange_rows[0][1] == "active"
+            ):
+                failures.append("multi 追加后香蕉与橘子未同时 active")
+            if any(a.action != "ADD" for a in second.actions):
+                failures.append("multi 默认应为 ADD")
+            banana_id = int(banana_rows[0][0])
+            orange_id = int(orange_rows[0][0])
+
+            print("\n=== 重复确认：upsert 刷新 confirm_count / last_confirmed_at ===")
+            before_confirmed = banana_rows[0][4]
+            before_count = int(banana_rows[0][3])
+            await asyncio.sleep(0.05)
+            confirmed = await profile.resolve(
+                [cand("user", "likes", banana, "我又想起我喜欢香蕉", turn_id)], conn
+            )
+            after_rows = await rows_for(conn, "likes", banana)
+            after_count = int(after_rows[0][3])
+            after_confirmed = after_rows[0][4]
+            print(
+                f"  rows={len(after_rows)} confirm_count={before_count}->{after_count} "
+                f"last_confirmed_at 刷新={after_confirmed > before_confirmed} "
+                f"action={[(a.action, a.reason) for a in confirmed.actions]}"
+            )
+            if len(after_rows) != 1 or after_rows[0][0] != banana_id:
+                failures.append("重复确认新增了行，不是 upsert")
+            if (
+                after_count != before_count + 1
+                or not after_confirmed > before_confirmed
+            ):
+                failures.append("重复确认未刷新 confirm_count / last_confirmed_at")
+
+            print("\n=== single → UPDATE：superseded + supersedes_id 版本链 ===")
+            city_old = "探针-武汉"
+            city_new = "探针-上海"
+            city_seed = await profile.resolve(
+                [cand("user", "city", city_old, "我住在武汉", turn_id)], conn
+            )
+            city_update = await profile.resolve(
+                [cand("user", "city", city_new, "我搬到上海了", turn_id)], conn
+            )
+            old_rows = await rows_for(conn, "city", city_old)
+            new_rows = await rows_for(conn, "city", city_new)
+            print(
+                f"  首次 actions={[(a.action, a.fact_id) for a in city_seed.actions]}；"
+                f"冲突 actions={[(a.action, a.fact_id, a.superseded_id) for a in city_update.actions]}"
+            )
+            print(
+                f"  旧 {old_rows[0][0]} status={old_rows[0][1]}；"
+                f"新 {new_rows[0][0]} status={new_rows[0][1]} supersedes_id={new_rows[0][2]}"
+            )
+            if (
+                old_rows[0][1] != "superseded"
+                or new_rows[0][1] != "active"
+                or new_rows[0][2] != old_rows[0][0]
+                or city_update.updated_ids != [new_rows[0][0]]
+            ):
+                failures.append("single 冲突未产生 superseded + supersedes_id 版本链")
+
+            print("\n=== 高精度否定 → DELETE 软删除 ===")
+            apple_seed = await profile.resolve(
+                [cand("user", "likes", apple, "我喜欢苹果", turn_id)], conn
+            )
+            apple_id = int((await rows_for(conn, "likes", apple))[0][0])
+            deleted = await profile.resolve(
+                [cand("user", "likes", apple, "我不吃苹果了", turn_id)], conn
+            )
+            apple_rows = await rows_for(conn, "likes", apple)
+            print(
+                f"  种子 active id={apple_seed.added_ids}；"
+                f"否定后 status={apple_rows[0][1]} retracted_at={apple_rows[0][5]} "
+                f"actions={[(a.action, a.fact_id) for a in deleted.actions]}"
+            )
+            if (
+                apple_rows[0][1] != "retracted"
+                or apple_rows[0][5] is None
+                or deleted.deleted_ids != [apple_id]
+            ):
+                failures.append("高精度否定未把苹果置 retracted 且 retracted_at 非空")
+
+            print(
+                "\n=== 事务边界：resolve 写入随外层事务回滚（可并入 stage=done 同事务）==="
+            )
+            pear = "探针-梨"
+
+            class _Rollback(Exception):
+                pass
+
+            try:
+                async with connection() as rollback_conn:
+                    try:
+                        async with transaction(rollback_conn):
+                            await profile.resolve(
+                                [cand("user", "likes", pear, "我喜欢梨", turn_id)],
+                                rollback_conn,
+                            )
+                            raise _Rollback
+                    except _Rollback:
+                        pass
+                    pear_rows = await rows_for(rollback_conn, "likes", pear)
+            except Exception as exc:  # noqa: BLE001 - 记录真实失败
+                failures.append(f"事务回滚检查异常：{type(exc).__name__}: {exc}")
+                pear_rows = []
+            print(f"  外层事务回滚后梨的残留行数 = {len(pear_rows)}")
+            if pear_rows:
+                failures.append("resolve 自行提交了写入，未遵守外层事务")
+
+            print("\n=== 复杂表达按轮批量 LLM 裁决（mock，一次调用处理全部候选）===")
+            grapefruit = "探针-柚子"
+            complex_candidates = [
+                cand(
+                    "user",
+                    "likes",
+                    orange,
+                    "我不是不喜欢橘子，只是最近吃得少",
+                    turn_id,
+                ),
+                cand(
+                    "user",
+                    "likes",
+                    banana,
+                    "我以前喜欢香蕉，但现在不吃香蕉了",
+                    turn_id,
+                ),
+                cand(
+                    "user",
+                    "likes",
+                    grapefruit,
+                    "以前喜欢橘子，现在改喜欢柚子了",
+                    turn_id,
+                ),
+            ]
+            scripted = json.dumps(
+                {
+                    "decisions": [
+                        {
+                            "index": 0,
+                            "action": "NOOP",
+                            "target_id": None,
+                            "reason": "少吃",
+                        },
+                        {
+                            "index": 1,
+                            "action": "DELETE",
+                            "target_id": banana_id,
+                            "reason": "现在不吃",
+                        },
+                        {
+                            "index": 2,
+                            "action": "UPDATE",
+                            "target_id": orange_id,
+                            "reason": "改喜欢柚子",
+                        },
+                    ]
+                },
+                ensure_ascii=False,
+            )
+            records.clear()
+            fake, batch_result = await run_scripted_resolve(
+                [_FakeResponse(scripted)], complex_candidates
+            )
+            print(
+                f"  调用次数={fake.chat.completions.calls} "
+                f"actions={[(a.action, a.source, a.fact_id, a.superseded_id) for a in batch_result.actions]}"
+            )
+            if fake.chat.completions.calls != 1:
+                failures.append(
+                    f"复杂候选未按轮批量：期望 1 次调用，实际 {fake.chat.completions.calls}"
+                )
+            kwargs = fake.chat.completions.kwargs[0]
+            param_checks = {
+                "temperature=0": kwargs.get("temperature") == 0,
+                "max_tokens 显式设": isinstance(kwargs.get("max_tokens"), int),
+                "response_format=json_object": kwargs.get("response_format")
+                == {"type": "json_object"},
+                "思考关闭": kwargs.get("extra_body")
+                == {"thinking": {"type": "disabled"}},
+                "prompt 含 json 与全部候选": "json" in kwargs["messages"][0]["content"]
+                and all(
+                    f"[{index}]" in kwargs["messages"][0]["content"]
+                    for index in range(len(complex_candidates))
+                ),
+            }
+            for label, ok in param_checks.items():
+                print(f"  {label} -> {ok}")
+            if not all(param_checks.values()):
+                failures.append("复杂裁决调用参数不符合 §6.2 / 批量要求")
+            async with connection() as verify_conn:
+                banana_after = await rows_for(verify_conn, "likes", banana)
+                orange_after = await rows_for(verify_conn, "likes", orange)
+                grapefruit_after = await rows_for(verify_conn, "likes", grapefruit)
+            print(
+                f"  LLM DELETE 香蕉={banana_after[0][1]}；"
+                f"LLM UPDATE 橘子={orange_after[0][1]} -> 柚子="
+                f"{grapefruit_after[0][1]} supersedes_id={grapefruit_after[0][2]}"
+            )
+            if (
+                orange_after[0][1] != "superseded"
+                or banana_after[0][1] != "retracted"
+                or grapefruit_after[0][1] != "active"
+                or grapefruit_after[0][2] != orange_id
+            ):
+                failures.append("批量 LLM 裁决的 DELETE / UPDATE 未正确落库")
+
+            print("\n=== 空 content 重试 + 非法 target_id 降级 NOOP ===")
+            apricot = "探针-杏"
+            valid_decision = json.dumps(
+                {"decisions": [{"index": 0, "action": "ADD", "target_id": None}]}
+            )
+            fake, retried = await run_scripted_resolve(
+                [_FakeResponse("   "), _FakeResponse(valid_decision)],
+                [cand("user", "likes", apricot, "我不太喜欢杏", turn_id)],
+            )
+            print(
+                f"  空 content 重试调用 {fake.chat.completions.calls} 次 -> "
+                f"{[(a.action, a.fact_id) for a in retried.actions]}"
+            )
+            if fake.chat.completions.calls != 2 or not retried.added_ids:
+                failures.append("空 content 未重试成功")
+            bad_target = json.dumps(
+                {
+                    "decisions": [
+                        {
+                            "index": 0,
+                            "action": "DELETE",
+                            "target_id": 999_999_999,
+                            "reason": "bad",
+                        }
+                    ]
+                }
+            )
+            fake, downgraded = await run_scripted_resolve(
+                [_FakeResponse(bad_target)],
+                [cand("user", "likes", "探针-不存在", "我不太喜欢不存在", turn_id)],
+            )
+            print(
+                f"  非法 target_id -> "
+                f"{[(a.action, a.fact_id, a.reason) for a in downgraded.actions]}"
+            )
+            if [a.action for a in downgraded.actions] != ["NOOP"]:
+                failures.append("非法 target_id 未降级 NOOP")
+
+            print("\n=== LLM 裁决失败：抛 ResolveError 并回滚 ===")
+            peach = "探针-桃子"
+            original_client = profile.make_deepseek_client
+            fake = _FakeClient([TimeoutError("boom")])
+            profile.make_deepseek_client = lambda cfg: fake
+            try:
+                async with connection() as failure_conn:
+                    try:
+                        await profile.resolve(
+                            [cand("user", "likes", peach, "我不太喜欢桃子", turn_id)],
+                            failure_conn,
+                        )
+                        raised = "未抛错（异常）"
+                    except profile.ResolveError:
+                        raised = "ResolveError"
+                    peach_rows = await rows_for(failure_conn, "likes", peach)
+            finally:
+                profile.make_deepseek_client = original_client
+            print(f"  异常结果={raised}；桃子残留行数={len(peach_rows)}")
+            if raised != "ResolveError" or peach_rows:
+                failures.append("LLM 裁决失败未抛 ResolveError 或未回滚")
+
+            print("\n=== 真实批量裁决（DeepSeek 非思考 JSON）===")
+            records.clear()
+            mint = "探针-薄荷"
+            mango = "探针-芒果"
+            live_candidates = [
+                cand("user", "likes", mint, "我不太喜欢薄荷", turn_id),
+                cand("user", "likes", mango, "以前喜欢芒果，现在不喜欢了", turn_id),
+            ]
+            async with connection() as live_conn:
+                live_result = await profile.resolve(live_candidates, live_conn)
+            for action, live_candidate in zip(
+                live_result.actions, live_candidates, strict=False
+            ):
+                print(
+                    f"  action={action.action} source={action.source} "
+                    f"fact_id={action.fact_id} object={live_candidate.object} "
+                    f"reason={action.reason}"
+                )
+            if len(live_result.actions) != len(live_candidates):
+                failures.append(
+                    f"真实裁决返回 {len(live_result.actions)} 个动作，"
+                    f"期望 {len(live_candidates)}"
+                )
+            if not any("finish_reason=stop" in message for message in records):
+                failures.append("日志里没有 finish_reason=stop")
+            if not any(
+                "reasoning_tokens=None" in message or "reasoning_tokens=0" in message
+                for message in records
+            ):
+                failures.append("reasoning_tokens 不是缺省或 0（漏关思考）")
+    finally:
+        profile_logger.removeHandler(handler)
+        profile_logger.setLevel(previous_level)
+        if session_id is not None:
+            async with connection() as conn, conn.cursor() as cur:
+                await cur.execute(
+                    "UPDATE facts SET supersedes_id = NULL WHERE evidence_turn_id = %s",
+                    (turn_id,),
+                )
+                await cur.execute(
+                    "DELETE FROM facts WHERE evidence_turn_id = %s", (turn_id,)
+                )
+                await cur.execute("DELETE FROM sessions WHERE id = %s", (session_id,))
+                await cur.execute(
+                    "SELECT count(*) FROM facts WHERE evidence_turn_id = %s", (turn_id,)
+                )
+                residue = (await cur.fetchone())[0]
+            print(f"\n  cleanup：探针 facts 残留 {residue} 行，session 已删除")
+
+    print("\n=== 断言结果 ===")
+    if failures:
+        for failure in failures:
+            print(f"  FAIL {failure}")
+        return 1
+    print("  全部通过")
+    return 0
+
+
 PROBES = {
     "deepseek": probe_deepseek,
     "embedding": probe_embedding,
@@ -2027,6 +2475,7 @@ PROBES = {
     "time_expr": probe_time_expr,
     "rewrite": probe_rewrite,
     "extract": probe_extract,
+    "resolve": probe_resolve,
 }
 
 

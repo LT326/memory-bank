@@ -1,25 +1,50 @@
-"""长期记忆档案：事实抽取（方案 §5.2 / §5.4 第 5 条 / 风险 14 / §C V27）。
+"""长期记忆档案：事实抽取 + 冲突消解（方案 §5.2 / §5.4 / 风险 14 / §C V27）。
 
-非思考 JSON 抽取本轮候选事实：predicate 必须命中受控词表、subject 经注册表归一、
-object 走确定性归一化、每条必须带证据字段。表外一律丢弃并记日志（只落 episodic
-不落 facts）。本模块只产出候选集交 T3.5 裁决，**不写库**。
+- 抽取：非思考 JSON 抽取本轮候选事实；predicate 命中受控词表、subject 经注册表归一、
+  object 确定性归一化、每条带证据字段。表外一律丢弃并记日志（只落 episodic 不落 facts）。
+- 消解：cardinality 规则优先（single → superseded + supersedes_id 版本链；multi → ADD；
+  重复确认走部分唯一索引 upsert）；高精度否定句式走软删除；复杂表达按轮批量交 LLM。
+  写入由调用方事务兜底（resolve 内部用 savepoint 包住全部写入，不与外层事务冲突）。
 """
 
 from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from typing import Literal
+
+from psycopg import AsyncConnection
 
 from app import predicates
 from app.clients import make_deepseek_client
 from app.config import get_settings
+from app.db import transaction
 
 logger = logging.getLogger(__name__)
 
 MAX_EXTRACT_ATTEMPTS = 3
 # 单条输入上限：超长粘贴会把 prompt 撑大（重试 3 次）
 MAX_EXTRACT_INPUT_CHARS = 4000
+MAX_RESOLVE_ATTEMPTS = 3
+
+Action = Literal["ADD", "UPDATE", "DELETE", "NOOP"]
+ACTIONS: tuple[str, ...] = ("ADD", "UPDATE", "DELETE", "NOOP")
+
+# 高精度否定句式（§5.4 第 2 条）：只有这些才走规则 DELETE，宁可不删也不误删
+_NEGATION_PATTERNS = (
+    re.compile(r"我(?:现在|目前|已经)?不再(?:喜欢|吃|喝|用|玩|看|去|做)"),
+    re.compile(
+        r"我(?:现在|目前|已经)?不(?:再)?"
+        r"(?:喜欢|吃|喝|用|玩|看|去|做)[^，。！？；,.!?;]+?了"
+    ),
+    re.compile(r"我(?:已经)?戒了"),
+)
+# 未命中高精度否定、但原文含否定/转折/历史对比线索的候选交 LLM 裁决
+_COMPLEX_CUE_RE = re.compile(r"不|没|戒|以前|曾经|过去|原来")
+_PREFERENCE_PREDICATES: tuple[str, ...] = ("likes", "dislikes")
 
 
 @dataclass(frozen=True)
@@ -218,3 +243,490 @@ async def extract_facts(turn_text: str, turn_id: int) -> list[FactCandidate]:
         return validated
     logger.warning("extract 失败：%d 次尝试均未得到合法 JSON", MAX_EXTRACT_ATTEMPTS)
     return []
+
+
+@dataclass(frozen=True)
+class ResolvedAction:
+    action: Action
+    candidate: FactCandidate
+    fact_id: int | None = None
+    superseded_id: int | None = None
+    source: Literal["rule", "llm"] = "rule"
+    reason: str = ""
+
+
+@dataclass
+class ResolveResult:
+    actions: list[ResolvedAction] = field(default_factory=list)
+
+    @property
+    def added_ids(self) -> list[int]:
+        return [
+            action.fact_id
+            for action in self.actions
+            if action.action == "ADD" and action.fact_id is not None
+        ]
+
+    @property
+    def updated_ids(self) -> list[int]:
+        return [
+            action.fact_id
+            for action in self.actions
+            if action.action == "UPDATE" and action.fact_id is not None
+        ]
+
+    @property
+    def deleted_ids(self) -> list[int]:
+        return [
+            action.fact_id
+            for action in self.actions
+            if action.action == "DELETE" and action.fact_id is not None
+        ]
+
+
+class ResolveError(RuntimeError):
+    """复杂表达批量 LLM 裁决失败：不可静默跳过，交调用方回滚并重试 stage。"""
+
+
+@dataclass(frozen=True)
+class _LlmDecision:
+    index: int
+    action: Action
+    target_id: int | None
+    reason: str
+
+
+def classify_expression(quote: str | None) -> Literal["negation", "complex", "plain"]:
+    """按证据原文分类：高精度否定 → `negation`；含模糊否定/转折线索 → `complex`。"""
+    text = (quote or "").strip()
+    if any(pattern.search(text) for pattern in _NEGATION_PATTERNS):
+        return "negation"
+    if _COMPLEX_CUE_RE.search(text):
+        return "complex"
+    return "plain"
+
+
+def _parse_resolve_payload(content: str, count: int) -> list[_LlmDecision] | None:
+    """解析批量裁决 JSON；非法/缺候选/重复 index 返回 `None` 交调用方重试。"""
+    try:
+        payload = json.loads(content)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    raw = payload.get("decisions")
+    if not isinstance(raw, list):
+        return None
+    decisions: dict[int, _LlmDecision] = {}
+    for item in raw:
+        if not isinstance(item, dict):
+            return None
+        index = item.get("index")
+        action = item.get("action")
+        target_id = item.get("target_id")
+        reason = item.get("reason")
+        if not isinstance(index, int) or isinstance(index, bool):
+            return None
+        if not 0 <= index < count or index in decisions:
+            return None
+        if action not in ACTIONS:
+            return None
+        if target_id is not None and (
+            not isinstance(target_id, int)
+            or isinstance(target_id, bool)
+            or target_id <= 0
+        ):
+            return None
+        if action in ("UPDATE", "DELETE") and target_id is None:
+            return None
+        if reason is not None and not isinstance(reason, str):
+            return None
+        decisions[index] = _LlmDecision(
+            index=index,
+            action=action,
+            target_id=target_id,
+            reason=(reason or "")[:200],
+        )
+    if len(decisions) != count:
+        return None
+    return [decisions[index] for index in range(count)]
+
+
+def _build_resolve_prompt(
+    candidates: Sequence[FactCandidate],
+    active_rows: Sequence[tuple[int, str, str, str]],
+) -> str:
+    snapshot = (
+        "\n".join(
+            f"- id={row[0]} subject={row[1]} predicate={row[2]} object={row[3]}"
+            for row in active_rows
+        )
+        or "（无）"
+    )
+    candidate_lines = "\n".join(
+        f"[{index}] subject={candidate.subject} "
+        f"predicate={candidate.predicate} object={candidate.object} "
+        f"evidence_quote={json.dumps(candidate.evidence_quote, ensure_ascii=False)}"
+        for index, candidate in enumerate(candidates)
+    )
+    return (
+        "你在做长期记忆事实冲突裁决。只输出 json，不要解释。\n"
+        '格式样例：{"decisions": [{"index": 0, "action": "NOOP", '
+        '"target_id": null, "reason": "无需变更"}]}\n'
+        "action 只能是 ADD / UPDATE / DELETE / NOOP：\n"
+        "- ADD：新增候选事实（相同三元组已 active 时按重复确认处理）；\n"
+        "- UPDATE：用候选事实替换 active 档案里 target_id 指向的那条"
+        "（旧条 superseded，新条 supersedes_id 指向旧条）；\n"
+        "- DELETE：把 target_id 指向的那条 active 事实置 retracted；\n"
+        "- NOOP：不改变档案。\n"
+        "UPDATE / DELETE 必须给出当前 active 快照里存在的 target_id；"
+        "每个候选必须且只能给出一个决策。\n\n"
+        f"<<<当前 active 档案快照>>>\n{snapshot}\n"
+        f"<<<本轮候选事实>>>\n{candidate_lines}\n"
+        "<<<结束>>>"
+    )
+
+
+async def _arbitrate_batch(
+    candidates: Sequence[FactCandidate],
+    active_rows: Sequence[tuple[int, str, str, str]],
+) -> list[_LlmDecision]:
+    """一次调用处理本轮全部复杂候选（§5.4 第 4 条：按轮批量，不一条一次）。"""
+    cfg = get_settings()
+    client = make_deepseek_client(cfg)
+    prompt = _build_resolve_prompt(candidates, active_rows)
+    for attempt in range(1, MAX_RESOLVE_ATTEMPTS + 1):
+        try:
+            response = await client.chat.completions.create(
+                model=cfg.deepseek_aux_model,
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0,
+                max_tokens=1024,
+                response_format={"type": "json_object"},
+                extra_body={"thinking": {"type": "disabled"}},
+            )
+        except Exception as exc:
+            logger.warning("resolve 裁决调用失败：%s", type(exc).__name__)
+            raise ResolveError("resolve LLM arbitration call failed") from exc
+        if not response.choices:
+            continue
+        choice = response.choices[0]
+        content = choice.message.content or ""
+        usage = getattr(response, "usage", None)
+        details = getattr(usage, "completion_tokens_details", None)
+        reasoning_tokens = (
+            getattr(details, "reasoning_tokens", None) if details else None
+        )
+        logger.info(
+            "resolve attempt=%d finish_reason=%s reasoning_tokens=%s "
+            "content_blank=%s candidates=%d",
+            attempt,
+            choice.finish_reason,
+            reasoning_tokens,
+            not content.strip(),
+            len(candidates),
+        )
+        if reasoning_tokens not in (None, 0):
+            logger.error("resolve 漏关思考：reasoning_tokens=%s", reasoning_tokens)
+        if choice.finish_reason != "stop":
+            logger.warning(
+                "resolve partial：finish_reason=%s，不使用", choice.finish_reason
+            )
+            raise ResolveError(f"resolve partial: {choice.finish_reason}")
+        if not content.strip():
+            continue
+        decisions = _parse_resolve_payload(content, len(candidates))
+        if decisions is None:
+            continue
+        return decisions
+    logger.warning("resolve 失败：%d 次尝试均未得到合法裁决 JSON", MAX_RESOLVE_ATTEMPTS)
+    raise ResolveError("resolve LLM arbitration returned no valid decisions")
+
+
+async def _confirm_active(conn: AsyncConnection, candidate: FactCandidate) -> int:
+    """§5.2 重复确认 upsert：刷新 updated_at / last_confirmed_at 并 confirm_count += 1。"""
+    async with conn.cursor() as cur:
+        await cur.execute(
+            "INSERT INTO facts (subject, predicate, object, status, evidence_turn_id, "
+            "evidence_quote) VALUES (%s, %s, %s, 'active', %s, %s) "
+            "ON CONFLICT (subject, predicate, object) WHERE status = 'active' "
+            "DO UPDATE SET updated_at = now(), last_confirmed_at = now(), "
+            "confirm_count = facts.confirm_count + 1 RETURNING id",
+            (
+                candidate.subject,
+                candidate.predicate,
+                candidate.object,
+                candidate.evidence_turn_id,
+                candidate.evidence_quote,
+            ),
+        )
+        return int((await cur.fetchone())[0])
+
+
+async def _insert_active(
+    conn: AsyncConnection, candidate: FactCandidate, supersedes_id: int | None
+) -> int:
+    async with conn.cursor() as cur:
+        await cur.execute(
+            "INSERT INTO facts (subject, predicate, object, status, evidence_turn_id, "
+            "evidence_quote, supersedes_id) VALUES (%s, %s, %s, 'active', %s, %s, %s) "
+            "RETURNING id",
+            (
+                candidate.subject,
+                candidate.predicate,
+                candidate.object,
+                candidate.evidence_turn_id,
+                candidate.evidence_quote,
+                supersedes_id,
+            ),
+        )
+        return int((await cur.fetchone())[0])
+
+
+async def _supersede(conn: AsyncConnection, fact_ids: Sequence[int]) -> None:
+    async with conn.cursor() as cur:
+        await cur.execute(
+            "UPDATE facts SET status = 'superseded', updated_at = now() "
+            "WHERE id = ANY(%s) AND status = 'active'",
+            (list(fact_ids),),
+        )
+
+
+async def _retract(conn: AsyncConnection, fact_ids: Sequence[int]) -> None:
+    async with conn.cursor() as cur:
+        await cur.execute(
+            "UPDATE facts SET status = 'retracted', retracted_at = now(), "
+            "updated_at = now() WHERE id = ANY(%s) AND status = 'active'",
+            (list(fact_ids),),
+        )
+
+
+async def _apply_plain_rule(
+    conn: AsyncConnection,
+    candidate: FactCandidate,
+    result: ResolveResult,
+    source: Literal["rule", "llm"] = "rule",
+) -> None:
+    """普通候选的确定性规则：重复确认 / single 版本链 / multi 追加。"""
+    async with conn.cursor() as cur:
+        await cur.execute(
+            "SELECT id FROM facts WHERE subject = %s AND predicate = %s "
+            "AND object = %s AND status = 'active'",
+            (candidate.subject, candidate.predicate, candidate.object),
+        )
+        exact = await cur.fetchone()
+    if exact is not None:
+        fact_id = await _confirm_active(conn, candidate)
+        result.actions.append(
+            ResolvedAction(
+                action="ADD",
+                candidate=candidate,
+                fact_id=fact_id,
+                source=source,
+                reason="confirm",
+            )
+        )
+        return
+    predicate = predicates.get_predicate(candidate.predicate)
+    if predicate is None or predicate.cardinality == "multi":
+        fact_id = await _insert_active(conn, candidate, None)
+        result.actions.append(
+            ResolvedAction(
+                action="ADD", candidate=candidate, fact_id=fact_id, source=source
+            )
+        )
+        return
+
+    async with conn.cursor() as cur:
+        await cur.execute(
+            "SELECT id FROM facts WHERE subject = %s AND predicate = %s "
+            "AND status = 'active' ORDER BY last_confirmed_at DESC, id DESC",
+            (candidate.subject, candidate.predicate),
+        )
+        active_ids = [int(row[0]) for row in await cur.fetchall()]
+    if not active_ids:
+        fact_id = await _insert_active(conn, candidate, None)
+        result.actions.append(
+            ResolvedAction(
+                action="ADD", candidate=candidate, fact_id=fact_id, source=source
+            )
+        )
+        return
+    latest_id = active_ids[0]
+    await _supersede(conn, active_ids)
+    fact_id = await _insert_active(conn, candidate, latest_id)
+    result.actions.append(
+        ResolvedAction(
+            action="UPDATE",
+            candidate=candidate,
+            fact_id=fact_id,
+            superseded_id=latest_id,
+            source=source,
+            reason="single conflict",
+        )
+    )
+
+
+async def _apply_negation_delete(
+    conn: AsyncConnection, candidate: FactCandidate, result: ResolveResult
+) -> None:
+    """高精度否定 → DELETE 软删除；偏好类谓词按 subject+object 跨 likes/dislikes 找目标。"""
+    targets = (
+        _PREFERENCE_PREDICATES
+        if candidate.predicate in _PREFERENCE_PREDICATES
+        else (candidate.predicate,)
+    )
+    async with conn.cursor() as cur:
+        await cur.execute(
+            "SELECT id FROM facts WHERE status = 'active' AND subject = %s "
+            "AND object = %s AND predicate = ANY(%s) ORDER BY id",
+            (candidate.subject, candidate.object, list(targets)),
+        )
+        fact_ids = [int(row[0]) for row in await cur.fetchall()]
+    if not fact_ids:
+        result.actions.append(
+            ResolvedAction(
+                action="NOOP",
+                candidate=candidate,
+                source="rule",
+                reason="negation without active target",
+            )
+        )
+        return
+    await _retract(conn, fact_ids)
+    for fact_id in fact_ids:
+        result.actions.append(
+            ResolvedAction(
+                action="DELETE",
+                candidate=candidate,
+                fact_id=fact_id,
+                source="rule",
+                reason="negation",
+            )
+        )
+
+
+async def _apply_llm_decisions(
+    conn: AsyncConnection,
+    candidates: Sequence[FactCandidate],
+    decisions: Sequence[_LlmDecision],
+    result: ResolveResult,
+) -> None:
+    for candidate, decision in zip(candidates, decisions, strict=True):
+        if decision.action == "NOOP":
+            result.actions.append(
+                ResolvedAction(
+                    action="NOOP",
+                    candidate=candidate,
+                    source="llm",
+                    reason=decision.reason,
+                )
+            )
+            continue
+        if decision.action == "ADD":
+            # 即便 LLM 判 ADD，也强制走 cardinality 规则，避免 single 出现两条 active
+            await _apply_plain_rule(conn, candidate, result, source="llm")
+            continue
+        target_id = decision.target_id
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "SELECT id, subject, predicate, object FROM facts "
+                "WHERE id = %s AND status = 'active'",
+                (target_id,),
+            )
+            target = await cur.fetchone()
+        if target is None:
+            logger.warning(
+                "resolve LLM %s target_id=%s 不存在或非 active，降级 NOOP",
+                decision.action,
+                target_id,
+            )
+            result.actions.append(
+                ResolvedAction(
+                    action="NOOP",
+                    candidate=candidate,
+                    source="llm",
+                    reason=f"invalid target_id for {decision.action}",
+                )
+            )
+            continue
+        if decision.action == "DELETE":
+            await _retract(conn, [int(target[0])])
+            result.actions.append(
+                ResolvedAction(
+                    action="DELETE",
+                    candidate=candidate,
+                    fact_id=int(target[0]),
+                    source="llm",
+                    reason=decision.reason,
+                )
+            )
+            continue
+
+        # UPDATE：旧条 superseded，新条 supersedes_id 指向旧条
+        retire_ids = [int(target[0])]
+        predicate = predicates.get_predicate(candidate.predicate)
+        if predicate is not None and predicate.cardinality == "single":
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "SELECT id FROM facts WHERE subject = %s AND predicate = %s "
+                    "AND status = 'active' AND id <> %s",
+                    (candidate.subject, candidate.predicate, target[0]),
+                )
+                retire_ids.extend(int(row[0]) for row in await cur.fetchall())
+        await _supersede(conn, retire_ids)
+        fact_id = await _insert_active(conn, candidate, int(target[0]))
+        result.actions.append(
+            ResolvedAction(
+                action="UPDATE",
+                candidate=candidate,
+                fact_id=fact_id,
+                superseded_id=int(target[0]),
+                source="llm",
+                reason=decision.reason,
+            )
+        )
+
+
+async def resolve(
+    candidates: list[FactCandidate], conn: AsyncConnection
+) -> ResolveResult:
+    """§5.4 冲突消解：规则优先，复杂表达按轮批量 LLM 裁决，软删除 + 版本链。
+
+    `resolve` 不提交外层事务：内部 `transaction(conn)` 在调用方已有事务时退化为
+    savepoint，因此 T3.9 可把 facts 写入与 `stage=done` 放进同一个 PostgreSQL 事务
+    （§5.6 第 1 条）。LLM 裁决失败抛 `ResolveError`，不静默跳过。
+    """
+    result = ResolveResult()
+    async with transaction(conn):
+        complex_candidates: list[FactCandidate] = []
+        for candidate in candidates:
+            validated = validate_candidate(candidate)
+            if validated is None:
+                continue
+            expression = classify_expression(validated.evidence_quote)
+            if expression == "complex":
+                complex_candidates.append(validated)
+            elif expression == "negation":
+                await _apply_negation_delete(conn, validated, result)
+            else:
+                await _apply_plain_rule(conn, validated, result)
+        if complex_candidates:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "SELECT id, subject, predicate, object FROM facts "
+                    "WHERE status = 'active' ORDER BY id"
+                )
+                active_rows = list(await cur.fetchall())
+            decisions = await _arbitrate_batch(complex_candidates, active_rows)
+            await _apply_llm_decisions(conn, complex_candidates, decisions, result)
+    for action in result.actions:
+        logger.info(
+            "resolve action=%s source=%s fact_id=%s superseded_id=%s reason=%s",
+            action.action,
+            action.source,
+            action.fact_id,
+            action.superseded_id,
+            action.reason,
+        )
+    return result
