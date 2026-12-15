@@ -135,6 +135,13 @@ class Settings(BaseSettings):
             raise ValueError("短期记忆相关配置必须 >= 1")
         return value
 
+    @field_validator("reflection_every_turns")
+    @classmethod
+    def _reflection_every_positive(cls, value: int) -> int:
+        if value < 1:
+            raise ValueError("REFLECTION_EVERY_TURNS 必须 >= 1")
+        return value
+
 
 def get_settings() -> Settings:
     """构造并返回配置对象。"""

@@ -38,7 +38,7 @@ from app.db import (
 )
 from app.embedding import embed_texts
 from app.event_loop import use_selector_event_loop
-from app.memory import episodic, profile, short_term
+from app.memory import episodic, profile, reflection, short_term
 from app.predicates import render_fact
 from app.text_norm import build_text_raw
 
@@ -3157,6 +3157,496 @@ async def probe_short_term() -> int:
     return 0
 
 
+async def probe_reflection() -> int:
+    failures: list[str] = []
+    records: list[str] = []
+    session_ids: list[int] = []
+    fact_ids: set[int] = set()
+    prefix = "探针rf-"
+    prefix_pattern = f"{prefix}%"
+    probe_titles = (
+        "reflection probe",
+        "reflection stale probe",
+        "reflection rollback probe",
+        "reflection facts probe",
+    )
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record.getMessage())
+
+    handler = _Capture(level=logging.INFO)
+    reflection_logger = logging.getLogger("app.memory.reflection")
+    previous_level = reflection_logger.level
+    reflection_logger.setLevel(logging.INFO)
+    reflection_logger.addHandler(handler)
+
+    class _FakeMessage:
+        def __init__(self, content: str) -> None:
+            self.content = content
+
+    class _FakeChoice:
+        def __init__(self, content: str, finish_reason: str = "stop") -> None:
+            self.message = _FakeMessage(content)
+            self.finish_reason = finish_reason
+
+    class _FakeResponse:
+        def __init__(
+            self,
+            content: str,
+            finish_reason: str = "stop",
+            completion_tokens: int = 80,
+        ) -> None:
+            self.choices = [_FakeChoice(content, finish_reason)]
+            self.usage = SimpleNamespace(
+                completion_tokens_details=None,
+                completion_tokens=completion_tokens,
+            )
+
+    class _ScriptedCompletions:
+        def __init__(self, responses: list[Any]) -> None:
+            self.responses = list(responses)
+            self.calls = 0
+            self.kwargs: list[dict] = []
+
+        async def create(self, **kwargs: Any) -> Any:
+            self.kwargs.append(kwargs)
+            index = min(self.calls, len(self.responses) - 1)
+            self.calls += 1
+            item = self.responses[index]
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+    class _FakeChat:
+        def __init__(self, responses: list[Any]) -> None:
+            self.completions = _ScriptedCompletions(responses)
+
+    class _FakeClient:
+        def __init__(self, responses: list[Any]) -> None:
+            self.chat = _FakeChat(responses)
+
+    async def scripted(session_id: int, responses: list[Any]):
+        fake = _FakeClient(responses)
+        original = reflection.make_deepseek_client
+        reflection.make_deepseek_client = lambda cfg: fake
+        try:
+            result = await reflection.maybe_reflect(session_id)
+        finally:
+            reflection.make_deepseek_client = original
+        return fake, result
+
+    def payload(tag: str) -> str:
+        return json.dumps({"content": f"模拟画像{tag}"}, ensure_ascii=False)
+
+    def user_text(index: int) -> str:
+        return f"RF_USER_{index} 记录讨论{index}"
+
+    def assistant_text(index: int) -> str:
+        return f"RF_ASSISTANT_{index} 已回应{index}"
+
+    async def add_turns(session_id: int, start: int, count: int) -> None:
+        async with connection() as conn, conn.cursor() as cur:
+            for index in range(start, start + count):
+                await cur.execute(
+                    "INSERT INTO turns (session_id, turn_index) "
+                    "VALUES (%s, %s) RETURNING id",
+                    (session_id, index),
+                )
+                tid = (await cur.fetchone())[0]
+                await cur.execute(
+                    "INSERT INTO messages (turn_id, role, content) "
+                    "VALUES (%s, 'user', %s), (%s, 'assistant', %s)",
+                    (tid, user_text(index), tid, assistant_text(index)),
+                )
+
+    async def create_session(title: str, turns: int) -> int:
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "INSERT INTO sessions (title) VALUES (%s) RETURNING id",
+                (title,),
+            )
+            sid = int((await cur.fetchone())[0])
+        session_ids.append(sid)
+        await add_turns(sid, 1, turns)
+        return sid
+
+    async def reflection_rows(session_id: int) -> list[tuple]:
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT version, range_start, range_end, content, stale "
+                "FROM reflections WHERE session_id = %s ORDER BY version",
+                (session_id,),
+            )
+            return list(await cur.fetchall())
+
+    try:
+        print("=== 清理上次残留的 reflection 探针数据 ===")
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT id FROM facts WHERE object LIKE %s", (prefix_pattern,)
+            )
+            old_fact_ids = [int(row[0]) for row in await cur.fetchall()]
+            await cur.execute(
+                "SELECT id FROM sessions WHERE title = ANY(%s)", (list(probe_titles),)
+            )
+            old_session_ids = [int(row[0]) for row in await cur.fetchall()]
+            if old_fact_ids:
+                await cur.execute(
+                    "UPDATE facts SET supersedes_id = NULL "
+                    "WHERE id = ANY(%s) OR supersedes_id = ANY(%s)",
+                    (old_fact_ids, old_fact_ids),
+                )
+                await cur.execute(
+                    "DELETE FROM facts WHERE id = ANY(%s)", (old_fact_ids,)
+                )
+            if old_session_ids:
+                await cur.execute(
+                    "DELETE FROM sessions WHERE id = ANY(%s)", (old_session_ids,)
+                )
+        print(
+            f"  上次残留：facts={len(old_fact_ids)} sessions={len(old_session_ids)} 已清理"
+        )
+
+        print("\n=== 准备 active / retracted 档案事实 ===")
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "INSERT INTO sessions (title) VALUES (%s) RETURNING id",
+                ("reflection facts probe",),
+            )
+            facts_session = int((await cur.fetchone())[0])
+        session_ids.append(facts_session)
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "INSERT INTO turns (session_id, turn_index, created_at) "
+                "VALUES (%s, 1, TIMESTAMPTZ '2026-12-15 10:00:00+00') RETURNING id",
+                (facts_session,),
+            )
+            facts_turn_id = int((await cur.fetchone())[0])
+        active_obj = f"{prefix}香蕉"
+        retracted_obj = f"{prefix}苹果"
+        async with connection() as conn:
+            active_res = await profile.resolve(
+                [
+                    profile.FactCandidate(
+                        "user", "likes", active_obj, facts_turn_id, "我喜欢探针香蕉"
+                    )
+                ],
+                conn,
+            )
+            seed_res = await profile.resolve(
+                [
+                    profile.FactCandidate(
+                        "user", "likes", retracted_obj, facts_turn_id, "我喜欢探针苹果"
+                    )
+                ],
+                conn,
+            )
+            retract_res = await profile.resolve(
+                [
+                    profile.FactCandidate(
+                        "user",
+                        "likes",
+                        retracted_obj,
+                        facts_turn_id,
+                        "我不吃探针苹果了",
+                    )
+                ],
+                conn,
+            )
+        fact_ids.update(active_res.added_ids)
+        fact_ids.update(seed_res.added_ids)
+        fact_ids.update(retract_res.deleted_ids)
+        active_fact = render_fact("user", "likes", active_obj)
+        retracted_fact = render_fact("user", "likes", retracted_obj)
+        print(f"  active fact={active_fact!r}；retracted fact={retracted_fact!r}")
+        if not (active_res.added_ids and retract_res.deleted_ids):
+            failures.append("准备 active / retracted 档案事实失败")
+
+        print("\n=== 第 10 轮触发真实反思画像 ===")
+        session_id = await create_session("reflection probe", 9)
+        fake, early = await scripted(session_id, [TimeoutError("不应调用")])
+        print(f"  9 轮：result={early} 调用次数={fake.chat.completions.calls}")
+        if early is not None or fake.chat.completions.calls != 0:
+            failures.append("未到第 10 轮不应触发反思")
+
+        await add_turns(session_id, 10, 1)
+        records.clear()
+        live = await reflection.maybe_reflect(session_id)
+        live_content = live.content if live is not None else ""
+        print(
+            f"  10 轮真实反思：version={live.version if live else None} "
+            f"range={live.range_start if live else None}-{live.range_end if live else None} "
+            f"content={live.content if live else None!r}"
+        )
+        attempt_logs = [msg for msg in records if "reflection attempt=" in msg]
+        print(
+            f"  真实调用日志：finish_reason=stop={any('finish_reason=stop' in m for m in attempt_logs)} "
+            f"reasoning_tokens 缺省/0="
+            f"{any('reasoning_tokens=None' in m or 'reasoning_tokens=0' in m for m in attempt_logs)}"
+        )
+        if (
+            live is None
+            or live.version != 1
+            or (live.range_start, live.range_end) != (1, 10)
+            or not live.content
+        ):
+            failures.append("第 10 轮未生成合法反思画像或 range/version 不符")
+        if not any("finish_reason=stop" in msg for msg in attempt_logs):
+            failures.append("真实反思日志里没有 finish_reason=stop")
+        if not any(
+            "reasoning_tokens=None" in msg or "reasoning_tokens=0" in msg
+            for msg in attempt_logs
+        ):
+            failures.append("真实反思 reasoning_tokens 不是缺省或 0（漏关思考）")
+        if live is not None and "探针rf-苹果" in live.content:
+            failures.append("真实画像重述了已 retracted 的事实")
+        rows = await reflection_rows(session_id)
+        if len(rows) != 1 or rows[0][:3] != (1, 1, 10) or rows[0][4]:
+            failures.append("reflections 首行 version/range/stale 不符")
+
+        print("\n=== 相同轮数重复调用不重算 ===")
+        fake, again = await scripted(session_id, [TimeoutError("不应调用")])
+        print(f"  再调用 result={again} 调用次数={fake.chat.completions.calls}")
+        if again is not None or fake.chat.completions.calls != 0:
+            failures.append("相同轮数重复调用又生成了反思")
+
+        print("\n=== 增量更新：上一版画像 + 最近 10 轮 + active 快照 ===")
+        await add_turns(session_id, 11, 9)
+        fake, not_due = await scripted(session_id, [TimeoutError("不应调用")])
+        print(f"  19 轮：result={not_due} 调用次数={fake.chat.completions.calls}")
+        if not_due is not None or fake.chat.completions.calls != 0:
+            failures.append("非 10 的倍数轮次不应触发反思")
+
+        await add_turns(session_id, 20, 1)
+        records.clear()
+        fake_v2, v2 = await scripted(session_id, [_FakeResponse(payload("v2"))])
+        prompt_v2 = fake_v2.chat.completions.kwargs[0]["messages"][0]["content"]
+        prompt_ok_v2 = (
+            bool(live_content)
+            and live_content in prompt_v2
+            and user_text(11) in prompt_v2
+            and assistant_text(20) in prompt_v2
+            and user_text(10) not in prompt_v2
+            and active_fact in prompt_v2
+            and retracted_obj not in prompt_v2
+        )
+        print(
+            f"  20 轮模拟反思 v2：version={v2.version if v2 else None} "
+            f"range={v2.range_start if v2 else None}-{v2.range_end if v2 else None} "
+            f"含上一版画像={bool(live_content) and live_content in prompt_v2} "
+            f"含最近原文={user_text(11) in prompt_v2 and assistant_text(20) in prompt_v2} "
+            f"不含窗口外第10轮={user_text(10) not in prompt_v2} "
+            f"含 active 快照={active_fact in prompt_v2} "
+            f"不含 retracted 事实={retracted_obj not in prompt_v2}"
+        )
+        if (
+            v2 is None
+            or v2.version != 2
+            or (v2.range_start, v2.range_end) != (1, 20)
+            or not prompt_ok_v2
+        ):
+            failures.append("第 20 轮反思 version/range 或 prompt 输入不符")
+        kwargs_v2 = fake_v2.chat.completions.kwargs[0]
+        param_checks = {
+            "temperature=0": kwargs_v2.get("temperature") == 0,
+            "max_tokens 显式设": isinstance(kwargs_v2.get("max_tokens"), int),
+            "response_format=json_object": kwargs_v2.get("response_format")
+            == {"type": "json_object"},
+            "思考关闭": kwargs_v2.get("extra_body")
+            == {"thinking": {"type": "disabled"}},
+            "prompt 含 json 与禁止重述": "json" in prompt_v2
+            and "禁止重述档案 facts" in prompt_v2,
+        }
+        for label, ok in param_checks.items():
+            print(f"  {label} -> {ok}")
+        if not all(param_checks.values()):
+            failures.append("反思调用参数不符合 §6.2 要求")
+        if not any("full_recompute=False" in msg for msg in records):
+            failures.append("日志里缺少 full_recompute=False")
+
+        for start_turn, tag, end_turn in (
+            (21, "v3", 30),
+            (31, "v4", 40),
+        ):
+            await add_turns(session_id, start_turn, 10)
+            _, result = await scripted(session_id, [_FakeResponse(payload(tag))])
+            if (
+                result is None
+                or result.version != end_turn // 10
+                or (result.range_start, result.range_end) != (1, end_turn)
+            ):
+                failures.append(f"{tag} 反思 version/range 不符")
+
+        print("\n=== 第 5 次反思从原文全量重算 ===")
+        await add_turns(session_id, 41, 10)
+        records.clear()
+        fake_v5, v5 = await scripted(session_id, [_FakeResponse(payload("v5"))])
+        prompt_v5 = fake_v5.chat.completions.kwargs[0]["messages"][0]["content"]
+        full_ok = (
+            user_text(1) in prompt_v5
+            and assistant_text(50) in prompt_v5
+            and "模拟画像v4" not in prompt_v5
+        )
+        print(
+            f"  第 5 次：version={v5.version if v5 else None} "
+            f"range={v5.range_start if v5 else None}-{v5.range_end if v5 else None} "
+            f"全量重算日志={any('full_recompute=True' in m for m in records)} "
+            f"含第1轮原文={user_text(1) in prompt_v5} "
+            f"不含上一版={('模拟画像v4' not in prompt_v5)}"
+        )
+        if (
+            v5 is None
+            or v5.version != 5
+            or (v5.range_start, v5.range_end) != (1, 50)
+            or not full_ok
+            or not any("full_recompute=True" in msg for msg in records)
+        ):
+            failures.append("第 5 次未按原文全量重算（版本/range/prompt 不符）")
+
+        rows = await reflection_rows(session_id)
+        actual_ranges = [tuple(row[:3]) for row in rows]
+        expected_versions = [
+            (1, 1, 10),
+            (2, 1, 20),
+            (3, 1, 30),
+            (4, 1, 40),
+            (5, 1, 50),
+        ]
+        latest_content = rows[-1][3] if rows else None
+        print(f"  reflections 历史行={actual_ranges} 最新版内容={latest_content!r}")
+        if (
+            actual_ranges != expected_versions
+            or any(row[4] for row in rows)
+            or latest_content != (v5.content if v5 is not None else None)
+        ):
+            failures.append("reflections 历史版本/最新版/range 不正确")
+
+        print("\n=== 上一版 stale → 强制原文全量重算 ===")
+        stale_session = await create_session("reflection stale probe", 20)
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "INSERT INTO reflections (session_id, version, range_start, "
+                "range_end, content, stale) "
+                "VALUES (%s, 1, 1, 10, '旧stale画像内容', true)",
+                (stale_session,),
+            )
+        records.clear()
+        fake_stale, stale_result = await scripted(
+            stale_session, [_FakeResponse(payload("sv2"))]
+        )
+        stale_prompt = fake_stale.chat.completions.kwargs[0]["messages"][0]["content"]
+        stale_ok = (
+            stale_result is not None
+            and stale_result.version == 2
+            and (stale_result.range_start, stale_result.range_end) == (1, 20)
+            and user_text(1) in stale_prompt
+            and assistant_text(20) in stale_prompt
+            and "旧stale画像内容" not in stale_prompt
+            and any("full_recompute=True" in msg for msg in records)
+        )
+        print(
+            f"  version={stale_result.version if stale_result else None} "
+            f"range={stale_result.range_start if stale_result else None}-"
+            f"{stale_result.range_end if stale_result else None} "
+            f"含第1轮原文={user_text(1) in stale_prompt} "
+            f"丢弃旧 stale 画像={'旧stale画像内容' not in stale_prompt}"
+        )
+        if not stale_ok:
+            failures.append("上一版 stale 时未强制原文全量重算")
+
+        print("\n=== 与调用方同事务（外层回滚时画像写入一并回滚）===")
+        rollback_session = await create_session("reflection rollback probe", 10)
+
+        class _Rollback(Exception):
+            pass
+
+        draft = None
+        fake_tx = None
+        try:
+            fake_tx = _FakeClient([_FakeResponse(payload("TX"))])
+            original_client = reflection.make_deepseek_client
+            reflection.make_deepseek_client = lambda cfg: fake_tx
+            try:
+                draft = await reflection.prepare_reflection(rollback_session)
+            finally:
+                reflection.make_deepseek_client = original_client
+            async with connection() as rb_conn:
+                try:
+                    async with transaction(rb_conn):
+                        if draft is not None:
+                            await reflection.persist_reflection(rb_conn, draft)
+                        raise _Rollback
+                except _Rollback:
+                    pass
+                tx_rows = await reflection_rows(rollback_session)
+        except Exception as exc:  # noqa: BLE001 - 记录真实失败
+            failures.append(f"同事务回滚检查异常：{type(exc).__name__}: {exc}")
+            tx_rows = []
+        print(
+            f"  事务外生成调用了 LLM={bool(fake_tx and fake_tx.chat.completions.calls == 1)}"
+            f" draft={draft is not None}；回滚后 reflections 残留={len(tx_rows)}"
+        )
+        if (
+            tx_rows
+            or draft is None
+            or not fake_tx
+            or fake_tx.chat.completions.calls != 1
+        ):
+            failures.append("persist_reflection(conn=...) 未遵守外层事务回滚")
+    finally:
+        reflection_logger.removeHandler(handler)
+        reflection_logger.setLevel(previous_level)
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT id FROM facts WHERE object LIKE %s", (prefix_pattern,)
+            )
+            cleanup_fact_ids = sorted(
+                fact_ids | {int(row[0]) for row in await cur.fetchall()}
+            )
+            if cleanup_fact_ids:
+                await cur.execute(
+                    "UPDATE facts SET supersedes_id = NULL "
+                    "WHERE id = ANY(%s) OR supersedes_id = ANY(%s)",
+                    (cleanup_fact_ids, cleanup_fact_ids),
+                )
+                await cur.execute(
+                    "DELETE FROM facts WHERE id = ANY(%s)", (cleanup_fact_ids,)
+                )
+            if session_ids:
+                await cur.execute(
+                    "DELETE FROM sessions WHERE id = ANY(%s)", (session_ids,)
+                )
+            await cur.execute(
+                "SELECT count(*) FROM facts WHERE object LIKE %s", (prefix_pattern,)
+            )
+            fact_residue = (await cur.fetchone())[0]
+            if session_ids:
+                await cur.execute(
+                    "SELECT count(*) FROM reflections WHERE session_id = ANY(%s)",
+                    (session_ids,),
+                )
+                reflection_residue = (await cur.fetchone())[0]
+            else:
+                reflection_residue = 0
+        print(
+            f"\n  cleanup：facts 残留 {fact_residue} 行、reflections 残留 "
+            f"{reflection_residue} 行，sessions 已删除"
+        )
+        if fact_residue or reflection_residue:
+            failures.append(
+                f"探针清理不完整：facts={fact_residue} reflections={reflection_residue}"
+            )
+
+    print("\n=== 断言结果 ===")
+    if failures:
+        for failure in failures:
+            print(f"  FAIL {failure}")
+        return 1
+    print("  全部通过")
+    return 0
+
+
 PROBES = {
     "deepseek": probe_deepseek,
     "embedding": probe_embedding,
@@ -3171,6 +3661,7 @@ PROBES = {
     "resolve": probe_resolve,
     "fact_index": probe_fact_index,
     "short_term": probe_short_term,
+    "reflection": probe_reflection,
 }
 
 
