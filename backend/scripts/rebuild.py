@@ -22,10 +22,16 @@ from dataclasses import asdict, dataclass
 
 from app.clients import make_milvus_client
 from app.config import Settings, get_settings
-from app.db import close_pool, connection, transaction
+from app.db import (
+    acquire_worker_lock,
+    close_pool,
+    connection,
+    release_worker_lock,
+    transaction,
+)
 from app.embedding import embed_texts
 from app.event_loop import use_selector_event_loop
-from app.memory import pipeline, profile, reflection, short_term
+from app.memory import jobs, pipeline, profile, reflection, short_term
 from app.text_norm import build_text_raw
 
 logger = logging.getLogger(__name__)
@@ -44,19 +50,23 @@ class RebuildReport:
     stale_cleared: int = 0
 
 
-async def _clear_stale() -> int:
-    async with connection() as conn, transaction(conn), conn.cursor() as cur:
+async def _count_stale_for_sessions(session_ids: list[int]) -> int:
+    if not session_ids:
+        return 0
+    async with connection() as conn, conn.cursor() as cur:
         await cur.execute(
-            "UPDATE summaries SET stale = false, stale_reason = NULL "
-            "WHERE stale = true RETURNING id"
+            "SELECT count(*) FROM summaries WHERE session_id = ANY(%s) "
+            "AND stale = true",
+            (session_ids,),
         )
-        summary_rows = list(await cur.fetchall())
+        summaries = int((await cur.fetchone())[0])
         await cur.execute(
-            "UPDATE reflections SET stale = false, stale_reason = NULL "
-            "WHERE stale = true RETURNING id"
+            "SELECT count(*) FROM reflections WHERE session_id = ANY(%s) "
+            "AND stale = true",
+            (session_ids,),
         )
-        reflection_rows = list(await cur.fetchall())
-    return len(summary_rows) + len(reflection_rows)
+        reflections = int((await cur.fetchone())[0])
+    return summaries + reflections
 
 
 async def _rebuild_chunks(
@@ -162,35 +172,7 @@ async def _rebuild_fact_index(cfg: Settings, client) -> tuple[int, int]:
     return len(active_ids), indexed
 
 
-async def _rebuild_facts_from_turns(from_turn: int | None) -> int:
-    params: tuple = ()
-    where = ""
-    if from_turn is not None:
-        where = "WHERE id >= %s"
-        params = (from_turn,)
-    async with connection() as conn, conn.cursor() as cur:
-        await cur.execute(f"SELECT id FROM turns {where} ORDER BY id", params)
-        turn_ids = [int(row[0]) for row in await cur.fetchall()]
-    processed = 0
-    for turn_id in turn_ids:
-        async with connection() as conn, conn.cursor() as cur:
-            await cur.execute(
-                "SELECT role, content FROM messages WHERE turn_id = %s ORDER BY id",
-                (turn_id,),
-            )
-            messages = tuple((r[0], r[1]) for r in await cur.fetchall())
-        text = pipeline._turn_text_for_extract(messages)
-        if not text:
-            continue
-        candidates = await profile.extract_facts(text, turn_id, raise_on_failure=True)
-        prepared = await profile.prepare_resolve(candidates)
-        async with connection() as conn, transaction(conn):
-            await profile.apply_resolve(conn, prepared)
-        processed += 1
-    return processed
-
-
-async def _rebuild_summaries(from_turn: int | None) -> tuple[int, int, int]:
+async def _rebuild_summaries(from_turn: int | None) -> tuple[int, int, int, int]:
     params: tuple = ()
     where = ""
     if from_turn is not None:
@@ -202,6 +184,7 @@ async def _rebuild_summaries(from_turn: int | None) -> tuple[int, int, int]:
             params,
         )
         session_ids = [int(row[0]) for row in await cur.fetchall()]
+    stale_before = await _count_stale_for_sessions(session_ids)
     summaries = 0
     reflections = 0
     for session_id in session_ids:
@@ -246,35 +229,57 @@ async def _rebuild_summaries(from_turn: int | None) -> tuple[int, int, int]:
             result_r = await reflection.maybe_reflect(session_id)
             if result_r is not None:
                 reflections += 1
-    return len(session_ids), summaries, reflections
+    stale_after = await _count_stale_for_sessions(session_ids)
+    return (
+        len(session_ids),
+        summaries,
+        reflections,
+        stale_before - stale_after,
+    )
 
 
 async def rebuild(
     from_turn: int | None = None, only: str | None = None
 ) -> RebuildReport:
-    """重建派生视图；`only` ∈ {None, 'facts', 'summary', 'index'}。"""
+    """重建派生视图；`only` ∈ {None, 'facts', 'summary', 'index'}。
+
+    - `--only index`：重建 chunks + active facts 的 Milvus 索引，**不改 stale 标记**；
+    - `--only facts`：仅重灌 active facts 索引（不清 chunks、不重放 LLM 抽取）；
+    - `--only summary`：重算受影响会话的最新 summary/reflection（persist 清旧 stale）；
+    - 全量（only=None）：summary/reflection 重算 + chunks/facts 索引重建；
+    - 全程持有 worker advisory lock，避免与常驻 worker 并发写。
+    """
     if only not in (None, "facts", "summary", "index"):
         raise ValueError(f"未知 only：{only}")
     if from_turn is not None and from_turn < 1:
         raise ValueError("from_turn 必须 >= 1")
     cfg = get_settings()
-    client = make_milvus_client(cfg)
+    worker_conn = await acquire_worker_lock(jobs.WORKER_LOCK_KEY)
     sessions = turns = chunks = active_facts = summaries = reflections = 0
-    do_facts = only in (None, "facts")
+    stale_cleared = 0
     do_summary = only in (None, "summary")
     do_index = only in (None, "index")
-
-    if do_facts:
-        await _rebuild_facts_from_turns(from_turn)
-    if do_summary:
-        sessions, summaries, reflections = await _rebuild_summaries(from_turn)
-    if do_index:
-        turns, chunk_sessions, chunks = await _rebuild_chunks(cfg, client, from_turn)
-        active_facts, _ = await _rebuild_fact_index(cfg, client)
-        sessions = max(sessions, chunk_sessions)
-    elif do_facts:
-        active_facts, _ = await _rebuild_fact_index(cfg, client)
-    stale_cleared = await _clear_stale()
+    do_facts_index = only in (None, "facts", "index")
+    try:
+        if do_summary:
+            (
+                sessions,
+                summaries,
+                reflections,
+                stale_cleared,
+            ) = await _rebuild_summaries(from_turn)
+        if do_index:
+            client = make_milvus_client(cfg)
+            turns, chunk_sessions, chunks = await _rebuild_chunks(
+                cfg, client, from_turn
+            )
+            active_facts, _ = await _rebuild_fact_index(cfg, client)
+            sessions = max(sessions, chunk_sessions)
+        elif do_facts_index:
+            client = make_milvus_client(cfg)
+            active_facts, _ = await _rebuild_fact_index(cfg, client)
+    finally:
+        await release_worker_lock(worker_conn)
     return RebuildReport(
         from_turn=from_turn,
         only=only,
@@ -298,6 +303,7 @@ def main(argv: list[str] | None = None) -> int:
         help="只重建某一类派生视图",
     )
     args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO)
     use_selector_event_loop()
 
     async def _run() -> RebuildReport:
@@ -306,7 +312,11 @@ def main(argv: list[str] | None = None) -> int:
         finally:
             await close_pool()
 
-    report = asyncio.run(_run())
+    try:
+        report = asyncio.run(_run())
+    except (ValueError, RuntimeError) as exc:
+        print(f"rebuild failed: {exc}", file=sys.stderr)
+        return 1
     print(asdict(report))
     return 0
 
