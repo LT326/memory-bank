@@ -52,6 +52,9 @@ SSE_HEADERS = {
     "X-Accel-Buffering": "no",
 }
 
+# T4.5 `/api/debug/last-turn` 的快照接缝；T4.5 会替换为完整快照存取
+_last_prompt_result: prompt.PromptResult | None = None
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -279,7 +282,12 @@ async def _chat_event_stream(
     )
 
     try:
-        messages = await prompt.build_messages(session_id, turn_id, payload.message)
+        global _last_prompt_result
+        prompt_result = await prompt.build_prompt(
+            session_id, turn_id, payload.message, recalls=recalls
+        )
+        _last_prompt_result = prompt_result
+        messages = prompt_result.messages
     except Exception as exc:  # noqa: BLE001
         logger.warning("chat prompt 组装失败 turn=%s: %s", turn_id, type(exc).__name__)
         yield _sse(

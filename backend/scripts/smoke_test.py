@@ -20,7 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time as time_module
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -32,7 +32,7 @@ from psycopg.errors import CheckViolation, UniqueViolation
 from psycopg.pq import TransactionStatus
 from psycopg_pool import AsyncConnectionPool
 
-from app import predicates
+from app import predicates, prompt
 from app.clients import make_dashscope_client, make_deepseek_client, make_milvus_client
 from app.config import get_settings
 from app.db import (
@@ -5118,6 +5118,275 @@ async def probe_chat() -> int:
     return 0
 
 
+async def probe_prompt() -> int:
+    """T4.2：七段组装、pinned/priority 排序与封顶、stale 标注、V35 去重、latest_reminder。"""
+    cfg = get_settings()
+    failures: list[str] = []
+    title = "prompt probe"
+
+    def check(condition: bool, message: str) -> None:
+        if condition:
+            print(f"  OK   {message}")
+        else:
+            failures.append(message)
+            print(f"  FAIL {message}")
+
+    async def find_probe_sessions() -> list[int]:
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute("SELECT id FROM sessions WHERE title = %s", (title,))
+            return [int(row[0]) for row in await cur.fetchall()]
+
+    old_ids = await find_probe_sessions()
+    old_residue = await _chat_probe_cleanup(cfg, old_ids)
+    print(f"=== 清理上次残留的 prompt 探针数据 ===\n  残留：{old_residue}")
+
+    session_id = 0
+    try:
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "INSERT INTO sessions (title) VALUES (%s) RETURNING id", (title,)
+            )
+            session_id = int((await cur.fetchone())[0])
+            turn_ids: dict[int, int] = {}
+            for index in range(1, 12):
+                await cur.execute(
+                    "INSERT INTO turns (session_id, turn_index) VALUES (%s, %s) "
+                    "RETURNING id",
+                    (session_id, index),
+                )
+                tid = int((await cur.fetchone())[0])
+                turn_ids[index] = tid
+                await cur.execute(
+                    "INSERT INTO messages (turn_id, role, content) "
+                    "VALUES (%s, 'user', %s), (%s, 'assistant', %s)",
+                    (
+                        tid,
+                        f"第{index}轮用户",
+                        tid,
+                        f"第{index}轮助手",
+                    ),
+                )
+            await cur.execute(
+                "INSERT INTO turns (session_id, turn_index) VALUES (%s, 12) "
+                "RETURNING id",
+                (session_id,),
+            )
+            current_turn_id = int((await cur.fetchone())[0])
+            turn_ids[12] = current_turn_id
+            current_message = "我昨天说的那个电影好看吗"
+            await cur.execute(
+                "INSERT INTO messages (turn_id, role, content) VALUES (%s, 'user', %s)",
+                (current_turn_id, current_message),
+            )
+
+            evidence_turn = turn_ids[1]
+            base = datetime(2026, 1, 1, tzinfo=UTC)
+            fact_rows: list[tuple] = [
+                ("name", "小明", base, 0),
+                ("allergy", "猫毛", base, 0),
+                ("occupation", "工程师", base, 0),
+                ("city", "武汉", base, 0),
+            ]
+            for index in range(1, 81):
+                fact_rows.append(
+                    (
+                        "likes",
+                        f"探针pr-爱好{index:03d}",
+                        base + timedelta(minutes=index),
+                        1 if index % 10 == 0 else 0,
+                    )
+                )
+            for predicate, obj, confirmed, recall_count in fact_rows:
+                await cur.execute(
+                    "INSERT INTO facts (subject, predicate, object, status, "
+                    "evidence_turn_id, evidence_quote, last_confirmed_at, "
+                    "recall_count) VALUES ('user', %s, %s, 'active', %s, %s, %s, %s)",
+                    (predicate, obj, evidence_turn, obj, confirmed, recall_count),
+                )
+            await cur.execute(
+                "INSERT INTO summaries (session_id, version, range_start, "
+                "range_end, topic, open_items, tone, stale) "
+                "VALUES (%s, 1, 1, 5, '旧话题', '未决事', '平稳', true)",
+                (session_id,),
+            )
+            await cur.execute(
+                "INSERT INTO reflections (session_id, version, range_start, "
+                "range_end, content, stale) "
+                "VALUES (%s, 1, 1, 10, '旧画像正文', true)",
+                (session_id,),
+            )
+
+        now = datetime(2026, 12, 9, 10, 0, tzinfo=timezone(timedelta(hours=8)))
+        recalls = [
+            episodic.Recall(
+                pk=910001,
+                kind="chunk",
+                text="窗口内片段",
+                session_id=session_id,
+                turn_id=turn_ids[8],
+                created_at=0,
+            ),
+            episodic.Recall(
+                pk=910002,
+                kind="chunk",
+                text="旧轮片段",
+                session_id=session_id,
+                turn_id=turn_ids[1],
+                created_at=0,
+                annotation=episodic.CHUNK_ANNOTATION,
+            ),
+            episodic.Recall(
+                pk=910003,
+                kind="chunk",
+                text="旧轮片段",
+                session_id=session_id,
+                turn_id=turn_ids[2],
+                created_at=0,
+            ),
+            episodic.Recall(
+                pk=910004,
+                kind="fact",
+                text="用户 喜欢 香蕉",
+                session_id=session_id,
+                turn_id=turn_ids[1],
+                created_at=0,
+            ),
+        ]
+        result = await prompt.build_prompt(
+            session_id,
+            current_turn_id,
+            current_message,
+            recalls=recalls,
+            persona_text="测试人设：你叫小忆。",
+            now=now,
+        )
+        system = result.messages[0]["content"]
+        print(f"\n  sections keys: {list(result.sections)}")
+        print(f"  latest_reminder: {result.date_reminder}")
+        print(f"  dropped_recall_pks: {result.dropped_recall_pks}")
+        print(f"  system chars: {len(system)}, messages: {len(result.messages)}")
+
+        print("\n=== 分段与顺序 ===")
+        check(system.startswith("测试人设：你叫小忆。"), "system 以人设开头")
+        headers = [
+            "【常驻档案】",
+            "【其余档案】",
+            "【反思画像】",
+            "【滚动摘要】",
+            "【召回片段】",
+            prompt.CONFLICT_PRIORITY_TEXT,
+        ]
+        positions = [system.find(header) for header in headers]
+        check(all(pos >= 0 for pos in positions), "七段标题与冲突优先级齐全")
+        check(positions == sorted(positions), "分段顺序正确")
+        check("档案 > 检索原文 > 摘要" in system, "冲突优先级原句存在")
+        check(
+            jobs.STALE_ANNOTATION in result.sections["reflection"]
+            and jobs.STALE_ANNOTATION in result.sections["summary"],
+            "stale reflection/summary 各带统一标注",
+        )
+
+        print("\n=== 档案排序与封顶 ===")
+        pinned_section = result.sections["pinned_profile"]
+        profile_section = result.sections["profile"]
+        check(
+            "用户 姓名 小明" in pinned_section and "用户 过敏 猫毛" in pinned_section,
+            "pinned 事实进入常驻档案（中文渲染）",
+        )
+        check("用户 姓名 小明" not in profile_section, "pinned 事实不重复进其余档案")
+        profile_lines = [
+            line for line in profile_section.splitlines() if line.startswith("- ")
+        ]
+        pinned_lines = [
+            line for line in pinned_section.splitlines() if line.startswith("- ")
+        ]
+        print(
+            f"  pinned={len(pinned_lines)} profile={len(profile_lines)} "
+            f"total={len(pinned_lines) + len(profile_lines)}"
+        )
+        check(
+            len(pinned_lines) + len(profile_lines) == 80,
+            "pinned + 其余合计封顶 80",
+        )
+        check(
+            "探针pr-爱好001" not in system and "探针pr-爱好004" not in system,
+            "低优先级尾巴（最旧四条）被截断",
+        )
+        check(
+            "探针pr-爱好005" in profile_section and "探针pr-爱好080" in profile_section,
+            "应保留的事实仍在",
+        )
+        check(
+            profile_section.index("工程师") < profile_section.index("探针pr-爱好080"),
+            "priority 高（职业 3）在喜欢（2）之前",
+        )
+        check(
+            profile_section.index("探针pr-爱好080")
+            < profile_section.index("探针pr-爱好005"),
+            "同档 last_confirmed_at 新在前",
+        )
+
+        print("\n=== V35 去重与标注 ===")
+        check(
+            result.dropped_recall_pks == [910001, 910003],
+            "窗口内 chunk 与重复文本被丢弃且记录 pk",
+        )
+        recalls_section = result.sections["recalls"]
+        check("窗口内片段" not in recalls_section, "窗口内 chunk 不进入召回段")
+        check(
+            "旧轮片段" in recalls_section
+            and episodic.CHUNK_ANNOTATION in recalls_section,
+            "旧轮 chunk 保留且带否认标注",
+        )
+        check(
+            recalls_section.count("旧轮片段") == 1,
+            "重复文本只保留一条",
+        )
+        check("用户 喜欢 香蕉" in recalls_section, "fact-kind 召回保留")
+
+        print("\n=== 消息顺序与 latest_reminder ===")
+        roles = [message["role"] for message in result.messages]
+        check(result.messages[0]["role"] == "system", "首条为 system")
+        check(roles.count("latest_reminder") == 1, "全 prompt 只有一条 latest_reminder")
+        check(
+            result.messages[-2]
+            == {
+                "role": "latest_reminder",
+                "content": "2026-12-09,星期三,武汉,Web,中文",
+            },
+            "latest_reminder 格式正确且紧挨本轮 user",
+        )
+        check(
+            result.messages[-1] == {"role": "user", "content": current_message},
+            "末条为本轮 user 消息",
+        )
+        history = result.messages[1:-2]
+        check(
+            len(history) == 14
+            and history[0]["content"] == "第5轮用户"
+            and history[-1]["content"] == "第11轮助手",
+            "历史为窗口内本轮之前的 7 轮（14 条）且排除当前轮",
+        )
+        check(
+            all(message["content"] != current_message for message in history),
+            "当前轮 user 消息不重复出现在历史",
+        )
+    finally:
+        if session_id:
+            residue = await _chat_probe_cleanup(cfg, [session_id])
+            print(f"\n  cleanup：{residue}")
+            if any(residue.values()):
+                failures.append(f"prompt 探针清理不完整: {residue}")
+
+    print("\n=== 断言结果 ===")
+    if failures:
+        for failure in failures:
+            print(f"  FAIL {failure}")
+        return 1
+    print("  全部通过")
+    return 0
+
+
 PROBES = {
     "deepseek": probe_deepseek,
     "embedding": probe_embedding,
@@ -5136,6 +5405,7 @@ PROBES = {
     "pipeline": probe_pipeline,
     "stale": probe_stale,
     "chat": probe_chat,
+    "prompt": probe_prompt,
 }
 
 
