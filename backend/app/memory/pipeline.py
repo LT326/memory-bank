@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextlib import suppress
 from dataclasses import dataclass
 
 from psycopg import AsyncConnection
@@ -136,8 +137,16 @@ async def _stage_embed(job: jobs.Job, conn: AsyncConnection) -> None:
     cfg = get_settings()
     vectors = await embed_texts(chunks) if chunks else []
     client = make_milvus_client(cfg)
-    if removed_ids:
-        client.delete(cfg.milvus_collection, ids=removed_ids)
+    existing_rows = client.query(
+        collection_name=cfg.milvus_collection,
+        filter=f"kind == 'chunk' and turn_id == {job.turn_id}",
+        output_fields=["pk"],
+        consistency_level="Strong",
+    )
+    existing_ids = {int(row["pk"]) for row in existing_rows}
+    obsolete_ids = sorted((existing_ids | set(removed_ids)) - set(chunk_ids))
+    if obsolete_ids:
+        client.delete(cfg.milvus_collection, ids=obsolete_ids)
     if chunks:
         rows = [
             {
@@ -158,11 +167,12 @@ async def _stage_embed(job: jobs.Job, conn: AsyncConnection) -> None:
     async with transaction(conn):
         await jobs.mark_done(conn, job.id)
     logger.info(
-        "stage embed job=%s turn=%s chunks=%d removed=%d",
+        "stage embed job=%s turn=%s chunks=%d removed=%d obsolete=%d",
         job.id,
         job.turn_id,
         len(chunks),
         len(removed_ids),
+        len(obsolete_ids),
     )
 
 
@@ -171,7 +181,7 @@ async def _stage_extract(job: jobs.Job, conn: AsyncConnection) -> None:
         raise ValueError("turn extract 任务缺 turn_id")
     turn = await _load_turn_data(conn, job.turn_id)
     text = _turn_text_for_extract(turn.messages)
-    candidates = await profile.extract_facts(text, job.turn_id)
+    candidates = await profile.extract_facts(text, job.turn_id, raise_on_failure=True)
     _candidate_cache[job.turn_id] = candidates
     async with transaction(conn):
         await jobs.mark_done(conn, job.id)
@@ -186,15 +196,19 @@ async def _stage_extract(job: jobs.Job, conn: AsyncConnection) -> None:
 async def _stage_resolve(job: jobs.Job, conn: AsyncConnection) -> None:
     if job.turn_id is None:
         raise ValueError("turn resolve 任务缺 turn_id")
-    candidates = _candidate_cache.pop(job.turn_id, None)
+    candidates = _candidate_cache.get(job.turn_id)
     if candidates is None:
         turn = await _load_turn_data(conn, job.turn_id)
         candidates = await profile.extract_facts(
-            _turn_text_for_extract(turn.messages), job.turn_id
+            _turn_text_for_extract(turn.messages),
+            job.turn_id,
+            raise_on_failure=True,
         )
+    prepared = await profile.prepare_resolve(candidates)
     async with transaction(conn):
-        result = await profile.resolve(candidates, conn)
+        result = await profile.apply_resolve(conn, prepared)
         await jobs.mark_done(conn, job.id)
+    _candidate_cache.pop(job.turn_id, None)
     _changed_facts_cache[job.turn_id] = result.changed_fact_ids
     logger.info(
         "stage resolve job=%s turn=%s actions=%d changed_facts=%d",
@@ -208,7 +222,7 @@ async def _stage_resolve(job: jobs.Job, conn: AsyncConnection) -> None:
 async def _stage_fact_index(job: jobs.Job, conn: AsyncConnection) -> None:
     if job.turn_id is None:
         raise ValueError("turn fact_index 任务缺 turn_id")
-    fact_ids = _changed_facts_cache.pop(job.turn_id, None)
+    fact_ids = _changed_facts_cache.get(job.turn_id)
     if fact_ids is None:
         async with conn.cursor() as cur:
             await cur.execute("SELECT id FROM facts ORDER BY id")
@@ -221,6 +235,7 @@ async def _stage_fact_index(job: jobs.Job, conn: AsyncConnection) -> None:
     indexed = await profile.index_facts(fact_ids)
     async with transaction(conn):
         await jobs.mark_done(conn, job.id)
+    _changed_facts_cache.pop(job.turn_id, None)
     logger.info(
         "stage fact_index job=%s turn=%s indexed=%d",
         job.id,
@@ -243,7 +258,7 @@ async def _run_turn_stage(job: jobs.Job, conn: AsyncConnection) -> None:
 
 
 async def _run_summarize_job(job: jobs.Job, conn: AsyncConnection) -> None:
-    draft = await short_term.prepare_summary(job.session_id)
+    draft = await short_term.prepare_summary(job.session_id, range_end=job.range_end)
     if draft is None:
         async with transaction(conn):
             await jobs.mark_done(conn, job.id)
@@ -263,7 +278,6 @@ async def _run_summarize_job(job: jobs.Job, conn: AsyncConnection) -> None:
 async def _run_reflect_job(job: jobs.Job, conn: AsyncConnection) -> None:
     draft = await reflection.prepare_reflection(
         job.session_id,
-        force=True,
         range_end=job.range_end,
     )
     if draft is None:
@@ -282,8 +296,32 @@ async def _run_reflect_job(job: jobs.Job, conn: AsyncConnection) -> None:
     )
 
 
+def _safe_error(exc: Exception) -> str:
+    """只保留异常类型与首行摘要，避免把 DB DETAIL 里的用户事实原文写进日志/error。"""
+    raw = str(exc).strip()
+    first_line = raw.splitlines()[0] if raw else ""
+    return f"{type(exc).__name__}: {first_line}"[:500]
+
+
+async def _heartbeat_loop(job_id: int, interval_sec: int) -> None:
+    delay = interval_sec if interval_sec > 0 else 30
+    while True:
+        await asyncio.sleep(delay)
+        try:
+            async with connection() as hb_conn:
+                await jobs.touch_heartbeat(hb_conn, job_id)
+        except Exception as exc:  # noqa: BLE001 - 心跳失败不能打死正在执行的 stage
+            logger.warning(
+                "pipeline 心跳更新失败 job=%s: %s", job_id, type(exc).__name__
+            )
+
+
 async def _execute_stage(job: jobs.Job, conn: AsyncConnection) -> None:
     await jobs.start_stage(conn, job)
+    cfg = get_settings()
+    heartbeat_task = asyncio.create_task(
+        _heartbeat_loop(job.id, cfg.job_heartbeat_interval_sec)
+    )
     try:
         if job.task_type == "turn":
             await _run_turn_stage(job, conn)
@@ -295,12 +333,13 @@ async def _execute_stage(job: jobs.Job, conn: AsyncConnection) -> None:
             raise ValueError(f"未知 task_type：{job.task_type}")
     except Exception as exc:
         status = "partial" if "partial" in str(exc).lower() else "failed"
+        error_text = _safe_error(exc)
         try:
             await jobs.mark_failed(
                 conn,
                 job.id,
                 status=status,
-                error=f"{type(exc).__name__}: {exc}",
+                error=error_text,
             )
         except Exception as mark_exc:  # noqa: BLE001 - 标记失败本身失败也不能掩盖原异常
             logger.warning(
@@ -309,15 +348,18 @@ async def _execute_stage(job: jobs.Job, conn: AsyncConnection) -> None:
                 type(mark_exc).__name__,
             )
         logger.warning(
-            "pipeline job=%s task=%s stage=%s 失败 status=%s: %s: %s",
+            "pipeline job=%s task=%s stage=%s 失败 status=%s: %s",
             job.id,
             job.task_type,
             job.stage,
             status,
-            type(exc).__name__,
-            exc,
+            error_text,
         )
         raise
+    finally:
+        heartbeat_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await heartbeat_task
 
 
 async def run_stage(job: jobs.Job, conn: AsyncConnection | None = None) -> None:
@@ -329,41 +371,62 @@ async def run_stage(job: jobs.Job, conn: AsyncConnection | None = None) -> None:
         await _execute_stage(job, own_conn)
 
 
+async def _worker_loop(worker_conn: AsyncConnection, *, drain: bool) -> None:
+    cfg = get_settings()
+    requeued = await jobs.recover_stale_running(
+        worker_conn, cfg.job_heartbeat_timeout_sec
+    )
+    if requeued:
+        logger.info("pipeline 启动重放心跳超时 running：%d 条", requeued)
+    while True:
+        job = await jobs.claim_next_job(worker_conn)
+        if job is None:
+            if drain:
+                break
+            await asyncio.sleep(POLL_INTERVAL_SEC)
+            await jobs.recover_stale_running(worker_conn, cfg.job_heartbeat_timeout_sec)
+            continue
+        try:
+            await run_stage(job, conn=worker_conn)
+        except Exception as exc:  # noqa: BLE001 - 单条失败不能打死常驻 worker
+            logger.warning(
+                "pipeline job=%s 失败后 worker 继续：%s",
+                job.id,
+                type(exc).__name__,
+            )
+
+
 async def run_worker(*, drain: bool = False) -> None:
     """串行 worker：独占 advisory lock 贯穿生命周期；`drain=True` 处理完队列即退出。
 
     默认 `drain=False` 为常驻循环（应用 lifespan 后台任务）；启动时先重放 pending 与
-    心跳停滞超时的 running（§5.6）。第二个 worker 拿不到锁直接退出。
+    心跳停滞超时的 running（§5.6）。第二个 worker 拿不到锁直接退出；常驻模式下
+    PG 连接异常会释放旧连接并按退避重新取锁。
     """
-    cfg = get_settings()
-    try:
-        worker_conn = await acquire_worker_lock(jobs.WORKER_LOCK_KEY)
-    except RuntimeError as exc:
-        logger.warning("pipeline worker 退出：%s", exc)
-        return
-    try:
-        requeued = await jobs.recover_stale_running(
-            worker_conn, cfg.job_heartbeat_timeout_sec
-        )
-        if requeued:
-            logger.info("pipeline 启动重放心跳超时 running：%d 条", requeued)
-        while True:
-            job = await jobs.claim_next_job(worker_conn)
-            if job is None:
-                if drain:
-                    break
-                await asyncio.sleep(POLL_INTERVAL_SEC)
-                await jobs.recover_stale_running(
-                    worker_conn, cfg.job_heartbeat_timeout_sec
-                )
-                continue
+    while True:
+        try:
+            worker_conn = await acquire_worker_lock(jobs.WORKER_LOCK_KEY)
+        except RuntimeError as exc:
+            logger.warning("pipeline worker 退出：%s", exc)
+            return
+        except Exception as exc:
+            logger.warning("pipeline acquire lock 异常：%s", type(exc).__name__)
+            if drain:
+                raise
+            await asyncio.sleep(2.0)
+            continue
+        try:
+            await _worker_loop(worker_conn, drain=drain)
+            return
+        except Exception as exc:
+            logger.warning("pipeline worker 循环异常：%s", _safe_error(exc))
+            if drain:
+                raise
+        finally:
             try:
-                await run_stage(job, conn=worker_conn)
-            except Exception as exc:  # noqa: BLE001 - 单条失败不能打死常驻 worker
-                logger.warning(
-                    "pipeline job=%s 失败后 worker 继续：%s",
-                    job.id,
-                    type(exc).__name__,
-                )
-    finally:
-        await release_worker_lock(worker_conn)
+                await release_worker_lock(worker_conn)
+            except Exception as rel_exc:  # noqa: BLE001 - 退出清理失败只记录
+                logger.warning("pipeline release lock 失败：%s", type(rel_exc).__name__)
+        if drain:
+            return
+        await asyncio.sleep(2.0)

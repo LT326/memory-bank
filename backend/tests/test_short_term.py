@@ -109,6 +109,33 @@ def test_plan_summary_stale_latest_forces_full_refresh():
     assert plan == short_term._SummaryPlan(
         version=3, range_start=1, range_end=12, full_refresh=True, raw_start=1
     )
+    # stale 但没有新溢出批次时，也能按原 range 强制重摘（T3.10 重算入口）
+    same_range = short_term._plan_summary(
+        _summary(version=2, range_end=20, stale=True),
+        first_overflow=1,
+        overflow_end=20,
+        new_turn_count=0,
+        batch_turns=4,
+        refresh_every=5,
+        max_turn_index=20,
+    )
+    assert same_range == short_term._SummaryPlan(
+        version=3, range_start=1, range_end=20, full_refresh=True, raw_start=1
+    )
+    forced = short_term._plan_summary(
+        _summary(version=2, range_end=8),
+        first_overflow=1,
+        overflow_end=8,
+        new_turn_count=0,
+        batch_turns=4,
+        refresh_every=5,
+        force=True,
+        target_end=8,
+        max_turn_index=25,
+    )
+    assert forced == short_term._SummaryPlan(
+        version=3, range_start=1, range_end=8, full_refresh=True, raw_start=1
+    )
 
 
 def test_parse_summary_payload_valid_and_invalid():

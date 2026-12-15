@@ -86,6 +86,19 @@ async def enqueue_turn_jobs(turn_id: int) -> None:
                 "WHERE memory_jobs.status IN ('failed', 'partial')",
                 (session_id, turn_id, stage),
             )
+        # 上游 stage 需要重放时，已 done 的下游 stage 也必须重放（否则新 facts 永不入索引）
+        await cur.execute(
+            "UPDATE memory_jobs SET status = 'pending', error = NULL, "
+            "updated_at = now() "
+            "WHERE task_type = 'turn' AND turn_id = %s AND status = 'done' "
+            "AND array_position(ARRAY['embed', 'extract', 'resolve', "
+            "'fact_index']::text[], stage) > COALESCE(("
+            "SELECT MIN(array_position(ARRAY['embed', 'extract', 'resolve', "
+            "'fact_index']::text[], stage)) FROM memory_jobs "
+            "WHERE task_type = 'turn' AND turn_id = %s "
+            "AND status IN ('pending', 'failed', 'partial')), 999)",
+            (turn_id, turn_id),
+        )
 
 
 async def enqueue_cross_turn_job(
@@ -151,13 +164,26 @@ async def recover_stale_running(conn: AsyncConnection, timeout_sec: int) -> int:
 
 
 async def claim_next_job(conn: AsyncConnection) -> Job | None:
-    """原子领取最早的一条 pending：置 running、attempts+1、写心跳。"""
+    """原子领取最早的一条 pending：置 running、attempts+1、写心跳。
+
+    turn 任务按 `embed → extract → resolve → fact_index` 顺序推进：同一 turn 存在
+    更早 stage 尚未 `done` 时，该 stage 不会被领取（避免上游失败/崩溃重放期间
+    下游 fact_index 抢先 done 导致漏索引）。
+    """
     async with conn.cursor() as cur:
         await cur.execute(
             "UPDATE memory_jobs SET status = 'running', attempts = attempts + 1, "
             "heartbeat_at = now(), updated_at = now(), error = NULL "
-            "WHERE id = (SELECT id FROM memory_jobs WHERE status = 'pending' "
-            "ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) "
+            "WHERE id = ("
+            "SELECT j.id FROM memory_jobs j WHERE j.status = 'pending' AND ("
+            "j.task_type <> 'turn' OR NOT EXISTS ("
+            "SELECT 1 FROM memory_jobs p WHERE p.task_type = 'turn' "
+            "AND p.turn_id = j.turn_id AND p.id <> j.id "
+            "AND array_position(ARRAY['embed', 'extract', 'resolve', "
+            "'fact_index']::text[], p.stage) < array_position("
+            "ARRAY['embed', 'extract', 'resolve', 'fact_index']::text[], "
+            "j.stage) AND p.status <> 'done')) "
+            "ORDER BY j.id LIMIT 1 FOR UPDATE SKIP LOCKED) "
             f"RETURNING {_JOB_COLUMNS}"
         )
         row = await cur.fetchone()

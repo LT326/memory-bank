@@ -81,17 +81,38 @@ def _plan_summary(
     new_turn_count: int,
     batch_turns: int,
     refresh_every: int,
+    force: bool = False,
+    target_end: int | None = None,
+    max_turn_index: int | None = None,
 ) -> _SummaryPlan | None:
-    """纯触发规则：攒够一批才出下一版；stale 旧摘要或每 refresh_every 版全量重摘。"""
+    """纯触发规则：攒够一批才出下一版；stale / force 强制原文全量重摘。"""
+    if force or (latest is not None and latest.stale):
+        if target_end is not None:
+            target = target_end
+        elif latest is not None:
+            target = max(latest.range_end, overflow_end)
+        else:
+            target = overflow_end
+        if max_turn_index is not None:
+            target = min(target, max_turn_index)
+        if target < 1:
+            return None
+        version = latest.version + 1 if latest is not None else 1
+        range_start = latest.range_start if latest is not None else first_overflow
+        if range_start < 1 or range_start > target:
+            return None
+        return _SummaryPlan(
+            version=version,
+            range_start=range_start,
+            range_end=target,
+            full_refresh=True,
+            raw_start=range_start,
+        )
     if new_turn_count < batch_turns:
         return None
     version = latest.version + 1 if latest is not None else 1
     range_start = latest.range_start if latest is not None else first_overflow
-    # 上一版若已被 T3.10 标 stale，绝不能把可能含已撤回事实的旧摘要滚进新版本；
-    # 必须回到原文全量重摘，产出一版非 stale 的新摘要（§5.8 反复活）。
-    full_refresh = (latest is not None and latest.stale) or (
-        refresh_every > 0 and version % refresh_every == 0
-    )
+    full_refresh = refresh_every > 0 and version % refresh_every == 0
     raw_start = range_start if full_refresh or latest is None else latest.range_end + 1
     return _SummaryPlan(
         version=version,
@@ -273,10 +294,17 @@ async def _generate_summary(
     raise SummarizeError("summarize LLM returned no valid summary")
 
 
-async def prepare_summary(session_id: int) -> SummaryDraft | None:
+async def prepare_summary(
+    session_id: int,
+    *,
+    force: bool = False,
+    range_end: int | None = None,
+) -> SummaryDraft | None:
     """读 DB + 调 LLM 生成摘要草稿，不写库；未达阈值返回 `None`。
 
-    LLM 调用期间不持有 PostgreSQL 事务（风险 11）；T3.9 可在事务外调用本函数，
+    `force=True, range_end=...` 供 T3.10 的 stale 重算 job 对齐入队区间；最新版为
+    `stale=true` 时默认路径也会强制按原文全量重摘（即使新溢出不足一批）。
+    LLM 调用期间不持有 PostgreSQL 事务（风险 11）；T3.9 在事务外调用本函数，
     再在调用方事务内用 `persist_summary(conn, draft)` 与 `stage=done` 一起提交。
     """
     cfg = get_settings()
@@ -294,9 +322,7 @@ async def prepare_summary(session_id: int) -> SummaryDraft | None:
         max_turn_index = row[0] if row else None
         if max_turn_index is None:
             return None
-        overflow_end = int(max_turn_index) - window_turns
-        if overflow_end < 1:
-            return None
+        max_turn_index = int(max_turn_index)
 
         await cur.execute(
             "SELECT id, session_id, version, range_start, range_end, topic, "
@@ -321,33 +347,73 @@ async def prepare_summary(session_id: int) -> SummaryDraft | None:
             if latest_row is not None
             else None
         )
-        last_end = latest.range_end if latest is not None else 0
 
-        await cur.execute(
-            "SELECT count(*) FROM turns WHERE session_id = %s "
-            "AND turn_index > %s AND turn_index <= %s",
-            (session_id, last_end, overflow_end),
-        )
-        new_turn_count = int((await cur.fetchone())[0])
-        if new_turn_count < batch_turns:
-            return None
-
-        await cur.execute(
-            "SELECT min(turn_index), max(turn_index) FROM turns "
-            "WHERE session_id = %s AND turn_index <= %s",
-            (session_id, overflow_end),
-        )
-        min_row = await cur.fetchone()
-        first_overflow = int(min_row[0])
-        actual_end = int(min_row[1])
-        plan = _plan_summary(
-            latest,
-            first_overflow=first_overflow,
-            overflow_end=actual_end,
-            new_turn_count=new_turn_count,
-            batch_turns=batch_turns,
-            refresh_every=refresh_every,
-        )
+        if force or (latest is not None and latest.stale):
+            overflow_now = max_turn_index - window_turns
+            if range_end is not None:
+                target = range_end
+            elif latest is not None:
+                target = max(
+                    latest.range_end,
+                    overflow_now if overflow_now >= 1 else latest.range_end,
+                )
+            else:
+                target = overflow_now if overflow_now >= 1 else max_turn_index
+            target = min(int(target), max_turn_index)
+            if target < 1:
+                return None
+            if latest is not None:
+                first_overflow = latest.range_start
+            else:
+                await cur.execute(
+                    "SELECT min(turn_index) FROM turns WHERE session_id = %s "
+                    "AND turn_index <= %s",
+                    (session_id, target),
+                )
+                min_row = await cur.fetchone()
+                if min_row is None or min_row[0] is None:
+                    return None
+                first_overflow = int(min_row[0])
+            plan = _plan_summary(
+                latest,
+                first_overflow=first_overflow,
+                overflow_end=target,
+                new_turn_count=batch_turns,
+                batch_turns=batch_turns,
+                refresh_every=refresh_every,
+                force=force,
+                target_end=target,
+                max_turn_index=max_turn_index,
+            )
+        else:
+            overflow_end = max_turn_index - window_turns
+            if overflow_end < 1:
+                return None
+            last_end = latest.range_end if latest is not None else 0
+            await cur.execute(
+                "SELECT count(*) FROM turns WHERE session_id = %s "
+                "AND turn_index > %s AND turn_index <= %s",
+                (session_id, last_end, overflow_end),
+            )
+            new_turn_count = int((await cur.fetchone())[0])
+            if new_turn_count < batch_turns:
+                return None
+            await cur.execute(
+                "SELECT min(turn_index), max(turn_index) FROM turns "
+                "WHERE session_id = %s AND turn_index <= %s",
+                (session_id, overflow_end),
+            )
+            min_row = await cur.fetchone()
+            first_overflow = int(min_row[0])
+            actual_end = int(min_row[1])
+            plan = _plan_summary(
+                latest,
+                first_overflow=first_overflow,
+                overflow_end=actual_end,
+                new_turn_count=new_turn_count,
+                batch_turns=batch_turns,
+                refresh_every=refresh_every,
+            )
         if plan is None:
             return None
 

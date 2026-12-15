@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from types import SimpleNamespace
+
+import pytest
 
 from app.memory import profile
 
@@ -107,3 +111,45 @@ def test_parse_extract_payload_drops_malformed_items(caplog):
     assert (
         sum("drop_candidate" in record.getMessage() for record in caplog.records) == 2
     )
+
+
+def test_extract_facts_strict_mode_raises_and_default_returns_empty(monkeypatch):
+    class FakeCompletions:
+        def __init__(self, response=None, error=None) -> None:
+            self.response = response
+            self.error = error
+
+        async def create(self, **kwargs):
+            if self.error is not None:
+                raise self.error
+            return self.response
+
+    monkeypatch.setattr(
+        profile,
+        "get_settings",
+        lambda: SimpleNamespace(deepseek_aux_model="deepseek-aux"),
+    )
+
+    failing = SimpleNamespace(
+        chat=SimpleNamespace(completions=FakeCompletions(error=TimeoutError("boom")))
+    )
+    monkeypatch.setattr(profile, "make_deepseek_client", lambda cfg: failing)
+    assert asyncio.run(profile.extract_facts("我喜欢香蕉", 7)) == []
+    with pytest.raises(profile.ExtractError):
+        asyncio.run(profile.extract_facts("我喜欢香蕉", 7, raise_on_failure=True))
+
+    partial_response = SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                message=SimpleNamespace(content='{"facts": []}'),
+                finish_reason="length",
+            )
+        ],
+        usage=None,
+    )
+    partial = SimpleNamespace(
+        chat=SimpleNamespace(completions=FakeCompletions(response=partial_response))
+    )
+    monkeypatch.setattr(profile, "make_deepseek_client", lambda cfg: partial)
+    with pytest.raises(profile.ExtractError, match="partial"):
+        asyncio.run(profile.extract_facts("我喜欢香蕉", 7, raise_on_failure=True))

@@ -83,9 +83,13 @@ async def acquire_worker_lock(key: int) -> AsyncConnection:
     """
     pool = await get_pool()
     conn = await pool.getconn()
-    async with conn.cursor() as cur:
-        await cur.execute("SELECT pg_try_advisory_lock(%s)", (key,))
-        row = await cur.fetchone()
+    try:
+        async with conn.cursor() as cur:
+            await cur.execute("SELECT pg_try_advisory_lock(%s)", (key,))
+            row = await cur.fetchone()
+    except Exception:
+        await pool.putconn(conn)
+        raise
     if row is None or not row[0]:
         await pool.putconn(conn)
         raise RuntimeError(f"advisory lock {key} 已被占用：已有 worker 在跑")
@@ -93,9 +97,20 @@ async def acquire_worker_lock(key: int) -> AsyncConnection:
 
 
 async def release_worker_lock(conn: AsyncConnection) -> None:
-    """worker 退出时解锁并关闭连接（§5.6：锁必须随专属连接一起结束）。"""
-    pool = await get_pool()
-    async with conn.cursor() as cur:
-        await cur.execute("SELECT pg_advisory_unlock_all()")
-    await conn.close()
-    await pool.putconn(conn)
+    """worker 退出时解锁并关闭连接（§5.6：锁必须随专属连接一起结束）。
+
+    解锁失败也保证关闭连接并归还池（避免泄漏）；池已关闭时仅关闭连接。
+    """
+    try:
+        try:
+            async with conn.cursor() as cur:
+                await cur.execute("SELECT pg_advisory_unlock_all()")
+        finally:
+            await conn.close()
+    finally:
+        try:
+            pool = await get_pool()
+        except RuntimeError:
+            pool = None
+        if pool is not None:
+            await pool.putconn(conn)

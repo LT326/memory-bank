@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
 
 import pytest
 
@@ -65,6 +67,14 @@ def test_run_worker_exits_when_lock_busy(monkeypatch):
 
     monkeypatch.setattr(pipeline, "acquire_worker_lock", busy_acquire)
     monkeypatch.setattr(jobs, "claim_next_job", fail_claim)
+    monkeypatch.setattr(
+        pipeline,
+        "get_settings",
+        lambda: SimpleNamespace(
+            job_heartbeat_timeout_sec=120,
+            job_heartbeat_interval_sec=30,
+        ),
+    )
     asyncio.run(pipeline.run_worker(drain=True))
     assert called["claim"] == 0
 
@@ -96,6 +106,11 @@ def test_run_stage_marks_partial_on_partial_error(monkeypatch):
         raise RuntimeError("summarize partial: length")
 
     monkeypatch.setattr(pipeline, "_run_turn_stage", fail_turn_stage)
+    monkeypatch.setattr(
+        pipeline,
+        "get_settings",
+        lambda: SimpleNamespace(job_heartbeat_interval_sec=30),
+    )
     job = jobs.Job(
         id=5,
         task_type="turn",
@@ -109,3 +124,79 @@ def test_run_stage_marks_partial_on_partial_error(monkeypatch):
     status_params = [params for sql, params in executed if "status = %s" in sql]
     assert status_params and status_params[0][0] == "partial"
     assert status_params[0][2] == 5
+
+
+def test_run_summarize_job_passes_range_and_persists_with_done(monkeypatch):
+    seen: dict = {}
+
+    @asynccontextmanager
+    async def fake_transaction(conn):
+        yield conn
+
+    async def fake_prepare(session_id: int, *, force: bool = False, range_end=None):
+        seen.update(session_id=session_id, force=force, range_end=range_end)
+        return SimpleNamespace(version=2)
+
+    async def fake_persist(conn, draft):
+        seen["persisted_version"] = draft.version
+
+    async def fake_mark_done(conn, job_id):
+        seen["done_job"] = job_id
+
+    monkeypatch.setattr(pipeline.short_term, "prepare_summary", fake_prepare)
+    monkeypatch.setattr(pipeline.short_term, "persist_summary", fake_persist)
+    monkeypatch.setattr(pipeline.jobs, "mark_done", fake_mark_done)
+    monkeypatch.setattr(pipeline, "transaction", fake_transaction)
+    job = jobs.Job(
+        id=11,
+        task_type="summarize",
+        session_id=3,
+        range_start=1,
+        range_end=8,
+    )
+    asyncio.run(pipeline._run_summarize_job(job, object()))
+    assert seen["session_id"] == 3
+    assert seen["range_end"] == 8
+    assert seen["persisted_version"] == 2
+    assert seen["done_job"] == 11
+
+
+def test_run_reflect_job_does_not_force_full_recompute(monkeypatch):
+    seen: dict = {}
+
+    @asynccontextmanager
+    async def fake_transaction(conn):
+        yield conn
+
+    async def fake_prepare(
+        session_id: int,
+        *,
+        force: bool = False,
+        range_end: int | None = None,
+    ):
+        seen.update(session_id=session_id, force=force, range_end=range_end)
+        return SimpleNamespace(version=2)
+
+    async def fake_persist(conn, draft):
+        seen["persisted_version"] = draft.version
+
+    async def fake_mark_done(conn, job_id):
+        seen["done_job"] = job_id
+
+    monkeypatch.setattr(pipeline.reflection, "prepare_reflection", fake_prepare)
+    monkeypatch.setattr(pipeline.reflection, "persist_reflection", fake_persist)
+    monkeypatch.setattr(pipeline.jobs, "mark_done", fake_mark_done)
+    monkeypatch.setattr(pipeline, "transaction", fake_transaction)
+    job = jobs.Job(
+        id=12,
+        task_type="reflect",
+        session_id=4,
+        range_start=1,
+        range_end=20,
+    )
+    asyncio.run(pipeline._run_reflect_job(job, object()))
+    assert seen["session_id"] == 4
+    assert seen["force"] is False
+    assert seen["range_end"] == 20
+    assert seen["persisted_version"] == 2
+    assert seen["done_job"] == 12

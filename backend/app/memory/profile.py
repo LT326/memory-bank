@@ -180,16 +180,28 @@ def _build_prompt(turn_text: str) -> str:
     )
 
 
-async def extract_facts(turn_text: str, turn_id: int) -> list[FactCandidate]:
+class ExtractError(RuntimeError):
+    """严格模式下的抽取失败（pipeline 用于落 failed/partial 并允许重放）。"""
+
+
+async def extract_facts(
+    turn_text: str,
+    turn_id: int,
+    *,
+    raise_on_failure: bool = False,
+) -> list[FactCandidate]:
     """§5.4 第 5 条：本轮原文 → 候选事实（非思考 JSON，不写库）。
 
     强制关思考、`temperature=0`、`max_tokens` 显式设、prompt 含 json 字样与格式样例；
     content 空白或 schema 不符重试；`finish_reason != stop` 判 partial 不使用；
-    任何调用失败返回空列表（辅助失败不能打断主聊天链路）。输出逐条过
-    `validate_candidate()`，表外 predicate / subject 与缺证据字段的候选在此丢弃。
+    默认调用失败返回空列表（辅助失败不打断主聊天链路）；`raise_on_failure=True`
+    时改为抛 `ExtractError`（partial 消息含 `partial`），供 pipeline 记录状态并重放。
+    输出逐条过 `validate_candidate()`，表外 predicate / subject 与缺证据字段的候选在此丢弃。
     """
     if not isinstance(turn_id, int) or isinstance(turn_id, bool) or turn_id <= 0:
         logger.warning("extract 参数非法：turn_id=%r", turn_id)
+        if raise_on_failure:
+            raise ExtractError("extract invalid turn_id")
         return []
     if not turn_text.strip():
         return []
@@ -207,9 +219,11 @@ async def extract_facts(turn_text: str, turn_id: int) -> list[FactCandidate]:
                 response_format={"type": "json_object"},
                 extra_body={"thinking": {"type": "disabled"}},
             )
-        except Exception as exc:  # noqa: BLE001 - 辅助调用失败不能打断主聊天链路
+        except Exception as exc:
             # 只记异常类型，不记 prompt / turn 原文（里面是用户对话）
             logger.warning("extract 调用失败：%s", type(exc).__name__)
+            if raise_on_failure:
+                raise ExtractError("extract LLM call failed") from exc
             return []
         if not response.choices:
             continue
@@ -233,6 +247,8 @@ async def extract_facts(turn_text: str, turn_id: int) -> list[FactCandidate]:
             logger.warning(
                 "extract partial：finish_reason=%s，不使用", choice.finish_reason
             )
+            if raise_on_failure:
+                raise ExtractError(f"extract partial: {choice.finish_reason}")
             return []
         if not content.strip():
             continue
@@ -246,6 +262,8 @@ async def extract_facts(turn_text: str, turn_id: int) -> list[FactCandidate]:
                 validated.append(candidate)
         return validated
     logger.warning("extract 失败：%d 次尝试均未得到合法 JSON", MAX_EXTRACT_ATTEMPTS)
+    if raise_on_failure:
+        raise ExtractError("extract LLM returned no valid facts JSON")
     return []
 
 
@@ -313,6 +331,13 @@ class _LlmDecision:
     action: Action
     target_id: int | None
     reason: str
+
+
+@dataclass(frozen=True)
+class PreparedResolve:
+    items: tuple[tuple[FactCandidate, str], ...]
+    complex_candidates: tuple[FactCandidate, ...]
+    decisions: tuple[_LlmDecision, ...]
 
 
 def classify_expression(quote: str | None) -> Literal["negation", "complex", "plain"]:
@@ -709,38 +734,58 @@ async def _apply_llm_decisions(
         )
 
 
-async def resolve(
-    candidates: list[FactCandidate], conn: AsyncConnection
-) -> ResolveResult:
-    """§5.4 冲突消解：规则优先，复杂表达按轮批量 LLM 裁决，软删除 + 版本链。
+async def prepare_resolve(candidates: list[FactCandidate]) -> PreparedResolve:
+    """事务外准备：校验分类 + 对复杂表达按轮批量调 LLM 裁决。
 
-    `resolve` 不提交外层事务：内部 `transaction(conn)` 在调用方已有事务时退化为
-    savepoint，因此 T3.9 可把 facts 写入与 `stage=done` 放进同一个 PostgreSQL 事务
-    （§5.6 第 1 条）。LLM 裁决失败抛 `ResolveError`，不静默跳过。
+    LLM 调用与 active 快照读取都不持有写事务（风险 11）；随后由 `apply_resolve`
+    在调用方事务内完成全部写入，使 facts 写入与 `stage=done` 可同事务提交。
     """
+    items: list[tuple[FactCandidate, str]] = []
+    complex_candidates: list[FactCandidate] = []
+    for candidate in candidates:
+        validated = validate_candidate(candidate)
+        if validated is None:
+            continue
+        expression = classify_expression(validated.evidence_quote)
+        items.append((validated, expression))
+        if expression == "complex":
+            complex_candidates.append(validated)
+    decisions: tuple[_LlmDecision, ...] = ()
+    if complex_candidates:
+        async with connection() as read_conn, read_conn.cursor() as cur:
+            await cur.execute(
+                "SELECT id, subject, predicate, object FROM facts "
+                "WHERE status = 'active' ORDER BY id"
+            )
+            active_rows = list(await cur.fetchall())
+        decisions = tuple(await _arbitrate_batch(complex_candidates, active_rows))
+    return PreparedResolve(
+        items=tuple(items),
+        complex_candidates=tuple(complex_candidates),
+        decisions=decisions,
+    )
+
+
+async def apply_resolve(
+    conn: AsyncConnection, prepared: PreparedResolve
+) -> ResolveResult:
+    """在事务内应用已准备好的消解计划（规则/否定/LLM 决策全部写入）。"""
     result = ResolveResult()
     async with transaction(conn):
-        complex_candidates: list[FactCandidate] = []
-        for candidate in candidates:
-            validated = validate_candidate(candidate)
-            if validated is None:
-                continue
-            expression = classify_expression(validated.evidence_quote)
+        for validated, expression in prepared.items:
             if expression == "complex":
-                complex_candidates.append(validated)
-            elif expression == "negation":
+                continue
+            if expression == "negation":
                 await _apply_negation_delete(conn, validated, result)
             else:
                 await _apply_plain_rule(conn, validated, result)
-        if complex_candidates:
-            async with conn.cursor() as cur:
-                await cur.execute(
-                    "SELECT id, subject, predicate, object FROM facts "
-                    "WHERE status = 'active' ORDER BY id"
-                )
-                active_rows = list(await cur.fetchall())
-            decisions = await _arbitrate_batch(complex_candidates, active_rows)
-            await _apply_llm_decisions(conn, complex_candidates, decisions, result)
+        if prepared.complex_candidates:
+            await _apply_llm_decisions(
+                conn,
+                list(prepared.complex_candidates),
+                prepared.decisions,
+                result,
+            )
     for action in result.actions:
         logger.info(
             "resolve action=%s source=%s fact_id=%s superseded_id=%s reason=%s",
@@ -751,6 +796,19 @@ async def resolve(
             action.reason,
         )
     return result
+
+
+async def resolve(
+    candidates: list[FactCandidate], conn: AsyncConnection
+) -> ResolveResult:
+    """§5.4 冲突消解：规则优先，复杂表达按轮批量 LLM 裁决，软删除 + 版本链。
+
+    `prepare_resolve` 在事务外完成 LLM 裁决；`apply_resolve` 在调用方事务内写入
+    （外层已有事务时 savepoint），因此 T3.9 可把 facts 写入与 `stage=done` 放进
+    同一个 PostgreSQL 事务（§5.6 第 1 条）。复杂裁决失败抛 `ResolveError`。
+    """
+    prepared = await prepare_resolve(candidates)
+    return await apply_resolve(conn, prepared)
 
 
 @dataclass(frozen=True)

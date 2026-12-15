@@ -790,6 +790,16 @@ async def probe_schema() -> int:
             except CheckViolation:
                 stage_enum = "CheckViolation"
 
+            try:
+                await cur.execute(
+                    "INSERT INTO memory_jobs (task_type, session_id, turn_id, stage, status) "
+                    "VALUES ('turn', %s, %s, 'fact_index', 'bogus')",
+                    (session_id, turn_id),
+                )
+                status_enum = "未拒绝（异常）"
+            except CheckViolation:
+                status_enum = "CheckViolation"
+
         print(f"  turns 二次插入同 (session_id, turn_index)  -> {dup_turn}")
         print(f"  turns 插入 turn_index=0                     -> {check_turn}")
         print(f"  chunks 二次插入同 (turn_id, seq)            -> {dup_chunk}")
@@ -807,6 +817,7 @@ async def probe_schema() -> int:
         print(f"  memory_jobs turn 任务缺 stage               -> {shape_turn}")
         print(f"  memory_jobs 非 turn 任务带 stage            -> {shape_range}")
         print(f"  memory_jobs stage='summarize'               -> {stage_enum}")
+        print(f"  memory_jobs status='bogus'                  -> {status_enum}")
         if dup_turn != "UniqueViolation":
             failures.append("turns 的 UNIQUE (session_id, turn_index) 未生效")
         if check_turn != "CheckViolation":
@@ -831,6 +842,8 @@ async def probe_schema() -> int:
             failures.append(
                 "memory_jobs 的 stage 取值 CHECK 未生效（summarize 不得进 stage 枚举）"
             )
+        if status_enum != "CheckViolation":
+            failures.append("memory_jobs 的 status 取值 CHECK 未生效（0006 迁移）")
     finally:
         if session_id is not None:
             async with conn.cursor() as cur:
@@ -4078,6 +4091,117 @@ async def probe_pipeline() -> int:
         ):
             failures.append("心跳超时 running 未被重放成功")
 
+        print(
+            "\n=== 上游 resolve 失败：下游 fact_index 不抢跑；重放后新 fact 进 Milvus ==="
+        )
+        _, replay_turn, _ = await create_turn(
+            "pipeline probe",
+            "我其实不是不喜欢探针pl-橘子",
+            "好的",
+        )
+        await jobs.enqueue_turn_jobs(replay_turn)
+        complex_obj = f"{prefix}橘子"
+        original_extract = profile.extract_facts
+        original_prepare = profile.prepare_resolve
+        complex_candidate = profile.FactCandidate(
+            "user",
+            "likes",
+            complex_obj,
+            replay_turn,
+            f"我不是不喜欢{complex_obj}",
+        )
+
+        async def fake_extract(
+            turn_text: str, turn_id: int, *, raise_on_failure: bool = False
+        ):
+            del turn_text, raise_on_failure
+            return [
+                profile.FactCandidate(
+                    "user",
+                    "likes",
+                    complex_obj,
+                    turn_id,
+                    f"我不是不喜欢{complex_obj}",
+                )
+            ]
+
+        async def fail_prepare(candidates: list[profile.FactCandidate]):
+            del candidates
+            raise profile.ResolveError("resolve partial: length")
+
+        profile.extract_facts = fake_extract
+        profile.prepare_resolve = fail_prepare
+        try:
+            await pipeline.run_worker(drain=True)
+        finally:
+            profile.prepare_resolve = original_prepare
+        replay_rows = await job_rows_for_turn(replay_turn)
+        replay_status = {row[1]: row[2] for row in replay_rows}
+        print(f"  resolve 失败后各 stage 状态={replay_status}")
+        if (
+            replay_status.get("embed") != "done"
+            or replay_status.get("extract") != "done"
+            or replay_status.get("resolve") != "partial"
+            or replay_status.get("fact_index") != "pending"
+        ):
+            failures.append("resolve 失败后下游 fact_index 未被阻塞或状态不对")
+
+        validated_complex = profile.validate_candidate(complex_candidate)
+        assert validated_complex is not None
+        prepared_ok = profile.PreparedResolve(
+            items=((validated_complex, "complex"),),
+            complex_candidates=(validated_complex,),
+            decisions=(
+                profile._LlmDecision(
+                    index=0, action="ADD", target_id=None, reason="确认"
+                ),
+            ),
+        )
+
+        async def ok_prepare(candidates: list[profile.FactCandidate]):
+            del candidates
+            return prepared_ok
+
+        profile.prepare_resolve = ok_prepare
+        try:
+            await jobs.enqueue_turn_jobs(replay_turn)
+            rows_before_replay = await job_rows_for_turn(replay_turn)
+            resolve_row = next(r for r in rows_before_replay if r[1] == "resolve")
+            print(
+                f"  重新入队：resolve={resolve_row[2]} "
+                f"fact_index={next(r[2] for r in rows_before_replay if r[1] == 'fact_index')}"
+            )
+            if resolve_row[2] != "pending":
+                failures.append("resolve partial 重复入队未复位 pending")
+            await pipeline.run_worker(drain=True)
+        finally:
+            profile.prepare_resolve = original_prepare
+            profile.extract_facts = original_extract
+
+        replay_rows_done = await job_rows_for_turn(replay_turn)
+        print(
+            "  重放后 jobs="
+            + str([(row[1], row[2], row[3]) for row in replay_rows_done])
+        )
+        if any(row[2] != "done" for row in replay_rows_done):
+            failures.append("resolve 重放后 stage 未全部 done")
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT id FROM facts WHERE status = 'active' AND subject = 'user' "
+                "AND predicate = 'likes' AND object = %s",
+                (complex_obj,),
+            )
+            replay_fact = await cur.fetchone()
+        replay_fact_id = int(replay_fact[0]) if replay_fact else -1
+        replay_milvus = query_rows([replay_fact_id]) if replay_fact_id > 0 else []
+        replay_milvus_ok = bool(replay_milvus) and (
+            replay_milvus[0]["kind"] == "fact"
+            and replay_milvus[0]["text"] == render_fact("user", "likes", complex_obj)
+        )
+        print(f"  重放后新 fact_id={replay_fact_id} Milvus 命中={replay_milvus_ok}")
+        if replay_fact_id < 0 or not replay_milvus_ok:
+            failures.append("resolve 重放成功但新 fact 未进入 Milvus（E1 顺序漏洞）")
+
         print("\n=== 跨轮任务键 (task_type, session_id, range) 幂等 ===")
         await jobs.enqueue_cross_turn_job("summarize", session_id, 1, 1)
         await jobs.enqueue_cross_turn_job("summarize", session_id, 1, 1)
@@ -4093,6 +4217,18 @@ async def probe_pipeline() -> int:
         print(f"  cross-turn 行数={cross_counts}")
         if cross_counts != [("reflect", 1), ("summarize", 1)]:
             failures.append("跨轮任务入队幂等键未生效或产生了重复行")
+        await pipeline.run_worker(drain=True)
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT task_type, status FROM memory_jobs "
+                "WHERE session_id = %s AND task_type <> 'turn' "
+                "ORDER BY task_type",
+                (session_id,),
+            )
+            cross_statuses = list(await cur.fetchall())
+        print(f"  跨轮任务 worker 执行后状态={cross_statuses}")
+        if cross_statuses != [("reflect", "done"), ("summarize", "done")]:
+            failures.append("跨轮 summarize/reflect job 未被 worker 正常执行完成")
     finally:
         if lock_conn is not None:
             await release_worker_lock(lock_conn)
