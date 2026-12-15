@@ -17,6 +17,7 @@ def _summary(
     topic: str = "旧话题",
     open_items: str = "旧未决",
     tone: str = "旧情绪",
+    stale: bool = False,
 ) -> short_term.Summary:
     return short_term.Summary(
         id=version,
@@ -27,6 +28,7 @@ def _summary(
         topic=topic,
         open_items=open_items,
         tone=tone,
+        stale=stale,
     )
 
 
@@ -94,6 +96,21 @@ def test_plan_summary_incremental_and_full_refresh_every_fifth():
     )
 
 
+def test_plan_summary_stale_latest_forces_full_refresh():
+    stale_latest = _summary(version=2, range_end=8, stale=True)
+    plan = short_term._plan_summary(
+        stale_latest,
+        first_overflow=1,
+        overflow_end=12,
+        new_turn_count=4,
+        batch_turns=4,
+        refresh_every=5,
+    )
+    assert plan == short_term._SummaryPlan(
+        version=3, range_start=1, range_end=12, full_refresh=True, raw_start=1
+    )
+
+
 def test_parse_summary_payload_valid_and_invalid():
     assert short_term._parse_summary_payload(
         '{"topic": " 话题 ", "open_items": "无", "tone": "平静"}'
@@ -134,7 +151,32 @@ def test_build_summary_prompt_full_refresh_drops_previous_summary():
     )
     assert "最原始原文" in prompt
     assert "全量重摘" in prompt
+    assert "不要参考旧摘要" in prompt
     assert "旧话题" not in prompt and "旧未决" not in prompt and "旧情绪" not in prompt
+
+
+def test_build_summary_prompt_first_version_wording():
+    prompt = short_term._build_summary_prompt(
+        raw_turns="[第1轮]\nuser: 第一版原文",
+        previous=None,
+        full_refresh=False,
+        max_tokens=400,
+    )
+    assert "首次摘要" in prompt
+    assert "上一版摘要" not in prompt
+    assert "第一版原文" in prompt
+
+
+def test_format_turns_groups_by_turn_index():
+    rows = [
+        (1, "user", "u1"),
+        (1, "assistant", "a1"),
+        (2, "user", "u2"),
+    ]
+    assert short_term._format_turns(rows) == (
+        "[第1轮]\nuser: u1\nassistant: a1\n[第2轮]\nuser: u2"
+    )
+    assert short_term._format_turns([]) == "（无）"
 
 
 class _FakeCompletions:
@@ -258,3 +300,65 @@ def test_generate_summary_rejects_partial_and_oversize(monkeypatch):
             )
         )
     assert client.chat.completions.calls == 3
+
+
+def test_generate_summary_api_exception_fails_fast(monkeypatch):
+    client = _patch_llm(
+        monkeypatch,
+        [
+            RuntimeError("boom"),
+            _response('{"topic": "a", "open_items": "b", "tone": "c"}'),
+        ],
+    )
+    with pytest.raises(short_term.SummarizeError):
+        asyncio.run(
+            short_term._generate_summary(
+                "prompt",
+                version=1,
+                range_start=1,
+                range_end=4,
+                full_refresh=False,
+                max_tokens=400,
+            )
+        )
+    assert client.chat.completions.calls == 1
+
+
+def test_generate_summary_empty_choices_and_bad_json_retry(monkeypatch):
+    empty = SimpleNamespace(
+        choices=[],
+        usage=SimpleNamespace(completion_tokens_details=None, completion_tokens=0),
+    )
+    client = _patch_llm(
+        monkeypatch,
+        [empty, _response('{"topic": "a", "open_items": "b", "tone": "c"}')],
+    )
+    result = asyncio.run(
+        short_term._generate_summary(
+            "prompt",
+            version=1,
+            range_start=1,
+            range_end=4,
+            full_refresh=False,
+            max_tokens=400,
+        )
+    )
+    assert result == ("a", "b", "c")
+    assert client.chat.completions.calls == 2
+
+    bad = _patch_llm(
+        monkeypatch,
+        [_response('{"topic": "a"}') for _ in range(3)],
+    )
+    with pytest.raises(short_term.SummarizeError):
+        asyncio.run(
+            short_term._generate_summary(
+                "prompt",
+                version=1,
+                range_start=1,
+                range_end=4,
+                full_refresh=False,
+                max_tokens=400,
+            )
+        )
+    assert bad.chat.completions.calls == 3

@@ -122,6 +122,19 @@ class Settings(BaseSettings):
             raise ValueError("REWRITE_CONTEXT_TURNS 必须在 3~5 内")
         return value
 
+    @field_validator(
+        "short_term_window_turns",
+        "summary_batch_turns",
+        "summary_max_tokens",
+        "summary_full_refresh_every",
+    )
+    @classmethod
+    def _short_term_positive(cls, value: int) -> int:
+        """窗口/批量/限长/全量重摘周期都必须为正，0 会让触发条件恒真或窗口为空。"""
+        if value < 1:
+            raise ValueError("短期记忆相关配置必须 >= 1")
+        return value
+
 
 def get_settings() -> Settings:
     """构造并返回配置对象。"""

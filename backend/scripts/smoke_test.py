@@ -2786,13 +2786,12 @@ async def probe_short_term() -> int:
     async def scripted(
         session_id: int,
         responses: list[Any],
-        conn: AsyncConnection | None = None,
     ):
         fake = _FakeClient(responses)
         original = short_term.make_deepseek_client
         short_term.make_deepseek_client = lambda cfg: fake
         try:
-            result = await short_term.maybe_summarize(session_id, conn=conn)
+            result = await short_term.maybe_summarize(session_id)
         finally:
             short_term.make_deepseek_client = original
         return fake, result
@@ -3025,6 +3024,44 @@ async def probe_short_term() -> int:
         if actual_ranges != expected_ranges or any(row[6] for row in rows):
             failures.append("summaries 版本链或 range 不正确 / stale 非 false")
 
+        print("\n=== 上一版 stale → 强制全量重摘（不滚动旧摘要）===")
+        stale_session = await create_session("short_term stale probe", 16)
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "INSERT INTO summaries (session_id, version, range_start, "
+                "range_end, topic, open_items, tone, stale) "
+                "VALUES (%s, 1, 1, 4, '旧stale话题', '旧stale未决', "
+                "'旧stale情绪', true)",
+                (stale_session,),
+            )
+        records.clear()
+        fake_stale, stale_result = await scripted(
+            stale_session, [_FakeResponse(payload("stale-v2"))]
+        )
+        stale_prompt = fake_stale.chat.completions.kwargs[0]["messages"][0]["content"]
+        stale_logged = any("full_refresh=True" in msg for msg in records)
+        stale_ok = (
+            stale_result is not None
+            and stale_result.version == 2
+            and (stale_result.range_start, stale_result.range_end) == (1, 8)
+            and user_text(1) in stale_prompt
+            and assistant_text(8) in stale_prompt
+            and "旧stale话题" not in stale_prompt
+            and "旧stale未决" not in stale_prompt
+            and "旧stale情绪" not in stale_prompt
+            and stale_logged
+        )
+        print(
+            f"  version={stale_result.version if stale_result else None} "
+            f"range={stale_result.range_start if stale_result else None}-"
+            f"{stale_result.range_end if stale_result else None} "
+            f"用原文重摘={user_text(1) in stale_prompt} "
+            f"丢弃旧 stale 摘要={'旧stale话题' not in stale_prompt} "
+            f"full_refresh=True={stale_logged}"
+        )
+        if not stale_ok:
+            failures.append("上一版 stale 时未强制全量重摘（会滚入已撤回事实）")
+
         print("\n=== 窗口：最近 8 轮完整原文（16 条）===")
         window = await short_term.build_window(session_id)
         turn_indices = [message.turn_index for message in window]
@@ -3051,15 +3088,21 @@ async def probe_short_term() -> int:
         class _Rollback(Exception):
             pass
 
+        draft = None
+        fake_tx = None
         try:
+            fake_tx = _FakeClient([_FakeResponse(payload("TX"))])
+            original_client = short_term.make_deepseek_client
+            short_term.make_deepseek_client = lambda cfg: fake_tx
+            try:
+                draft = await short_term.prepare_summary(rollback_session)
+            finally:
+                short_term.make_deepseek_client = original_client
             async with connection() as rb_conn:
                 try:
                     async with transaction(rb_conn):
-                        fake_tx, _tx_result = await scripted(
-                            rollback_session,
-                            [_FakeResponse(payload("TX"))],
-                            conn=rb_conn,
-                        )
+                        if draft is not None:
+                            await short_term.persist_summary(rb_conn, draft)
                         raise _Rollback
                 except _Rollback:
                     pass
@@ -3067,13 +3110,17 @@ async def probe_short_term() -> int:
         except Exception as exc:  # noqa: BLE001 - 记录真实失败
             failures.append(f"同事务回滚检查异常：{type(exc).__name__}: {exc}")
             tx_rows = []
-            fake_tx = None
         print(
-            f"  模拟生成调用了 LLM={bool(fake_tx and fake_tx.chat.completions.calls == 1)}；"
-            f"回滚后 summaries 残留={len(tx_rows)}"
+            f"  事务外生成调用了 LLM={bool(fake_tx and fake_tx.chat.completions.calls == 1)}"
+            f" draft={draft is not None}；回滚后 summaries 残留={len(tx_rows)}"
         )
-        if tx_rows or not fake_tx or fake_tx.chat.completions.calls != 1:
-            failures.append("maybe_summarize(conn=...) 未遵守外层事务回滚")
+        if (
+            tx_rows
+            or draft is None
+            or not fake_tx
+            or fake_tx.chat.completions.calls != 1
+        ):
+            failures.append("persist_summary(conn=...) 未遵守外层事务回滚")
     finally:
         short_term_logger.removeHandler(handler)
         short_term_logger.setLevel(previous_level)

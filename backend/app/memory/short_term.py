@@ -14,6 +14,7 @@ import logging
 from dataclasses import dataclass
 
 from psycopg import AsyncConnection
+from psycopg.errors import IntegrityError
 
 from app.clients import make_deepseek_client
 from app.config import get_settings
@@ -52,6 +53,18 @@ class SummarizeError(RuntimeError):
 
 
 @dataclass(frozen=True)
+class SummaryDraft:
+    session_id: int
+    version: int
+    range_start: int
+    range_end: int
+    topic: str
+    open_items: str
+    tone: str
+    full_refresh: bool
+
+
+@dataclass(frozen=True)
 class _SummaryPlan:
     version: int
     range_start: int
@@ -69,12 +82,16 @@ def _plan_summary(
     batch_turns: int,
     refresh_every: int,
 ) -> _SummaryPlan | None:
-    """纯触发规则：攒够一批才出下一版；每 refresh_every 版从原文全量重摘。"""
+    """纯触发规则：攒够一批才出下一版；stale 旧摘要或每 refresh_every 版全量重摘。"""
     if new_turn_count < batch_turns:
         return None
     version = latest.version + 1 if latest is not None else 1
     range_start = latest.range_start if latest is not None else first_overflow
-    full_refresh = refresh_every > 0 and version % refresh_every == 0
+    # 上一版若已被 T3.10 标 stale，绝不能把可能含已撤回事实的旧摘要滚进新版本；
+    # 必须回到原文全量重摘，产出一版非 stale 的新摘要（§5.8 反复活）。
+    full_refresh = (latest is not None and latest.stale) or (
+        refresh_every > 0 and version % refresh_every == 0
+    )
     raw_start = range_start if full_refresh or latest is None else latest.range_end + 1
     return _SummaryPlan(
         version=version,
@@ -155,12 +172,18 @@ def _build_summary_prompt(
             f"未决事项：{previous.open_items}\n"
             f"情绪基调：{previous.tone}\n"
         )
-    mode = (
-        "这是全量重摘：只依据下面的全部原文重新生成，不要参考旧摘要。"
-        if full_refresh
-        else "把上一版摘要与下面的新增原文合并成新的滚动摘要。"
-    )
-    raw_label = "全部溢出轮次原文" if full_refresh else "本轮新增溢出轮次原文"
+    if full_refresh:
+        mode = "这是全量重摘：只依据下面的全部原文重新生成，不要参考旧摘要。"
+        basis = "3. 只依据下面给出的原文，不编造未出现的信息。\n"
+        raw_label = "全部溢出轮次原文"
+    elif previous is None:
+        mode = "这是首次摘要：依据下面的溢出轮次原文生成摘要。"
+        basis = "3. 只依据下面给出的原文，不编造未出现的信息。\n"
+        raw_label = "溢出轮次原文"
+    else:
+        mode = "把上一版摘要与下面的新增原文合并成新的滚动摘要。"
+        basis = "3. 只依据给定原文与已有摘要，不编造未出现的信息。\n"
+        raw_label = "本轮新增溢出轮次原文"
     return (
         "你在做短期记忆滚动摘要。只输出 json，不要解释。\n"
         '格式样例：{"topic": "话题摘要", "open_items": "未决事项摘要", '
@@ -170,7 +193,7 @@ def _build_summary_prompt(
         "没有未决事项就写“无”。\n"
         "2. 不重述长期档案 facts 中的事实；尤其不得重述已撤回（retracted）"
         "或已更新（superseded）的事实。\n"
-        "3. 只依据给定原文与已有摘要，不编造未出现的信息。\n\n"
+        f"{basis}\n"
         f"{previous_block}"
         f"<<<{raw_label}>>>\n{raw_turns}\n<<<结束>>>"
     )
@@ -250,14 +273,19 @@ async def _generate_summary(
     raise SummarizeError("summarize LLM returned no valid summary")
 
 
-async def _maybe_summarize(session_id: int, conn: AsyncConnection) -> Summary | None:
+async def prepare_summary(session_id: int) -> SummaryDraft | None:
+    """读 DB + 调 LLM 生成摘要草稿，不写库；未达阈值返回 `None`。
+
+    LLM 调用期间不持有 PostgreSQL 事务（风险 11）；T3.9 可在事务外调用本函数，
+    再在调用方事务内用 `persist_summary(conn, draft)` 与 `stage=done` 一起提交。
+    """
     cfg = get_settings()
     window_turns = cfg.short_term_window_turns
     batch_turns = cfg.summary_batch_turns
     refresh_every = cfg.summary_full_refresh_every
     max_tokens = cfg.summary_max_tokens
 
-    async with conn.cursor() as cur:
+    async with connection() as conn, conn.cursor() as cur:
         await cur.execute(
             "SELECT max(turn_index) FROM turns WHERE session_id = %s",
             (session_id,),
@@ -346,34 +374,7 @@ async def _maybe_summarize(session_id: int, conn: AsyncConnection) -> Summary | 
         full_refresh=plan.full_refresh,
         max_tokens=max_tokens,
     )
-
-    async with transaction(conn), conn.cursor() as cur:
-        await cur.execute(
-            "INSERT INTO summaries (session_id, version, range_start, "
-            "range_end, topic, open_items, tone) "
-            "VALUES (%s, %s, %s, %s, %s, %s, %s) "
-            "RETURNING id, stale, stale_reason",
-            (
-                session_id,
-                plan.version,
-                plan.range_start,
-                plan.range_end,
-                topic,
-                open_items,
-                tone,
-            ),
-        )
-        inserted = await cur.fetchone()
-    logger.info(
-        "summary written session=%s version=%d range=%d-%d full_refresh=%s",
-        session_id,
-        plan.version,
-        plan.range_start,
-        plan.range_end,
-        plan.full_refresh,
-    )
-    return Summary(
-        id=int(inserted[0]),
+    return SummaryDraft(
         session_id=session_id,
         version=plan.version,
         range_start=plan.range_start,
@@ -381,20 +382,63 @@ async def _maybe_summarize(session_id: int, conn: AsyncConnection) -> Summary | 
         topic=topic,
         open_items=open_items,
         tone=tone,
+        full_refresh=plan.full_refresh,
+    )
+
+
+async def persist_summary(conn: AsyncConnection, draft: SummaryDraft) -> Summary:
+    """把摘要草稿写入 `summaries`；传入调用方连接，外层已有事务时退化为 savepoint。"""
+    try:
+        async with transaction(conn), conn.cursor() as cur:
+            await cur.execute(
+                "INSERT INTO summaries (session_id, version, range_start, "
+                "range_end, topic, open_items, tone) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s) "
+                "RETURNING id, stale, stale_reason",
+                (
+                    draft.session_id,
+                    draft.version,
+                    draft.range_start,
+                    draft.range_end,
+                    draft.topic,
+                    draft.open_items,
+                    draft.tone,
+                ),
+            )
+            inserted = await cur.fetchone()
+    except IntegrityError as exc:
+        raise SummarizeError("summarize version conflict") from exc
+    logger.info(
+        "summary written session=%s version=%d range=%d-%d full_refresh=%s",
+        draft.session_id,
+        draft.version,
+        draft.range_start,
+        draft.range_end,
+        draft.full_refresh,
+    )
+    return Summary(
+        id=int(inserted[0]),
+        session_id=draft.session_id,
+        version=draft.version,
+        range_start=draft.range_start,
+        range_end=draft.range_end,
+        topic=draft.topic,
+        open_items=draft.open_items,
+        tone=draft.tone,
         stale=bool(inserted[1]),
         stale_reason=inserted[2],
     )
 
 
-async def maybe_summarize(
-    session_id: int, conn: AsyncConnection | None = None
-) -> Summary | None:
+async def maybe_summarize(session_id: int) -> Summary | None:
     """溢出轮次攒够一批才生成滚动摘要；未达阈值返回 `None`。
 
-    传入 `conn` 时复用该连接（外层已有事务则 `transaction(conn)` 退化为 savepoint，
-    供 T3.9 把摘要写入与 `stage=done` 放进同一 PostgreSQL 事务，§5.6 第 4 条）。
+    LLM 生成（`prepare_summary`）与写库（`persist_summary`）分离，LLM 调用期间
+    不持有数据库事务；T3.9 需要把摘要写入与 `stage=done` 放进同一事务时，在事务外
+    调 `prepare_summary`，事务内调 `persist_summary(conn, draft)`（§5.6 第 4 条）。
     """
-    if conn is not None:
-        return await _maybe_summarize(session_id, conn)
-    async with connection() as own_conn:
-        return await _maybe_summarize(session_id, own_conn)
+    draft = await prepare_summary(session_id)
+    if draft is None:
+        return None
+    async with connection() as conn:
+        return await persist_summary(conn, draft)
