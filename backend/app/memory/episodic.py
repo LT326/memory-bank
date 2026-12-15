@@ -13,7 +13,16 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 
-from app.clients import make_deepseek_client, make_milvus_client
+from openai import AsyncOpenAI
+
+from app.clients import (
+    AppClients,
+    async_client_ctx,
+    get_shared_clients,
+    make_deepseek_client,
+    make_milvus_client,
+    milvus_client_ctx,
+)
 from app.config import Settings, get_settings
 from app.db import connection
 from app.embedding import embed_texts
@@ -213,33 +222,44 @@ def _search_path(
 
 
 async def recall_paths(
-    queries: Sequence[str], cfg: Settings | None = None
+    queries: Sequence[str],
+    cfg: Settings | None = None,
+    *,
+    clients: AppClients | None = None,
 ) -> dict[tuple[int, str], list[Hit]]:
     """每个检索式 × 每一路召回；每一路都按 `kind` 分别召回（§5.3 第 3 步）。
 
     chunk 取 `max(RETRIEVE_CANDIDATES, RETRIEVE_CHUNK_MIN)`、fact 只取
     `RETRIEVE_FACT_CANDIDATES`——fact 配额小是防短文本霸榜（风险 30）；chunk 侧用 max 兜底，
     保证 `.env` 注释承诺的"候选池 chunk 保底"在调参后依然成立（§C V4：合并后保底）。
+    `clients` 可注入共享实例（§C V41）；未注入时优先共享实例，否则临时新建并关闭。
     """
     cfg = cfg or get_settings()
-    client = make_milvus_client(cfg)
-    vectors = await embed_texts(list(queries))
+    dashscope = clients.dashscope if clients is not None else None
+    if dashscope is None:
+        shared = get_shared_clients()
+        dashscope = shared.dashscope if shared is not None else None
     chunk_limit = max(cfg.retrieve_candidates, cfg.retrieve_chunk_min)
 
     hits: dict[tuple[int, str], list[Hit]] = {}
-    for index, (query, vector) in enumerate(zip(queries, vectors, strict=True)):
-        # §C V18：两路 sparse 喂"检索式 + 标识符去分隔符变体"，与写入侧 text_raw 对齐，
-        # 使"文档无分隔符 + 查询带分隔符"也能命中（dense 路不拼，避免稀释语义）
-        lexical = build_text_raw(query)
-        for path in PATHS:
-            data = vector if path == "dense" else lexical
-            path_hits: list[Hit] = []
-            for kind, limit in (
-                ("chunk", chunk_limit),
-                ("fact", cfg.retrieve_fact_candidates),
-            ):
-                path_hits.extend(_search_path(client, cfg, path, data, kind, limit))
-            hits[(index, path)] = path_hits
+    with milvus_client_ctx(cfg, clients, make_milvus_client) as client:
+        if dashscope is not None:
+            vectors = await embed_texts(list(queries), client=dashscope)
+        else:
+            vectors = await embed_texts(list(queries))
+        for index, (query, vector) in enumerate(zip(queries, vectors, strict=True)):
+            # §C V18：两路 sparse 喂"检索式 + 标识符去分隔符变体"，与写入侧 text_raw 对齐，
+            # 使"文档无分隔符 + 查询带分隔符"也能命中（dense 路不拼，避免稀释语义）
+            lexical = build_text_raw(query)
+            for path in PATHS:
+                data = vector if path == "dense" else lexical
+                path_hits: list[Hit] = []
+                for kind, limit in (
+                    ("chunk", chunk_limit),
+                    ("fact", cfg.retrieve_fact_candidates),
+                ):
+                    path_hits.extend(_search_path(client, cfg, path, data, kind, limit))
+                hits[(index, path)] = path_hits
     return hits
 
 
@@ -276,16 +296,21 @@ def _parse_rewrite_payload(content: str) -> list[str] | None:
     return cleaned[:MAX_REWRITE_QUERIES]
 
 
-async def rewrite_queries(message: str, recent_turns: list[str]) -> list[str]:
+async def rewrite_queries(
+    message: str,
+    recent_turns: list[str],
+    *,
+    client: AsyncOpenAI | None = None,
+) -> list[str]:
     """§5.3 第 1 步：当前消息 + 最近 3~5 轮原文 → 1~3 个检索式（非思考 JSON）。
 
     强制关思考、`temperature=0`、`max_tokens` 显式设、prompt 含 `json` 字样与格式样例
     （§6.2 第 1、3、4 条）；content 只剩空格或 schema 不符时重试；`finish_reason != stop`
     视为 partial 不使用（第 5 条）。**任何失败都返回空列表**——辅助调用失败不能打断主聊天
     链路（§6.2 第 9 条、风险 13），降级由调用方决定。
+    `client` 可注入共享客户端（§C V41）。
     """
     cfg = get_settings()
-    client = make_deepseek_client(cfg)
     recent = (
         "\n".join(
             _clip(turn, MAX_REWRITE_INPUT_CHARS)
@@ -305,48 +330,50 @@ async def rewrite_queries(message: str, recent_turns: list[str]) -> list[str]:
         "<<<结束>>>"
     )
 
-    for attempt in range(1, MAX_REWRITE_ATTEMPTS + 1):
-        try:
-            response = await client.chat.completions.create(
-                model=cfg.deepseek_aux_model,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0,
-                max_tokens=1024,
-                response_format={"type": "json_object"},
-                extra_body={"thinking": {"type": "disabled"}},
+    async with async_client_ctx(cfg, client, "deepseek", make_deepseek_client) as llm:
+        for attempt in range(1, MAX_REWRITE_ATTEMPTS + 1):
+            try:
+                response = await llm.chat.completions.create(
+                    model=cfg.deepseek_aux_model,
+                    messages=[{"role": "user", "content": prompt}],
+                    temperature=0,
+                    max_tokens=1024,
+                    response_format={"type": "json_object"},
+                    extra_body={"thinking": {"type": "disabled"}},
+                )
+            except Exception as exc:  # noqa: BLE001 - 辅助调用失败不能打断主聊天链路
+                # 只记异常类型，不记 prompt 原文（里面是用户对话）
+                logger.warning("rewrite 调用失败：%s", type(exc).__name__)
+                return []
+            if not response.choices:
+                continue
+            choice = response.choices[0]
+            content = choice.message.content or ""
+            details = getattr(response.usage, "completion_tokens_details", None)
+            reasoning_tokens = (
+                getattr(details, "reasoning_tokens", None) if details else None
             )
-        except Exception as exc:  # noqa: BLE001 - 辅助调用失败不能打断主聊天链路
-            # 只记异常类型，不记 prompt 原文（里面是用户对话）
-            logger.warning("rewrite 调用失败：%s", type(exc).__name__)
-            return []
-        if not response.choices:
-            continue
-        choice = response.choices[0]
-        content = choice.message.content or ""
-        details = getattr(response.usage, "completion_tokens_details", None)
-        reasoning_tokens = (
-            getattr(details, "reasoning_tokens", None) if details else None
-        )
-        logger.info(
-            "rewrite attempt=%d finish_reason=%s reasoning_tokens=%s content_blank=%s",
-            attempt,
-            choice.finish_reason,
-            reasoning_tokens,
-            not content.strip(),
-        )
-        if reasoning_tokens not in (None, 0):
-            logger.error("rewrite 漏关思考：reasoning_tokens=%s", reasoning_tokens)
-        if choice.finish_reason != "stop":
-            logger.warning(
-                "rewrite partial：finish_reason=%s，不使用", choice.finish_reason
+            logger.info(
+                "rewrite attempt=%d finish_reason=%s reasoning_tokens=%s "
+                "content_blank=%s",
+                attempt,
+                choice.finish_reason,
+                reasoning_tokens,
+                not content.strip(),
             )
-            return []
-        if not content.strip():
-            continue
-        queries = _parse_rewrite_payload(content)
-        if queries is None:
-            continue
-        return queries
+            if reasoning_tokens not in (None, 0):
+                logger.error("rewrite 漏关思考：reasoning_tokens=%s", reasoning_tokens)
+            if choice.finish_reason != "stop":
+                logger.warning(
+                    "rewrite partial：finish_reason=%s，不使用", choice.finish_reason
+                )
+                return []
+            if not content.strip():
+                continue
+            queries = _parse_rewrite_payload(content)
+            if queries is None:
+                continue
+            return queries
     logger.warning("rewrite 失败：%d 次尝试均未得到合法检索式", MAX_REWRITE_ATTEMPTS)
     return []
 
@@ -474,16 +501,19 @@ async def retrieve(
     queries: str | Sequence[str],
     time_range: tuple[int, int] | None = None,
     cfg: Settings | None = None,
+    *,
+    clients: AppClients | None = None,
 ) -> list[Recall]:
     """检索主流程。
 
     `queries` 是第 1 步改写产出的 1~3 个检索式；`time_range` 是 epoch 秒的闭区间
     `[start, end]`（墙钟时间窗，跨会话可比，§C V33），为 `None` 表示解析不出时间表达式，
     α 项不生效、只做 recency 级 tie-break。
+    `clients` 可注入共享客户端（§C V41）。
     """
     cfg = cfg or get_settings()
     query_list = [queries] if isinstance(queries, str) else list(queries)
-    pool = rrf_fuse(await recall_paths(query_list, cfg), cfg)
+    pool = rrf_fuse(await recall_paths(query_list, cfg, clients=clients), cfg)
 
     floor = cfg.retrieve_cosine_floor
     for recall in pool:

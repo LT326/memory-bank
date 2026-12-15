@@ -15,11 +15,12 @@ import json
 import logging
 from dataclasses import dataclass
 
+from openai import AsyncOpenAI
 from psycopg import AsyncConnection
 from psycopg.errors import IntegrityError
 
 from app import predicates
-from app.clients import make_deepseek_client
+from app.clients import async_client_ctx, make_deepseek_client
 from app.config import get_settings
 from app.db import connection, transaction
 
@@ -212,69 +213,73 @@ async def _generate_reflection(
     range_start: int,
     range_end: int,
     full_recompute: bool,
+    client: AsyncOpenAI | None = None,
 ) -> str:
     cfg = get_settings()
-    client = make_deepseek_client(cfg)
-    for attempt in range(1, MAX_REFLECTION_ATTEMPTS + 1):
-        try:
-            response = await client.chat.completions.create(
-                model=cfg.deepseek_aux_model,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0,
-                max_tokens=REFLECTION_MAX_TOKENS,
-                response_format={"type": "json_object"},
-                extra_body={"thinking": {"type": "disabled"}},
+    async with async_client_ctx(cfg, client, "deepseek", make_deepseek_client) as llm:
+        for attempt in range(1, MAX_REFLECTION_ATTEMPTS + 1):
+            try:
+                response = await llm.chat.completions.create(
+                    model=cfg.deepseek_aux_model,
+                    messages=[{"role": "user", "content": prompt}],
+                    temperature=0,
+                    max_tokens=REFLECTION_MAX_TOKENS,
+                    response_format={"type": "json_object"},
+                    extra_body={"thinking": {"type": "disabled"}},
+                )
+            except Exception as exc:
+                logger.warning("reflection 调用失败：%s", type(exc).__name__)
+                raise ReflectError("reflection LLM call failed") from exc
+            if not response.choices:
+                continue
+            choice = response.choices[0]
+            content = choice.message.content or ""
+            usage = getattr(response, "usage", None)
+            details = getattr(usage, "completion_tokens_details", None)
+            reasoning_tokens = (
+                getattr(details, "reasoning_tokens", None) if details else None
             )
-        except Exception as exc:
-            logger.warning("reflection 调用失败：%s", type(exc).__name__)
-            raise ReflectError("reflection LLM call failed") from exc
-        if not response.choices:
-            continue
-        choice = response.choices[0]
-        content = choice.message.content or ""
-        usage = getattr(response, "usage", None)
-        details = getattr(usage, "completion_tokens_details", None)
-        reasoning_tokens = (
-            getattr(details, "reasoning_tokens", None) if details else None
-        )
-        completion_tokens = getattr(usage, "completion_tokens", None)
-        logger.info(
-            "reflection attempt=%d version=%d range=%d-%d full_recompute=%s "
-            "finish_reason=%s reasoning_tokens=%s completion_tokens=%s "
-            "content_blank=%s",
-            attempt,
-            version,
-            range_start,
-            range_end,
-            full_recompute,
-            choice.finish_reason,
-            reasoning_tokens,
-            completion_tokens,
-            not content.strip(),
-        )
-        if reasoning_tokens not in (None, 0):
-            logger.error("reflection 漏关思考：reasoning_tokens=%s", reasoning_tokens)
-        if choice.finish_reason != "stop":
-            logger.warning(
-                "reflection partial：finish_reason=%s，不使用", choice.finish_reason
-            )
-            raise ReflectError(f"reflection partial: {choice.finish_reason}")
-        if (
-            isinstance(completion_tokens, int)
-            and completion_tokens > REFLECTION_MAX_TOKENS
-        ):
-            logger.warning(
-                "reflection 超长：completion_tokens=%s > max_tokens=%s",
+            completion_tokens = getattr(usage, "completion_tokens", None)
+            logger.info(
+                "reflection attempt=%d version=%d range=%d-%d full_recompute=%s "
+                "finish_reason=%s reasoning_tokens=%s completion_tokens=%s "
+                "content_blank=%s",
+                attempt,
+                version,
+                range_start,
+                range_end,
+                full_recompute,
+                choice.finish_reason,
+                reasoning_tokens,
                 completion_tokens,
-                REFLECTION_MAX_TOKENS,
+                not content.strip(),
             )
-            continue
-        if not content.strip():
-            continue
-        parsed = _parse_reflection_payload(content)
-        if parsed is None:
-            continue
-        return parsed
+            if reasoning_tokens not in (None, 0):
+                logger.error(
+                    "reflection 漏关思考：reasoning_tokens=%s", reasoning_tokens
+                )
+            if choice.finish_reason != "stop":
+                logger.warning(
+                    "reflection partial：finish_reason=%s，不使用",
+                    choice.finish_reason,
+                )
+                raise ReflectError(f"reflection partial: {choice.finish_reason}")
+            if (
+                isinstance(completion_tokens, int)
+                and completion_tokens > REFLECTION_MAX_TOKENS
+            ):
+                logger.warning(
+                    "reflection 超长：completion_tokens=%s > max_tokens=%s",
+                    completion_tokens,
+                    REFLECTION_MAX_TOKENS,
+                )
+                continue
+            if not content.strip():
+                continue
+            parsed = _parse_reflection_payload(content)
+            if parsed is None:
+                continue
+            return parsed
     logger.warning(
         "reflection 失败：%d 次尝试均未得到合法 JSON", MAX_REFLECTION_ATTEMPTS
     )
@@ -286,6 +291,7 @@ async def prepare_reflection(
     *,
     force: bool = False,
     range_end: int | None = None,
+    client: AsyncOpenAI | None = None,
 ) -> ReflectionDraft | None:
     """读 DB + 调 LLM 生成反思画像草稿，不写库；未到触发轮次返回 `None`。
 
@@ -374,6 +380,7 @@ async def prepare_reflection(
         range_start=plan.range_start,
         range_end=plan.range_end,
         full_recompute=plan.full_recompute,
+        client=client,
     )
     return ReflectionDraft(
         session_id=session_id,
@@ -437,6 +444,7 @@ async def maybe_reflect(
     *,
     force: bool = False,
     range_end: int | None = None,
+    client: AsyncOpenAI | None = None,
 ) -> Reflection | None:
     """跨过新边界或最新版 stale 时生成/更新反思画像；否则返回 `None`。
 
@@ -444,7 +452,9 @@ async def maybe_reflect(
     T3.9 在事务内调用 `persist_reflection(conn, draft)` 可与 `stage=done` 同提交。
     T3.10 重算可传 `force=True, range_end=job.range_end` 强制对齐区间。
     """
-    draft = await prepare_reflection(session_id, force=force, range_end=range_end)
+    draft = await prepare_reflection(
+        session_id, force=force, range_end=range_end, client=client
+    )
     if draft is None:
         return None
     async with connection() as conn:

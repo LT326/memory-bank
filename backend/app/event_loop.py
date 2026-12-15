@@ -18,3 +18,14 @@ def use_selector_event_loop() -> None:
     policy = getattr(asyncio, "WindowsSelectorEventLoopPolicy", None)
     if policy is not None:
         asyncio.set_event_loop_policy(policy())
+
+
+def selector_loop_factory() -> asyncio.AbstractEventLoop:
+    """uvicorn 自定义 loop 入口：`uvicorn.run(..., loop="app.event_loop:selector_loop_factory")`。
+
+    uvicorn 0.56 的 asyncio loop factory 在 Windows 上无视 policy 直接返回
+    ProactorEventLoop；经自定义 `loop` 入口传本函数（uvicorn 把它直接交给
+    asyncio Runner 的 `loop_factory`，要求无参调用返回循环实例），确保 lifespan 与
+    psycopg3 异步共用 SelectorEventLoop（§C V21）。
+    """
+    return asyncio.SelectorEventLoop()

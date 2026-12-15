@@ -13,12 +13,19 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 import re
+import socket
+import subprocess
 import sys
+import tempfile
+import time as time_module
 from datetime import date, datetime, time, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
+import httpx2
 import openai
 from psycopg import AsyncConnection
 from psycopg.errors import CheckViolation, UniqueViolation
@@ -4734,6 +4741,383 @@ async def probe_stale() -> int:
     return 0
 
 
+async def _chat_probe_cleanup(cfg: Any, session_ids: list[int]) -> dict[str, int]:
+    """清理聊天探针创建的 session 及其派生数据（facts / chunks / Milvus）。"""
+    residue = {
+        "sessions": 0,
+        "turns": 0,
+        "chunks": 0,
+        "facts": 0,
+        "jobs": 0,
+    }
+    if not session_ids:
+        return residue
+    milvus = make_milvus_client(cfg)
+    chunk_ids: list[int] = []
+    fact_ids: list[int] = []
+    try:
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT id FROM turns WHERE session_id = ANY(%s)", (session_ids,)
+            )
+            turn_ids = [int(row[0]) for row in await cur.fetchall()]
+            await cur.execute(
+                "SELECT c.id FROM chunks c JOIN turns t ON t.id = c.turn_id "
+                "WHERE t.session_id = ANY(%s)",
+                (session_ids,),
+            )
+            chunk_ids = [int(row[0]) for row in await cur.fetchall()]
+            if turn_ids:
+                await cur.execute(
+                    "SELECT id FROM facts WHERE evidence_turn_id = ANY(%s)",
+                    (turn_ids,),
+                )
+                fact_ids = [int(row[0]) for row in await cur.fetchall()]
+            if fact_ids:
+                await cur.execute(
+                    "UPDATE summaries SET stale_reason = NULL "
+                    "WHERE stale_reason = ANY(%s)",
+                    (fact_ids,),
+                )
+                await cur.execute(
+                    "UPDATE reflections SET stale_reason = NULL "
+                    "WHERE stale_reason = ANY(%s)",
+                    (fact_ids,),
+                )
+                await cur.execute(
+                    "UPDATE facts SET supersedes_id = NULL "
+                    "WHERE id = ANY(%s) OR supersedes_id = ANY(%s)",
+                    (fact_ids, fact_ids),
+                )
+                await cur.execute("DELETE FROM facts WHERE id = ANY(%s)", (fact_ids,))
+            await cur.execute("DELETE FROM sessions WHERE id = ANY(%s)", (session_ids,))
+        ids = sorted(set(chunk_ids) | set(fact_ids))
+        if ids:
+            milvus.delete(cfg.milvus_collection, ids=ids)
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT count(*) FROM sessions WHERE id = ANY(%s)", (session_ids,)
+            )
+            residue["sessions"] = int((await cur.fetchone())[0])
+            await cur.execute(
+                "SELECT count(*) FROM turns WHERE session_id = ANY(%s)",
+                (session_ids,),
+            )
+            residue["turns"] = int((await cur.fetchone())[0])
+            await cur.execute(
+                "SELECT count(*) FROM chunks WHERE session_id = ANY(%s)",
+                (session_ids,),
+            )
+            residue["chunks"] = int((await cur.fetchone())[0])
+            await cur.execute(
+                "SELECT count(*) FROM memory_jobs WHERE session_id = ANY(%s)",
+                (session_ids,),
+            )
+            residue["jobs"] = int((await cur.fetchone())[0])
+            if fact_ids:
+                await cur.execute(
+                    "SELECT count(*) FROM facts WHERE id = ANY(%s)", (fact_ids,)
+                )
+                residue["facts"] = int((await cur.fetchone())[0])
+    finally:
+        close = getattr(milvus, "close", None)
+        if callable(close):
+            close()
+    return residue
+
+
+def _post_chat_sse(
+    base_url: str, payload: dict[str, Any]
+) -> tuple[int, dict[str, str], list[tuple[str, dict[str, Any]]]]:
+    """同步发 POST /api/chat 并收集 SSE 事件（在探针里用 to_thread 调用）。"""
+    events: list[tuple[str, dict[str, Any]]] = []
+    with (
+        httpx2.Client(timeout=300.0) as client,
+        client.stream("POST", f"{base_url}/api/chat", json=payload) as response,
+    ):
+        status = response.status_code
+        headers = {key.lower(): value for key, value in response.headers.items()}
+        if status != 200:
+            return status, headers, events
+        current_event = ""
+        for raw_line in response.iter_lines():
+            line = raw_line.decode("utf-8") if isinstance(raw_line, bytes) else raw_line
+            if line.startswith("event: "):
+                current_event = line[len("event: ") :].strip()
+            elif line.startswith("data: "):
+                data = line[len("data: ") :]
+                try:
+                    parsed = json.loads(data)
+                except ValueError:
+                    parsed = {"_raw": data}
+                events.append((current_event, parsed))
+                current_event = ""
+    return status, headers, events
+
+
+async def probe_chat() -> int:
+    """T4.1：/api/chat SSE、reasoning 折叠、落库、worker 处理、跨轮入队边界。"""
+    cfg = get_settings()
+    failures: list[str] = []
+    probe_title_prefix = "chat probe"
+
+    def check(condition: bool, message: str) -> None:
+        if condition:
+            print(f"  OK   {message}")
+        else:
+            failures.append(message)
+            print(f"  FAIL {message}")
+
+    async def find_probe_sessions() -> list[int]:
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT id FROM sessions WHERE title LIKE %s",
+                (f"{probe_title_prefix}%",),
+            )
+            return [int(row[0]) for row in await cur.fetchall()]
+
+    async def wait_jobs_done(
+        session_id: int, turn_ids: list[int], timeout_sec: float = 240.0
+    ) -> tuple[bool, list[tuple]]:
+        deadline = time_module.time() + timeout_sec
+        last_rows: list[tuple] = []
+        while time_module.time() < deadline:
+            async with connection() as conn, conn.cursor() as cur:
+                await cur.execute(
+                    "SELECT turn_id, stage, status, error FROM memory_jobs "
+                    "WHERE task_type = 'turn' AND session_id = %s ORDER BY id",
+                    (session_id,),
+                )
+                last_rows = list(await cur.fetchall())
+            if len(last_rows) >= len(turn_ids) * 4 and all(
+                row[2] == "done" for row in last_rows
+            ):
+                return True, last_rows
+            if any(row[2] in ("failed", "partial") for row in last_rows):
+                return False, last_rows
+            await asyncio.sleep(1.0)
+        return False, last_rows
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = int(sock.getsockname()[1])
+    backend_dir = Path(__file__).resolve().parents[1]
+    log_path = Path(tempfile.gettempdir()) / f"mb_chat_probe_{os.getpid()}.log"
+    env = os.environ.copy()
+    env["APP_HOST"] = "127.0.0.1"
+    env["APP_PORT"] = str(port)
+    log_file = log_path.open("w", encoding="utf-8")
+    proc: subprocess.Popen | None = None
+    session_ids: list[int] = []
+
+    try:
+        print("=== 清理上次残留的 chat 探针数据 ===")
+        old_ids = await find_probe_sessions()
+        old_residue = await _chat_probe_cleanup(cfg, old_ids)
+        print(f"  上次残留 sessions={len(old_ids)} 已清理：{old_residue}")
+
+        proc = subprocess.Popen(  # noqa: ASYNC220 - Windows Selector 循环不支持 asyncio 子进程
+            [sys.executable, "-m", "app.main"],
+            cwd=str(backend_dir),
+            env=env,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+        )
+        base_url = f"http://127.0.0.1:{port}"
+        ready = False
+        deadline = time_module.time() + 30.0
+        while time_module.time() < deadline:
+            if proc.poll() is not None:
+                break
+            try:
+                response = httpx2.get(f"{base_url}/openapi.json", timeout=1.0)
+            except (httpx2.HTTPError, OSError):
+                await asyncio.sleep(0.3)
+                continue
+            if response.status_code == 200:
+                ready = True
+                break
+            await asyncio.sleep(0.3)
+        check(ready, "服务启动并在 30s 内就绪")
+        if not ready:
+            log_file.flush()
+            tail = log_path.read_text(encoding="utf-8", errors="replace")[-2000:]
+            print("  server log tail:\n" + tail)
+            return 1
+
+        print("\n=== turn1：关思考流式 ===")
+        status, headers, events = await asyncio.to_thread(
+            _post_chat_sse,
+            base_url,
+            {
+                "message": "你好，我叫小明，请记住我对猫毛过敏。",
+                "deep_thinking": False,
+            },
+        )
+        check(status == 200, f"turn1 HTTP 200（实际 {status}）")
+        check(
+            "text/event-stream" in headers.get("content-type", ""),
+            "Content-Type 为 text/event-stream",
+        )
+        names1 = [name for name, _ in events]
+        print(f"  events: {names1}")
+        check(bool(events) and events[0][0] == "session", "首事件为 session")
+        check("reasoning" not in names1, "关思考时无 reasoning 事件")
+        content1 = "".join(
+            payload["delta"] for name, payload in events if name == "content"
+        )
+        check(bool(content1.strip()), "收到 content 增量")
+        check(
+            bool(events) and events[-1][0] == "done",
+            "末事件为 done",
+        )
+        session_payload = events[0][1] if events else {}
+        done1 = events[-1][1] if events else {}
+        session_id = int(session_payload.get("session_id", 0))
+        turn1_id = int(session_payload.get("turn_id", 0))
+        if session_id:
+            session_ids.append(session_id)
+        check(session_payload.get("turn_index") == 1, "turn1 turn_index=1")
+        check(done1.get("finish_reason") == "stop", "turn1 finish_reason=stop")
+        recall_event = next((p for n, p in events if n == "recall"), None)
+        check(
+            recall_event is not None
+            and set(recall_event) == {"queries", "time_range", "items"},
+            "recall 事件字段齐全",
+        )
+
+        print("\n=== turn2：开思考 + 历史窗口 ===")
+        status2, _, events2 = await asyncio.to_thread(
+            _post_chat_sse,
+            base_url,
+            {
+                "session_id": session_id,
+                "message": "我刚才说我叫什么？我对什么过敏？",
+                "deep_thinking": True,
+            },
+        )
+        check(status2 == 200, f"turn2 HTTP 200（实际 {status2}）")
+        names2 = [name for name, _ in events2]
+        print(f"  events: {names2}")
+        reasoning2 = "".join(
+            payload["delta"] for name, payload in events2 if name == "reasoning"
+        )
+        content2 = "".join(
+            payload["delta"] for name, payload in events2 if name == "content"
+        )
+        done2 = next((p for n, p in events2 if n == "done"), {})
+        session2 = next((p for n, p in events2 if n == "session"), {})
+        check(bool(reasoning2.strip()), "开思考时有 reasoning 内容")
+        check(bool(content2.strip()), "turn2 收到 content")
+        check("小明" in content2, "turn2 回答含 小明")
+        check("猫" in content2, "turn2 回答含 猫")
+        check(session2.get("turn_index") == 2, "turn2 turn_index=2")
+        check(done2.get("finish_reason") == "stop", "turn2 finish_reason=stop")
+        turn2_id = int(session2.get("turn_id", 0))
+        check(
+            done2.get("reasoning_ms", 0) >= 0 and done2.get("elapsed_ms", 0) > 0,
+            "done 含 reasoning_ms / elapsed_ms",
+        )
+
+        print("\n=== 落库断言 ===")
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT id, turn_index FROM turns WHERE session_id = %s "
+                "ORDER BY turn_index",
+                (session_id,),
+            )
+            turns = [(int(r[0]), int(r[1])) for r in await cur.fetchall()]
+        check(
+            [idx for _, idx in turns] == [1, 2]
+            and {tid for tid, _ in turns} == {turn1_id, turn2_id},
+            "turns 两行且 turn_index=1,2",
+        )
+        rows_by_turn: dict[int, list[tuple]] = {}
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT m.turn_id, m.role, m.content, m.reasoning_content "
+                "FROM messages m JOIN turns t ON t.id = m.turn_id "
+                "WHERE t.session_id = %s ORDER BY m.turn_id, m.id",
+                (session_id,),
+            )
+            for row in await cur.fetchall():
+                rows_by_turn.setdefault(int(row[0]), []).append(tuple(row))
+        roles1 = [row[1] for row in rows_by_turn.get(turn1_id, [])]
+        roles2 = [row[1] for row in rows_by_turn.get(turn2_id, [])]
+        check(roles1 == ["user", "assistant"], "turn1 恰 1 user + 1 assistant")
+        check(roles2 == ["user", "assistant"], "turn2 恰 1 user + 1 assistant")
+        if roles1 == ["user", "assistant"]:
+            check(
+                rows_by_turn[turn1_id][1][2] == content1,
+                "turn1 assistant 内容 = 拼接 delta",
+            )
+            check(
+                not rows_by_turn[turn1_id][1][3],
+                "turn1 assistant reasoning_content 为空",
+            )
+        if roles2 == ["user", "assistant"]:
+            check(
+                rows_by_turn[turn2_id][1][2] == content2,
+                "turn2 assistant 内容 = 拼接 delta",
+            )
+            check(
+                bool(rows_by_turn[turn2_id][1][3]),
+                "turn2 assistant 落库 reason_content",
+            )
+
+        print("\n=== worker 队列与跨轮入队 ===")
+        ok, job_rows = await wait_jobs_done(session_id, [turn1_id, turn2_id])
+        print(f"  turn jobs: {[(r[0], r[1], r[2]) for r in job_rows]}")
+        check(ok, "两轮 8 个 turn job 全部 done")
+        check(
+            len(job_rows) == 8 and all(row[2] == "done" for row in job_rows),
+            "每轮恰好 4 个 stage 且全部 done",
+        )
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT count(*) FROM chunks WHERE session_id = %s", (session_id,)
+            )
+            chunk_count = int((await cur.fetchone())[0])
+            await cur.execute(
+                "SELECT count(*) FROM memory_jobs WHERE session_id = %s "
+                "AND task_type <> 'turn'",
+                (session_id,),
+            )
+            cross_count = int((await cur.fetchone())[0])
+        check(chunk_count > 0, f"chunks 表非空（{chunk_count}）")
+        check(cross_count == 0, "2 轮不触发 summarize/reflect job")
+    finally:
+        try:
+            if session_ids:
+                residue = await _chat_probe_cleanup(cfg, session_ids)
+                print(f"\n  cleanup：{residue}")
+                if any(residue.values()):
+                    failures.append(f"chat 探针清理不完整: {residue}")
+            else:
+                print("\n  cleanup：无 session 需清理")
+        finally:
+            if proc is not None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=10)
+            log_file.close()
+            try:
+                log_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    print("\n=== 断言结果 ===")
+    if failures:
+        for failure in failures:
+            print(f"  FAIL {failure}")
+        return 1
+    print("  全部通过")
+    return 0
+
+
 PROBES = {
     "deepseek": probe_deepseek,
     "embedding": probe_embedding,
@@ -4751,6 +5135,7 @@ PROBES = {
     "reflection": probe_reflection,
     "pipeline": probe_pipeline,
     "stale": probe_stale,
+    "chat": probe_chat,
 }
 
 

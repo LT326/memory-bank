@@ -25,6 +25,8 @@ dev = [
     # 方案 §13.3：backend job 跑 ruff + pytest；mypy 用 uv run --with 临时装，不进锁文件
     "pytest==9.2.0",
     "ruff==0.17.6",
+    # Starlette TestClient 依赖（本环境 Starlette 1.10 走 httpx2）；探针也用它发 SSE 流
+    "httpx2==2.18.1",
 ]
 
 [build-system]

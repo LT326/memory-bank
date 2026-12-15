@@ -21,7 +21,7 @@ from dataclasses import dataclass
 
 from psycopg import AsyncConnection
 
-from app.clients import make_milvus_client
+from app.clients import make_milvus_client, milvus_client_ctx
 from app.config import get_settings
 from app.db import acquire_worker_lock, connection, release_worker_lock, transaction
 from app.embedding import embed_texts
@@ -138,34 +138,34 @@ async def _stage_embed(job: jobs.Job, conn: AsyncConnection) -> None:
 
     cfg = get_settings()
     vectors = await embed_texts(chunks) if chunks else []
-    client = make_milvus_client(cfg)
-    existing_rows = client.query(
-        collection_name=cfg.milvus_collection,
-        filter=f"kind == 'chunk' and turn_id == {job.turn_id}",
-        output_fields=["pk"],
-        consistency_level="Strong",
-    )
-    existing_ids = {int(row["pk"]) for row in existing_rows}
-    obsolete_ids = sorted((existing_ids | set(removed_ids)) - set(chunk_ids))
-    if obsolete_ids:
-        client.delete(cfg.milvus_collection, ids=obsolete_ids)
-    if chunks:
-        rows = [
-            {
-                "pk": chunk_id,
-                "kind": "chunk",
-                "text": chunk_text,
-                "text_raw": build_text_raw(chunk_text),
-                "dense": vector,
-                "session_id": turn.session_id,
-                "turn_id": job.turn_id,
-                "created_at": turn.created_at_epoch,
-            }
-            for chunk_id, chunk_text, vector in zip(
-                chunk_ids, chunks, vectors, strict=True
-            )
-        ]
-        client.upsert(cfg.milvus_collection, rows)
+    with milvus_client_ctx(cfg, None, make_milvus_client) as client:
+        existing_rows = client.query(
+            collection_name=cfg.milvus_collection,
+            filter=f"kind == 'chunk' and turn_id == {job.turn_id}",
+            output_fields=["pk"],
+            consistency_level="Strong",
+        )
+        existing_ids = {int(row["pk"]) for row in existing_rows}
+        obsolete_ids = sorted((existing_ids | set(removed_ids)) - set(chunk_ids))
+        if obsolete_ids:
+            client.delete(cfg.milvus_collection, ids=obsolete_ids)
+        if chunks:
+            rows = [
+                {
+                    "pk": chunk_id,
+                    "kind": "chunk",
+                    "text": chunk_text,
+                    "text_raw": build_text_raw(chunk_text),
+                    "dense": vector,
+                    "session_id": turn.session_id,
+                    "turn_id": job.turn_id,
+                    "created_at": turn.created_at_epoch,
+                }
+                for chunk_id, chunk_text, vector in zip(
+                    chunk_ids, chunks, vectors, strict=True
+                )
+            ]
+            client.upsert(cfg.milvus_collection, rows)
     async with transaction(conn):
         await jobs.mark_done(conn, job.id)
     logger.info(

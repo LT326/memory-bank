@@ -18,10 +18,18 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
+from openai import AsyncOpenAI
 from psycopg import AsyncConnection
 
 from app import predicates
-from app.clients import make_deepseek_client, make_milvus_client
+from app.clients import (
+    AppClients,
+    async_client_ctx,
+    get_shared_clients,
+    make_deepseek_client,
+    make_milvus_client,
+    milvus_client_ctx,
+)
 from app.config import get_settings
 from app.db import connection, transaction
 from app.embedding import embed_texts
@@ -190,6 +198,7 @@ async def extract_facts(
     turn_id: int,
     *,
     raise_on_failure: bool = False,
+    client: AsyncOpenAI | None = None,
 ) -> list[FactCandidate]:
     """§5.4 第 5 条：本轮原文 → 候选事实（非思考 JSON，不写库）。
 
@@ -198,6 +207,7 @@ async def extract_facts(
     默认调用失败返回空列表（辅助失败不打断主聊天链路）；`raise_on_failure=True`
     时改为抛 `ExtractError`（partial 消息含 `partial`），供 pipeline 记录状态并重放。
     输出逐条过 `validate_candidate()`，表外 predicate / subject 与缺证据字段的候选在此丢弃。
+    `client` 可注入共享客户端（§C V41）。
     """
     if not isinstance(turn_id, int) or isinstance(turn_id, bool) or turn_id <= 0:
         logger.warning("extract 参数非法：turn_id=%r", turn_id)
@@ -207,61 +217,62 @@ async def extract_facts(
     if not turn_text.strip():
         return []
     cfg = get_settings()
-    client = make_deepseek_client(cfg)
     prompt = _build_prompt(turn_text)
 
-    for attempt in range(1, MAX_EXTRACT_ATTEMPTS + 1):
-        try:
-            response = await client.chat.completions.create(
-                model=cfg.deepseek_aux_model,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0,
-                max_tokens=1024,
-                response_format={"type": "json_object"},
-                extra_body={"thinking": {"type": "disabled"}},
+    async with async_client_ctx(cfg, client, "deepseek", make_deepseek_client) as llm:
+        for attempt in range(1, MAX_EXTRACT_ATTEMPTS + 1):
+            try:
+                response = await llm.chat.completions.create(
+                    model=cfg.deepseek_aux_model,
+                    messages=[{"role": "user", "content": prompt}],
+                    temperature=0,
+                    max_tokens=1024,
+                    response_format={"type": "json_object"},
+                    extra_body={"thinking": {"type": "disabled"}},
+                )
+            except Exception as exc:
+                # 只记异常类型，不记 prompt / turn 原文（里面是用户对话）
+                logger.warning("extract 调用失败：%s", type(exc).__name__)
+                if raise_on_failure:
+                    raise ExtractError("extract LLM call failed") from exc
+                return []
+            if not response.choices:
+                continue
+            choice = response.choices[0]
+            content = choice.message.content or ""
+            usage = getattr(response, "usage", None)
+            details = getattr(usage, "completion_tokens_details", None)
+            reasoning_tokens = (
+                getattr(details, "reasoning_tokens", None) if details else None
             )
-        except Exception as exc:
-            # 只记异常类型，不记 prompt / turn 原文（里面是用户对话）
-            logger.warning("extract 调用失败：%s", type(exc).__name__)
-            if raise_on_failure:
-                raise ExtractError("extract LLM call failed") from exc
-            return []
-        if not response.choices:
-            continue
-        choice = response.choices[0]
-        content = choice.message.content or ""
-        usage = getattr(response, "usage", None)
-        details = getattr(usage, "completion_tokens_details", None)
-        reasoning_tokens = (
-            getattr(details, "reasoning_tokens", None) if details else None
-        )
-        logger.info(
-            "extract attempt=%d finish_reason=%s reasoning_tokens=%s content_blank=%s",
-            attempt,
-            choice.finish_reason,
-            reasoning_tokens,
-            not content.strip(),
-        )
-        if reasoning_tokens not in (None, 0):
-            logger.error("extract 漏关思考：reasoning_tokens=%s", reasoning_tokens)
-        if choice.finish_reason != "stop":
-            logger.warning(
-                "extract partial：finish_reason=%s，不使用", choice.finish_reason
+            logger.info(
+                "extract attempt=%d finish_reason=%s reasoning_tokens=%s "
+                "content_blank=%s",
+                attempt,
+                choice.finish_reason,
+                reasoning_tokens,
+                not content.strip(),
             )
-            if raise_on_failure:
-                raise ExtractError(f"extract partial: {choice.finish_reason}")
-            return []
-        if not content.strip():
-            continue
-        raw_candidates = _parse_extract_payload(content, turn_id)
-        if raw_candidates is None:
-            continue
-        validated: list[FactCandidate] = []
-        for raw in raw_candidates:
-            candidate = validate_candidate(raw)
-            if candidate is not None:
-                validated.append(candidate)
-        return validated
+            if reasoning_tokens not in (None, 0):
+                logger.error("extract 漏关思考：reasoning_tokens=%s", reasoning_tokens)
+            if choice.finish_reason != "stop":
+                logger.warning(
+                    "extract partial：finish_reason=%s，不使用", choice.finish_reason
+                )
+                if raise_on_failure:
+                    raise ExtractError(f"extract partial: {choice.finish_reason}")
+                return []
+            if not content.strip():
+                continue
+            raw_candidates = _parse_extract_payload(content, turn_id)
+            if raw_candidates is None:
+                continue
+            validated: list[FactCandidate] = []
+            for raw in raw_candidates:
+                candidate = validate_candidate(raw)
+                if candidate is not None:
+                    validated.append(candidate)
+            return validated
     logger.warning("extract 失败：%d 次尝试均未得到合法 JSON", MAX_EXTRACT_ATTEMPTS)
     if raise_on_failure:
         raise ExtractError("extract LLM returned no valid facts JSON")
@@ -435,55 +446,57 @@ def _build_resolve_prompt(
 async def _arbitrate_batch(
     candidates: Sequence[FactCandidate],
     active_rows: Sequence[tuple[int, str, str, str]],
+    *,
+    client: AsyncOpenAI | None = None,
 ) -> list[_LlmDecision]:
     """一次调用处理本轮全部复杂候选（§5.4 第 4 条：按轮批量，不一条一次）。"""
     cfg = get_settings()
-    client = make_deepseek_client(cfg)
     prompt = _build_resolve_prompt(candidates, active_rows)
-    for attempt in range(1, MAX_RESOLVE_ATTEMPTS + 1):
-        try:
-            response = await client.chat.completions.create(
-                model=cfg.deepseek_aux_model,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0,
-                max_tokens=1024,
-                response_format={"type": "json_object"},
-                extra_body={"thinking": {"type": "disabled"}},
+    async with async_client_ctx(cfg, client, "deepseek", make_deepseek_client) as llm:
+        for attempt in range(1, MAX_RESOLVE_ATTEMPTS + 1):
+            try:
+                response = await llm.chat.completions.create(
+                    model=cfg.deepseek_aux_model,
+                    messages=[{"role": "user", "content": prompt}],
+                    temperature=0,
+                    max_tokens=1024,
+                    response_format={"type": "json_object"},
+                    extra_body={"thinking": {"type": "disabled"}},
+                )
+            except Exception as exc:
+                logger.warning("resolve 裁决调用失败：%s", type(exc).__name__)
+                raise ResolveError("resolve LLM arbitration call failed") from exc
+            if not response.choices:
+                continue
+            choice = response.choices[0]
+            content = choice.message.content or ""
+            usage = getattr(response, "usage", None)
+            details = getattr(usage, "completion_tokens_details", None)
+            reasoning_tokens = (
+                getattr(details, "reasoning_tokens", None) if details else None
             )
-        except Exception as exc:
-            logger.warning("resolve 裁决调用失败：%s", type(exc).__name__)
-            raise ResolveError("resolve LLM arbitration call failed") from exc
-        if not response.choices:
-            continue
-        choice = response.choices[0]
-        content = choice.message.content or ""
-        usage = getattr(response, "usage", None)
-        details = getattr(usage, "completion_tokens_details", None)
-        reasoning_tokens = (
-            getattr(details, "reasoning_tokens", None) if details else None
-        )
-        logger.info(
-            "resolve attempt=%d finish_reason=%s reasoning_tokens=%s "
-            "content_blank=%s candidates=%d",
-            attempt,
-            choice.finish_reason,
-            reasoning_tokens,
-            not content.strip(),
-            len(candidates),
-        )
-        if reasoning_tokens not in (None, 0):
-            logger.error("resolve 漏关思考：reasoning_tokens=%s", reasoning_tokens)
-        if choice.finish_reason != "stop":
-            logger.warning(
-                "resolve partial：finish_reason=%s，不使用", choice.finish_reason
+            logger.info(
+                "resolve attempt=%d finish_reason=%s reasoning_tokens=%s "
+                "content_blank=%s candidates=%d",
+                attempt,
+                choice.finish_reason,
+                reasoning_tokens,
+                not content.strip(),
+                len(candidates),
             )
-            raise ResolveError(f"resolve partial: {choice.finish_reason}")
-        if not content.strip():
-            continue
-        decisions = _parse_resolve_payload(content, len(candidates))
-        if decisions is None:
-            continue
-        return decisions
+            if reasoning_tokens not in (None, 0):
+                logger.error("resolve 漏关思考：reasoning_tokens=%s", reasoning_tokens)
+            if choice.finish_reason != "stop":
+                logger.warning(
+                    "resolve partial：finish_reason=%s，不使用", choice.finish_reason
+                )
+                raise ResolveError(f"resolve partial: {choice.finish_reason}")
+            if not content.strip():
+                continue
+            decisions = _parse_resolve_payload(content, len(candidates))
+            if decisions is None:
+                continue
+            return decisions
     logger.warning("resolve 失败：%d 次尝试均未得到合法裁决 JSON", MAX_RESOLVE_ATTEMPTS)
     raise ResolveError("resolve LLM arbitration returned no valid decisions")
 
@@ -735,7 +748,11 @@ async def _apply_llm_decisions(
         )
 
 
-async def prepare_resolve(candidates: list[FactCandidate]) -> PreparedResolve:
+async def prepare_resolve(
+    candidates: list[FactCandidate],
+    *,
+    client: AsyncOpenAI | None = None,
+) -> PreparedResolve:
     """事务外准备：校验分类 + 对复杂表达按轮批量调 LLM 裁决。
 
     LLM 调用与 active 快照读取都不持有写事务（风险 11）；随后由 `apply_resolve`
@@ -759,7 +776,9 @@ async def prepare_resolve(candidates: list[FactCandidate]) -> PreparedResolve:
                 "WHERE status = 'active' ORDER BY id"
             )
             active_rows = list(await cur.fetchall())
-        decisions = tuple(await _arbitrate_batch(complex_candidates, active_rows))
+        decisions = tuple(
+            await _arbitrate_batch(complex_candidates, active_rows, client=client)
+        )
     return PreparedResolve(
         items=tuple(items),
         complex_candidates=tuple(complex_candidates),
@@ -871,7 +890,7 @@ async def _load_fact_index_entries(
     ]
 
 
-async def index_facts(fact_ids: list[int]) -> int:
+async def index_facts(fact_ids: list[int], *, clients: AppClients | None = None) -> int:
     """§5.6 fact_index：本轮新增/变更 fact 写 Milvus，返回实际 upsert 的 active 条数。
 
     - active fact：`render_fact()` 渲染文本 → `embed_texts()`（内部按 10 行分片）→
@@ -881,6 +900,7 @@ async def index_facts(fact_ids: list[int]) -> int:
     - PG 中不存在的 id 一律忽略：pk 与 chunk 共享序列（§C V26），盲删可能误删 chunk。
     - 本函数只写 Milvus，不碰 `memory_jobs`；调用方必须先提交 PG 事务，待本函数成功
       后再开单独事务标 `stage=done`（§5.6 第 2 条，绝不允许先标 done 再写 Milvus）。
+    - `clients` 可注入共享客户端（§C V41）。
     """
     ids = sorted(set(fact_ids))
     if not ids:
@@ -898,19 +918,28 @@ async def index_facts(fact_ids: list[int]) -> int:
         predicates.render_fact(entry.subject, entry.predicate, entry.object)
         for entry in active_entries
     ]
-    vectors = await embed_texts(rendered_texts) if rendered_texts else []
-
     cfg = get_settings()
-    client = make_milvus_client(cfg)
-    if stale_ids:
-        client.delete(cfg.milvus_collection, ids=stale_ids)
-    rows = [
-        _build_fact_milvus_row(entry, rendered, vector)
-        for entry, rendered, vector in zip(
-            active_entries, rendered_texts, vectors, strict=True
-        )
-    ]
-    if rows:
-        client.upsert(cfg.milvus_collection, rows)
+    dashscope = clients.dashscope if clients is not None else None
+    if dashscope is None:
+        shared = get_shared_clients()
+        dashscope = shared.dashscope if shared is not None else None
+    if rendered_texts:
+        if dashscope is not None:
+            vectors = await embed_texts(rendered_texts, client=dashscope)
+        else:
+            vectors = await embed_texts(rendered_texts)
+    else:
+        vectors = []
+    with milvus_client_ctx(cfg, clients, make_milvus_client) as client:
+        if stale_ids:
+            client.delete(cfg.milvus_collection, ids=stale_ids)
+        rows = [
+            _build_fact_milvus_row(entry, rendered, vector)
+            for entry, rendered, vector in zip(
+                active_entries, rendered_texts, vectors, strict=True
+            )
+        ]
+        if rows:
+            client.upsert(cfg.milvus_collection, rows)
     logger.info("fact_index upserted=%d deleted=%d", len(rows), len(stale_ids))
     return len(rows)

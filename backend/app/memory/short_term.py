@@ -13,10 +13,11 @@ import json
 import logging
 from dataclasses import dataclass
 
+from openai import AsyncOpenAI
 from psycopg import AsyncConnection
 from psycopg.errors import IntegrityError
 
-from app.clients import make_deepseek_client
+from app.clients import async_client_ctx, make_deepseek_client
 from app.config import get_settings
 from app.db import connection, transaction
 
@@ -230,66 +231,69 @@ async def _generate_summary(
     range_end: int,
     full_refresh: bool,
     max_tokens: int,
+    client: AsyncOpenAI | None = None,
 ) -> tuple[str, str, str]:
     cfg = get_settings()
-    client = make_deepseek_client(cfg)
-    for attempt in range(1, MAX_SUMMARY_ATTEMPTS + 1):
-        try:
-            response = await client.chat.completions.create(
-                model=cfg.deepseek_aux_model,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0,
-                max_tokens=max_tokens,
-                response_format={"type": "json_object"},
-                extra_body={"thinking": {"type": "disabled"}},
+    async with async_client_ctx(cfg, client, "deepseek", make_deepseek_client) as llm:
+        for attempt in range(1, MAX_SUMMARY_ATTEMPTS + 1):
+            try:
+                response = await llm.chat.completions.create(
+                    model=cfg.deepseek_aux_model,
+                    messages=[{"role": "user", "content": prompt}],
+                    temperature=0,
+                    max_tokens=max_tokens,
+                    response_format={"type": "json_object"},
+                    extra_body={"thinking": {"type": "disabled"}},
+                )
+            except Exception as exc:
+                logger.warning("summarize 调用失败：%s", type(exc).__name__)
+                raise SummarizeError("summarize LLM call failed") from exc
+            if not response.choices:
+                continue
+            choice = response.choices[0]
+            content = choice.message.content or ""
+            usage = getattr(response, "usage", None)
+            details = getattr(usage, "completion_tokens_details", None)
+            reasoning_tokens = (
+                getattr(details, "reasoning_tokens", None) if details else None
             )
-        except Exception as exc:
-            logger.warning("summarize 调用失败：%s", type(exc).__name__)
-            raise SummarizeError("summarize LLM call failed") from exc
-        if not response.choices:
-            continue
-        choice = response.choices[0]
-        content = choice.message.content or ""
-        usage = getattr(response, "usage", None)
-        details = getattr(usage, "completion_tokens_details", None)
-        reasoning_tokens = (
-            getattr(details, "reasoning_tokens", None) if details else None
-        )
-        completion_tokens = getattr(usage, "completion_tokens", None)
-        logger.info(
-            "summarize attempt=%d version=%d range=%d-%d full_refresh=%s "
-            "finish_reason=%s reasoning_tokens=%s completion_tokens=%s "
-            "content_blank=%s",
-            attempt,
-            version,
-            range_start,
-            range_end,
-            full_refresh,
-            choice.finish_reason,
-            reasoning_tokens,
-            completion_tokens,
-            not content.strip(),
-        )
-        if reasoning_tokens not in (None, 0):
-            logger.error("summarize 漏关思考：reasoning_tokens=%s", reasoning_tokens)
-        if choice.finish_reason != "stop":
-            logger.warning(
-                "summarize partial：finish_reason=%s，不使用", choice.finish_reason
-            )
-            raise SummarizeError(f"summarize partial: {choice.finish_reason}")
-        if isinstance(completion_tokens, int) and completion_tokens > max_tokens:
-            logger.warning(
-                "summarize 超长：completion_tokens=%s > max_tokens=%s",
+            completion_tokens = getattr(usage, "completion_tokens", None)
+            logger.info(
+                "summarize attempt=%d version=%d range=%d-%d full_refresh=%s "
+                "finish_reason=%s reasoning_tokens=%s completion_tokens=%s "
+                "content_blank=%s",
+                attempt,
+                version,
+                range_start,
+                range_end,
+                full_refresh,
+                choice.finish_reason,
+                reasoning_tokens,
                 completion_tokens,
-                max_tokens,
+                not content.strip(),
             )
-            continue
-        if not content.strip():
-            continue
-        parsed = _parse_summary_payload(content)
-        if parsed is None:
-            continue
-        return parsed
+            if reasoning_tokens not in (None, 0):
+                logger.error(
+                    "summarize 漏关思考：reasoning_tokens=%s", reasoning_tokens
+                )
+            if choice.finish_reason != "stop":
+                logger.warning(
+                    "summarize partial：finish_reason=%s，不使用", choice.finish_reason
+                )
+                raise SummarizeError(f"summarize partial: {choice.finish_reason}")
+            if isinstance(completion_tokens, int) and completion_tokens > max_tokens:
+                logger.warning(
+                    "summarize 超长：completion_tokens=%s > max_tokens=%s",
+                    completion_tokens,
+                    max_tokens,
+                )
+                continue
+            if not content.strip():
+                continue
+            parsed = _parse_summary_payload(content)
+            if parsed is None:
+                continue
+            return parsed
     logger.warning(
         "summarize 失败：%d 次尝试均未得到合法三段 JSON", MAX_SUMMARY_ATTEMPTS
     )
@@ -301,6 +305,7 @@ async def prepare_summary(
     *,
     force: bool = False,
     range_end: int | None = None,
+    client: AsyncOpenAI | None = None,
 ) -> SummaryDraft | None:
     """读 DB + 调 LLM 生成摘要草稿，不写库；未达阈值返回 `None`。
 
@@ -441,6 +446,7 @@ async def prepare_summary(
         range_end=plan.range_end,
         full_refresh=plan.full_refresh,
         max_tokens=max_tokens,
+        client=client,
     )
     return SummaryDraft(
         session_id=session_id,
@@ -504,14 +510,18 @@ async def persist_summary(conn: AsyncConnection, draft: SummaryDraft) -> Summary
     )
 
 
-async def maybe_summarize(session_id: int) -> Summary | None:
+async def maybe_summarize(
+    session_id: int,
+    *,
+    client: AsyncOpenAI | None = None,
+) -> Summary | None:
     """溢出轮次攒够一批才生成滚动摘要；未达阈值返回 `None`。
 
     LLM 生成（`prepare_summary`）与写库（`persist_summary`）分离，LLM 调用期间
     不持有数据库事务；T3.9 需要把摘要写入与 `stage=done` 放进同一事务时，在事务外
     调 `prepare_summary`，事务内调 `persist_summary(conn, draft)`（§5.6 第 4 条）。
     """
-    draft = await prepare_summary(session_id)
+    draft = await prepare_summary(session_id, client=client)
     if draft is None:
         return None
     async with connection() as conn:

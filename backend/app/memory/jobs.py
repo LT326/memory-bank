@@ -19,6 +19,7 @@ from datetime import datetime
 
 from psycopg import AsyncConnection
 
+from app.config import get_settings
 from app.db import connection, transaction
 from app.memory.episodic import CHUNK_ANNOTATION
 
@@ -132,6 +133,143 @@ async def enqueue_cross_turn_job(
             "WHERE memory_jobs.status IN ('failed', 'partial')",
             (task_type, session_id, range_start, range_end, trigger_turn_id),
         )
+
+
+@dataclass(frozen=True)
+class DueCrossTurnJobs:
+    summarize: tuple[int, int] | None = None
+    reflect: tuple[int, int] | None = None
+
+
+def _plan_due_cross_turn_jobs(
+    *,
+    max_turn_index: int | None,
+    first_turn: int | None,
+    latest_summary_start: int | None,
+    latest_summary_end: int | None,
+    new_overflow_turns: int,
+    latest_reflection_end: int | None,
+    window_turns: int,
+    batch_turns: int,
+    reflection_every: int,
+) -> DueCrossTurnJobs:
+    """纯规划：镜像 `_plan_summary` / `_plan_reflection` 的触发口径，算出到期且幂等的 range。"""
+    if max_turn_index is None or first_turn is None:
+        return DueCrossTurnJobs()
+    summarize: tuple[int, int] | None = None
+    overflow_end = max_turn_index - window_turns
+    if overflow_end >= 1:
+        if latest_summary_end is not None:
+            last_end = latest_summary_end
+            start = (
+                latest_summary_start if latest_summary_start is not None else first_turn
+            )
+        else:
+            last_end = 0
+            start = first_turn
+        if (
+            new_overflow_turns >= batch_turns
+            and overflow_end > last_end
+            and start <= overflow_end
+        ):
+            summarize = (start, overflow_end)
+
+    reflect: tuple[int, int] | None = None
+    if reflection_every >= 1:
+        boundary = (max_turn_index // reflection_every) * reflection_every
+        if (
+            boundary >= reflection_every
+            and boundary >= first_turn
+            and (latest_reflection_end is None or latest_reflection_end < boundary)
+        ):
+            reflect = (first_turn, boundary)
+    return DueCrossTurnJobs(summarize=summarize, reflect=reflect)
+
+
+async def enqueue_due_cross_turn_jobs(
+    session_id: int, trigger_turn_id: int | None = None
+) -> int:
+    """聊天每轮成功后调用：到期才入队 summarize / reflect，未到期不写 job 行（§C V56）。"""
+    cfg = get_settings()
+    async with connection() as conn, conn.cursor() as cur:
+        await cur.execute(
+            "SELECT max(turn_index), min(turn_index) FROM turns WHERE session_id = %s",
+            (session_id,),
+        )
+        bounds = await cur.fetchone()
+        if bounds is None or bounds[0] is None:
+            return 0
+        max_turn_index = int(bounds[0])
+        first_turn = int(bounds[1])
+
+        await cur.execute(
+            "SELECT range_start, range_end FROM summaries WHERE session_id = %s "
+            "ORDER BY version DESC LIMIT 1",
+            (session_id,),
+        )
+        summary_row = await cur.fetchone()
+        latest_summary_start = int(summary_row[0]) if summary_row is not None else None
+        latest_summary_end = int(summary_row[1]) if summary_row is not None else None
+
+        await cur.execute(
+            "SELECT range_end FROM reflections WHERE session_id = %s "
+            "ORDER BY version DESC LIMIT 1",
+            (session_id,),
+        )
+        reflection_row = await cur.fetchone()
+        latest_reflection_end = (
+            int(reflection_row[0]) if reflection_row is not None else None
+        )
+
+        overflow_end = max_turn_index - cfg.short_term_window_turns
+        new_overflow_turns = 0
+        if overflow_end >= 1:
+            last_end = latest_summary_end if latest_summary_end is not None else 0
+            await cur.execute(
+                "SELECT count(*) FROM turns WHERE session_id = %s "
+                "AND turn_index > %s AND turn_index <= %s",
+                (session_id, last_end, overflow_end),
+            )
+            new_overflow_turns = int((await cur.fetchone())[0])
+
+    plan = _plan_due_cross_turn_jobs(
+        max_turn_index=max_turn_index,
+        first_turn=first_turn,
+        latest_summary_start=latest_summary_start,
+        latest_summary_end=latest_summary_end,
+        new_overflow_turns=new_overflow_turns,
+        latest_reflection_end=latest_reflection_end,
+        window_turns=cfg.short_term_window_turns,
+        batch_turns=cfg.summary_batch_turns,
+        reflection_every=cfg.reflection_every_turns,
+    )
+    due = 0
+    if plan.summarize is not None:
+        await enqueue_cross_turn_job(
+            "summarize",
+            session_id,
+            plan.summarize[0],
+            plan.summarize[1],
+            trigger_turn_id=trigger_turn_id,
+        )
+        due += 1
+    if plan.reflect is not None:
+        await enqueue_cross_turn_job(
+            "reflect",
+            session_id,
+            plan.reflect[0],
+            plan.reflect[1],
+            trigger_turn_id=trigger_turn_id,
+        )
+        due += 1
+    if due:
+        logger.info(
+            "enqueue due cross-turn session=%s trigger_turn=%s due=%d",
+            session_id,
+            trigger_turn_id,
+            due,
+        )
+    return due
 
 
 async def _enqueue_recompute_in_tx(
