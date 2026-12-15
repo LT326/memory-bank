@@ -85,3 +85,21 @@ def test_resolve_result_id_properties():
     assert result.added_ids == [1]
     assert result.updated_ids == [2]
     assert result.deleted_ids == [3]
+
+
+def test_resolve_result_changed_fact_ids_includes_all_retired():
+    candidate = profile.FactCandidate("user", "city", "上海", 1, "我搬到上海了")
+    result = profile.ResolveResult(
+        actions=[
+            profile.ResolvedAction(
+                "UPDATE",
+                candidate,
+                fact_id=10,
+                superseded_id=9,
+                retired_ids=(9, 8),
+            ),
+            profile.ResolvedAction("DELETE", candidate, fact_id=7),
+            profile.ResolvedAction("NOOP", candidate),
+        ]
+    )
+    assert result.changed_fact_ids == [10, 9, 8, 7]

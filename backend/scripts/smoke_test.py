@@ -38,7 +38,7 @@ from app.db import (
 )
 from app.embedding import embed_texts
 from app.event_loop import use_selector_event_loop
-from app.memory import episodic, profile, reflection, short_term
+from app.memory import episodic, jobs, pipeline, profile, reflection, short_term
 from app.predicates import render_fact
 from app.text_norm import build_text_raw
 
@@ -3720,6 +3720,444 @@ async def probe_reflection() -> int:
     return 0
 
 
+async def probe_pipeline() -> int:
+    cfg = get_settings()
+    failures: list[str] = []
+    client = make_milvus_client(cfg)
+    session_ids: list[int] = []
+    probe_titles = ("pipeline probe", "pipeline stale probe")
+    prefix = "探针pl-"
+    prefix_pattern = f"{prefix}%"
+    lock_conn: AsyncConnection | None = None
+
+    def query_rows(ids: list[int]) -> list[dict]:
+        if not ids:
+            return []
+        return list(
+            client.query(
+                collection_name=cfg.milvus_collection,
+                filter=f"pk in {ids}",
+                output_fields=[
+                    "pk",
+                    "kind",
+                    "text",
+                    "text_raw",
+                    "session_id",
+                    "turn_id",
+                    "created_at",
+                ],
+                consistency_level="Strong",
+            )
+        )
+
+    async def job_rows_for_turn(turn_id: int) -> list[tuple]:
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT id, stage, status, attempts, error, heartbeat_at "
+                "FROM memory_jobs WHERE task_type = 'turn' AND turn_id = %s "
+                "ORDER BY id",
+                (turn_id,),
+            )
+            return list(await cur.fetchall())
+
+    async def create_turn(
+        title: str,
+        user_message: str,
+        assistant_message: str,
+        *,
+        fixed_created_at: bool = False,
+    ) -> tuple[int, int, int]:
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "INSERT INTO sessions (title) VALUES (%s) RETURNING id",
+                (title,),
+            )
+            sid = int((await cur.fetchone())[0])
+            session_ids.append(sid)
+            if fixed_created_at:
+                await cur.execute(
+                    "INSERT INTO turns (session_id, turn_index, created_at) "
+                    "VALUES (%s, 1, TIMESTAMPTZ '2026-12-15 10:00:00.123456+00') "
+                    "RETURNING id, created_at",
+                    (sid,),
+                )
+            else:
+                await cur.execute(
+                    "INSERT INTO turns (session_id, turn_index) "
+                    "VALUES (%s, 1) RETURNING id, created_at",
+                    (sid,),
+                )
+            tid, created_at = await cur.fetchone()
+            await cur.execute(
+                "INSERT INTO messages (turn_id, role, content) "
+                "VALUES (%s, 'user', %s), (%s, 'assistant', %s)",
+                (tid, user_message, tid, assistant_message),
+            )
+        epoch = int(created_at.timestamp())
+        return sid, int(tid), epoch
+
+    try:
+        print("=== 清理上次残留的 pipeline 探针数据 ===")
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT id FROM sessions WHERE title = ANY(%s)",
+                (list(probe_titles),),
+            )
+            old_sessions = [int(row[0]) for row in await cur.fetchall()]
+            old_chunk_ids: list[int] = []
+            if old_sessions:
+                await cur.execute(
+                    "SELECT c.id FROM chunks c JOIN turns t ON t.id = c.turn_id "
+                    "WHERE t.session_id = ANY(%s)",
+                    (old_sessions,),
+                )
+                old_chunk_ids = [int(row[0]) for row in await cur.fetchall()]
+            await cur.execute(
+                "SELECT id FROM facts WHERE object LIKE %s", (prefix_pattern,)
+            )
+            old_fact_ids = [int(row[0]) for row in await cur.fetchall()]
+        if old_chunk_ids or old_fact_ids:
+            client.delete(cfg.milvus_collection, ids=old_chunk_ids + old_fact_ids)
+        async with connection() as conn, conn.cursor() as cur:
+            if old_fact_ids:
+                await cur.execute(
+                    "UPDATE facts SET supersedes_id = NULL "
+                    "WHERE id = ANY(%s) OR supersedes_id = ANY(%s)",
+                    (old_fact_ids, old_fact_ids),
+                )
+                await cur.execute(
+                    "DELETE FROM facts WHERE id = ANY(%s)", (old_fact_ids,)
+                )
+            if old_sessions:
+                await cur.execute(
+                    "DELETE FROM sessions WHERE id = ANY(%s)", (old_sessions,)
+                )
+        print(
+            f"  上次残留：sessions={len(old_sessions)} chunks={len(old_chunk_ids)} "
+            f"facts={len(old_fact_ids)} 已清理"
+        )
+
+        fact_object = f"{prefix}香蕉"
+        session_id, turn_id, expected_epoch = await create_turn(
+            "pipeline probe",
+            f"我喜欢{fact_object}",
+            "好的，我记住了",
+            fixed_created_at=True,
+        )
+        print(
+            f"\n=== 样本 session={session_id} turn={turn_id} "
+            f"expected_epoch={expected_epoch} ==="
+        )
+
+        print("\n=== 入队幂等：同一 (turn_id, stage) 不产生第二行 ===")
+        await jobs.enqueue_turn_jobs(turn_id)
+        await jobs.enqueue_turn_jobs(turn_id)
+        rows = await job_rows_for_turn(turn_id)
+        stages = [row[1] for row in rows]
+        print(f"  jobs 行数={len(rows)} stages={stages}")
+        if len(rows) != 4 or set(stages) != set(jobs.TURN_STAGES):
+            failures.append("enqueue_turn_jobs 未产生恰好 4 个 stage 行")
+        if any(row[2] != "pending" for row in rows):
+            failures.append("首次入队后 stage 状态不是 pending")
+        job_ids = {row[1]: int(row[0]) for row in rows}
+
+        print("\n=== worker 独占锁：持锁期间第二个 worker 拿不到锁直接退出 ===")
+        lock_conn = await acquire_worker_lock(jobs.WORKER_LOCK_KEY)
+        await pipeline.run_worker(drain=True)
+        rows_locked = await job_rows_for_turn(turn_id)
+        print(
+            f"  持锁调用 run_worker 后 pending 数="
+            f"{sum(1 for row in rows_locked if row[2] == 'pending')}"
+        )
+        if any(row[2] != "pending" for row in rows_locked):
+            failures.append("持锁期间第二个 worker 仍处理了任务")
+        await release_worker_lock(lock_conn)
+        lock_conn = None
+
+        print("\n=== embed stage 失败 → failed，随后重放复用同一 chunks.id ===")
+        embed_job = await jobs.get_job(job_ids["embed"])
+        assert embed_job is not None
+        real_embed = pipeline.embed_texts
+
+        async def fail_embed(texts: list[str]) -> list[list[float]]:
+            raise RuntimeError("embed boom")
+
+        pipeline.embed_texts = fail_embed
+        try:
+            try:
+                await pipeline.run_stage(embed_job)
+                raised = "未抛错（异常）"
+            except RuntimeError:
+                raised = "RuntimeError"
+        finally:
+            pipeline.embed_texts = real_embed
+        failed_job = await jobs.get_job(job_ids["embed"])
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT id, seq, text FROM chunks WHERE turn_id = %s ORDER BY seq",
+                (turn_id,),
+            )
+            chunk_rows = list(await cur.fetchall())
+        print(
+            f"  run_stage 结果={raised} job.status={failed_job.status if failed_job else None} "
+            f"attempts={failed_job.attempts if failed_job else None} "
+            f"chunks={len(chunk_rows)}"
+        )
+        if (
+            raised != "RuntimeError"
+            or failed_job is None
+            or failed_job.status != "failed"
+            or failed_job.attempts != 1
+            or not failed_job.error
+            or "embed boom" not in failed_job.error
+            or len(chunk_rows) != 1
+        ):
+            failures.append("embed 失败后任务状态或已提交 chunks 行不为预期")
+            chunk_id = -1
+            chunk_text = ""
+        else:
+            chunk_id = int(chunk_rows[0][0])
+            chunk_text = chunk_rows[0][2]
+
+        await jobs.enqueue_turn_jobs(turn_id)
+        rows_requeued = await job_rows_for_turn(turn_id)
+        embed_row = next(row for row in rows_requeued if row[1] == "embed")
+        print(f"  再次入队后 rows={len(rows_requeued)} embed.status={embed_row[2]}")
+        if len(rows_requeued) != 4 or embed_row[2] != "pending":
+            failures.append("失败 stage 重复入队未复位 pending 或出现了第二行")
+
+        print("\n=== worker drain：四 stage 串行完成（extract 走脚本化 fake） ===")
+        extraction = json.dumps(
+            {
+                "facts": [
+                    {
+                        "subject": "我",
+                        "predicate": "likes",
+                        "object": fact_object,
+                        "evidence_quote": f"我喜欢{fact_object}",
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        )
+
+        class _FakeMessage:
+            def __init__(self, content: str) -> None:
+                self.content = content
+
+        class _FakeChoice:
+            def __init__(self, content: str) -> None:
+                self.message = _FakeMessage(content)
+                self.finish_reason = "stop"
+
+        class _FakeResponse:
+            def __init__(self, content: str) -> None:
+                self.choices = [_FakeChoice(content)]
+                self.usage = SimpleNamespace(
+                    completion_tokens_details=None, completion_tokens=30
+                )
+
+        class _FakeCompletions:
+            def __init__(self, content: str) -> None:
+                self.content = content
+                self.calls = 0
+
+            async def create(self, **kwargs: Any) -> Any:
+                self.calls += 1
+                return _FakeResponse(self.content)
+
+        class _FakeDeepSeek:
+            def __init__(self, content: str) -> None:
+                self.chat = SimpleNamespace(completions=_FakeCompletions(content))
+
+        fake_ds = _FakeDeepSeek(extraction)
+        original_factory = profile.make_deepseek_client
+        profile.make_deepseek_client = lambda cfg: fake_ds
+        try:
+            await pipeline.run_worker(drain=True)
+        finally:
+            profile.make_deepseek_client = original_factory
+
+        rows_done = await job_rows_for_turn(turn_id)
+        print("  jobs=" + str([(row[1], row[2], row[3], row[4]) for row in rows_done]))
+        if len(rows_done) != 4 or any(row[2] != "done" for row in rows_done):
+            failures.append("worker drain 后四 stage 未全部 done")
+        if fake_ds.chat.completions.calls != 1:
+            failures.append(
+                f"extract 调用次数 {fake_ds.chat.completions.calls}，期望 1"
+            )
+
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT id, seq, text FROM chunks WHERE turn_id = %s ORDER BY seq",
+                (turn_id,),
+            )
+            chunks_after = list(await cur.fetchall())
+            await cur.execute(
+                "SELECT id FROM facts WHERE status = 'active' AND subject = 'user' "
+                "AND predicate = 'likes' AND object = %s",
+                (fact_object,),
+            )
+            fact_row = await cur.fetchone()
+        fact_id = int(fact_row[0]) if fact_row else -1
+        print(
+            f"  chunks 行数={len(chunks_after)} id={chunks_after[0][0] if chunks_after else None} "
+            f"（失败前 id={chunk_id}） fact_id={fact_id}"
+        )
+        if len(chunks_after) != 1 or int(chunks_after[0][0]) != chunk_id or fact_id < 0:
+            failures.append("重放后 chunk 出现重复/新 id，或 fact 未落库")
+
+        if chunk_id > 0 and fact_id > 0:
+            milvus_rows = {
+                int(row["pk"]): row for row in query_rows([chunk_id, fact_id])
+            }
+            chunk_row = milvus_rows.get(chunk_id)
+            fact_row_m = milvus_rows.get(fact_id)
+            chunk_ok = (
+                chunk_row is not None
+                and chunk_row["kind"] == "chunk"
+                and chunk_row["text"] == chunk_text
+                and chunk_row["text_raw"] == build_text_raw(chunk_text)
+                and int(chunk_row["session_id"]) == session_id
+                and int(chunk_row["turn_id"]) == turn_id
+                and int(chunk_row["created_at"]) == expected_epoch
+            )
+            expected_fact_text = render_fact("user", "likes", fact_object)
+            fact_ok = (
+                fact_row_m is not None
+                and fact_row_m["kind"] == "fact"
+                and fact_row_m["text"] == expected_fact_text
+                and fact_row_m["text_raw"] == build_text_raw(expected_fact_text)
+                and int(fact_row_m["created_at"]) == expected_epoch
+            )
+            print(
+                f"  Milvus chunk={chunk_row['kind'] if chunk_row else None} "
+                f"created_at={chunk_row['created_at'] if chunk_row else None}；"
+                f"fact={fact_row_m['kind'] if fact_row_m else None} "
+                f"text={fact_row_m['text'] if fact_row_m else None!r}"
+            )
+            if not chunk_ok:
+                failures.append("Milvus chunk 行字段不符合契约")
+            if not fact_ok:
+                failures.append("Milvus fact 行字段不符合契约")
+        else:
+            failures.append("缺少 chunk_id / fact_id，无法核对 Milvus")
+
+        print("\n=== 心跳停滞超时的 running 在 worker 启动时被重放 ===")
+        stale_sid, stale_turn, _ = await create_turn(
+            "pipeline stale probe",
+            "这是心跳超时重放的测试对话",
+            "收到",
+        )
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "INSERT INTO memory_jobs (task_type, session_id, turn_id, stage, "
+                "status, attempts, error, heartbeat_at) "
+                "VALUES ('turn', %s, %s, 'embed', 'running', 1, 'stale', "
+                "now() - interval '1 hour') RETURNING id",
+                (stale_sid, stale_turn),
+            )
+            stale_job_id = int((await cur.fetchone())[0])
+        await pipeline.run_worker(drain=True)
+        stale_job = await jobs.get_job(stale_job_id)
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT count(*) FROM chunks WHERE turn_id = %s", (stale_turn,)
+            )
+            stale_chunks = int((await cur.fetchone())[0])
+        print(
+            f"  stale job.status={stale_job.status if stale_job else None} "
+            f"attempts={stale_job.attempts if stale_job else None} "
+            f"error={stale_job.error if stale_job else None!r} chunks={stale_chunks}"
+        )
+        if (
+            stale_job is None
+            or stale_job.status != "done"
+            or stale_job.attempts != 2
+            or stale_chunks != 1
+        ):
+            failures.append("心跳超时 running 未被重放成功")
+
+        print("\n=== 跨轮任务键 (task_type, session_id, range) 幂等 ===")
+        await jobs.enqueue_cross_turn_job("summarize", session_id, 1, 1)
+        await jobs.enqueue_cross_turn_job("summarize", session_id, 1, 1)
+        await jobs.enqueue_cross_turn_job("reflect", session_id, 1, 1)
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT task_type, count(*) FROM memory_jobs "
+                "WHERE session_id = %s AND task_type <> 'turn' "
+                "GROUP BY task_type ORDER BY task_type",
+                (session_id,),
+            )
+            cross_counts = list(await cur.fetchall())
+        print(f"  cross-turn 行数={cross_counts}")
+        if cross_counts != [("reflect", 1), ("summarize", 1)]:
+            failures.append("跨轮任务入队幂等键未生效或产生了重复行")
+    finally:
+        if lock_conn is not None:
+            await release_worker_lock(lock_conn)
+        async with connection() as conn, conn.cursor() as cur:
+            chunk_ids: list[int] = []
+            if session_ids:
+                await cur.execute(
+                    "SELECT c.id FROM chunks c JOIN turns t ON t.id = c.turn_id "
+                    "WHERE t.session_id = ANY(%s)",
+                    (session_ids,),
+                )
+                chunk_ids = [int(row[0]) for row in await cur.fetchall()]
+            await cur.execute(
+                "SELECT id FROM facts WHERE object LIKE %s", (prefix_pattern,)
+            )
+            cleanup_fact_ids = sorted({int(row[0]) for row in await cur.fetchall()})
+        all_milvus_ids = sorted(set(chunk_ids) | set(cleanup_fact_ids))
+        if all_milvus_ids:
+            client.delete(cfg.milvus_collection, ids=all_milvus_ids)
+        async with connection() as conn, conn.cursor() as cur:
+            if cleanup_fact_ids:
+                await cur.execute(
+                    "UPDATE facts SET supersedes_id = NULL "
+                    "WHERE id = ANY(%s) OR supersedes_id = ANY(%s)",
+                    (cleanup_fact_ids, cleanup_fact_ids),
+                )
+                await cur.execute(
+                    "DELETE FROM facts WHERE id = ANY(%s)", (cleanup_fact_ids,)
+                )
+            if session_ids:
+                await cur.execute(
+                    "DELETE FROM sessions WHERE id = ANY(%s)", (session_ids,)
+                )
+            await cur.execute(
+                "SELECT count(*) FROM facts WHERE object LIKE %s", (prefix_pattern,)
+            )
+            fact_residue = int((await cur.fetchone())[0])
+            if session_ids:
+                await cur.execute(
+                    "SELECT count(*) FROM memory_jobs WHERE session_id = ANY(%s)",
+                    (session_ids,),
+                )
+                job_residue = int((await cur.fetchone())[0])
+            else:
+                job_residue = 0
+        milvus_residue = query_rows(all_milvus_ids) if all_milvus_ids else []
+        print(
+            f"\n  cleanup：facts 残留 {fact_residue} 行、jobs 残留 {job_residue} 行、"
+            f"Milvus 残留 {len(milvus_residue)} 条，sessions 已删除"
+        )
+        if fact_residue or job_residue or milvus_residue:
+            failures.append(
+                f"探针清理不完整：facts={fact_residue} jobs={job_residue} "
+                f"milvus={len(milvus_residue)}"
+            )
+
+    print("\n=== 断言结果 ===")
+    if failures:
+        for failure in failures:
+            print(f"  FAIL {failure}")
+        return 1
+    print("  全部通过")
+    return 0
+
+
 PROBES = {
     "deepseek": probe_deepseek,
     "embedding": probe_embedding,
@@ -3735,6 +4173,7 @@ PROBES = {
     "fact_index": probe_fact_index,
     "short_term": probe_short_term,
     "reflection": probe_reflection,
+    "pipeline": probe_pipeline,
 }
 
 

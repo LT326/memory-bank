@@ -257,6 +257,7 @@ class ResolvedAction:
     superseded_id: int | None = None
     source: Literal["rule", "llm"] = "rule"
     reason: str = ""
+    retired_ids: tuple[int, ...] = ()
 
 
 @dataclass
@@ -286,6 +287,20 @@ class ResolveResult:
             for action in self.actions
             if action.action == "DELETE" and action.fact_id is not None
         ]
+
+    @property
+    def changed_fact_ids(self) -> list[int]:
+        """所有新增/变更/删除及被 retire 的 fact id（去重，保持首次出现顺序）。"""
+        ids: list[int] = []
+        for action in self.actions:
+            candidates = [
+                action.fact_id,
+                *action.retired_ids,
+            ]
+            for fact_id in candidates:
+                if fact_id is not None and fact_id not in ids:
+                    ids.append(fact_id)
+        return ids
 
 
 class ResolveError(RuntimeError):
@@ -567,6 +582,7 @@ async def _apply_plain_rule(
             superseded_id=latest_id,
             source=source,
             reason="single conflict",
+            retired_ids=tuple(active_ids),
         )
     )
 
@@ -688,6 +704,7 @@ async def _apply_llm_decisions(
                 superseded_id=int(target[0]),
                 source="llm",
                 reason=decision.reason,
+                retired_ids=tuple(retire_ids),
             )
         )
 

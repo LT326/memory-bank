@@ -1,0 +1,218 @@
+"""异步记忆流水线的队列与状态机（方案 §5.6 / §C V8、V24、V28）。
+
+状态集合：`pending / running / done / failed / partial`。
+- turn 任务按 `(turn_id, stage)` 唯一；跨轮 `summarize / reflect` 按
+  `(task_type, session_id, range_start, range_end)` 唯一（§C V24）。
+- 重复入队不新增行；若旧行已是 `failed / partial`，重复入队会把它重置为 `pending`
+  以便重放（`done / running / pending` 保持不动）。
+- 心跳由每个 stage 开始与结束各更新一次（§C V8），`running` 心跳停滞超过
+  `JOB_HEARTBEAT_TIMEOUT_SEC` 时由 `recover_stale_running()` 重置为 `pending` 重放。
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from datetime import datetime
+
+from psycopg import AsyncConnection
+
+from app.db import connection, transaction
+
+logger = logging.getLogger(__name__)
+
+TURN_STAGES: tuple[str, ...] = ("embed", "extract", "resolve", "fact_index")
+CROSS_TURN_TASKS: tuple[str, ...] = ("summarize", "reflect")
+JOB_STATUSES: tuple[str, ...] = ("pending", "running", "done", "failed", "partial")
+WORKER_LOCK_KEY = 20261213
+
+_JOB_COLUMNS = (
+    "id, task_type, session_id, turn_id, stage, range_start, range_end, "
+    "trigger_turn_id, status, attempts, error, heartbeat_at"
+)
+
+
+@dataclass(frozen=True)
+class Job:
+    id: int
+    task_type: str
+    session_id: int
+    turn_id: int | None = None
+    stage: str | None = None
+    range_start: int | None = None
+    range_end: int | None = None
+    trigger_turn_id: int | None = None
+    status: str = "pending"
+    attempts: int = 0
+    error: str | None = None
+    heartbeat_at: datetime | None = None
+
+
+def _job_from_row(row: tuple) -> Job:
+    return Job(
+        id=int(row[0]),
+        task_type=row[1],
+        session_id=int(row[2]),
+        turn_id=int(row[3]) if row[3] is not None else None,
+        stage=row[4],
+        range_start=int(row[5]) if row[5] is not None else None,
+        range_end=int(row[6]) if row[6] is not None else None,
+        trigger_turn_id=int(row[7]) if row[7] is not None else None,
+        status=row[8],
+        attempts=int(row[9]),
+        error=row[10],
+        heartbeat_at=row[11],
+    )
+
+
+async def enqueue_turn_jobs(turn_id: int) -> None:
+    """为一轮入队四个 stage；重复入队幂等（失败/partial 旧行复位为 pending）。"""
+    async with connection() as conn, transaction(conn), conn.cursor() as cur:
+        await cur.execute(
+            "SELECT session_id FROM turns WHERE id = %s",
+            (turn_id,),
+        )
+        row = await cur.fetchone()
+        if row is None:
+            raise ValueError(f"turn {turn_id} 不存在")
+        session_id = int(row[0])
+        for stage in TURN_STAGES:
+            await cur.execute(
+                "INSERT INTO memory_jobs (task_type, session_id, turn_id, "
+                "stage, status) VALUES ('turn', %s, %s, %s, 'pending') "
+                "ON CONFLICT (turn_id, stage) WHERE task_type = 'turn' "
+                "DO UPDATE SET status = 'pending', error = NULL, "
+                "updated_at = now() "
+                "WHERE memory_jobs.status IN ('failed', 'partial')",
+                (session_id, turn_id, stage),
+            )
+
+
+async def enqueue_cross_turn_job(
+    task_type: str,
+    session_id: int,
+    range_start: int,
+    range_end: int,
+    trigger_turn_id: int | None = None,
+) -> None:
+    """跨轮任务入队（summarize / reflect）；按 V24 复合键幂等。"""
+    if task_type not in CROSS_TURN_TASKS:
+        raise ValueError(f"未知跨轮 task_type：{task_type}")
+    if range_start < 1 or range_start > range_end:
+        raise ValueError("range 必须满足 1 <= range_start <= range_end")
+    async with connection() as conn, transaction(conn), conn.cursor() as cur:
+        await cur.execute(
+            "INSERT INTO memory_jobs (task_type, session_id, range_start, "
+            "range_end, trigger_turn_id, status) "
+            "VALUES (%s, %s, %s, %s, %s, 'pending') "
+            "ON CONFLICT (task_type, session_id, range_start, range_end) "
+            "WHERE task_type <> 'turn' "
+            "DO UPDATE SET status = 'pending', error = NULL, "
+            "trigger_turn_id = COALESCE(EXCLUDED.trigger_turn_id, "
+            "memory_jobs.trigger_turn_id), updated_at = now() "
+            "WHERE memory_jobs.status IN ('failed', 'partial')",
+            (task_type, session_id, range_start, range_end, trigger_turn_id),
+        )
+
+
+async def get_job(job_id: int, conn: AsyncConnection | None = None) -> Job | None:
+    """按 id 取任务（测试 / 诊断 / 只读接口用）。"""
+    if conn is not None:
+        return await _get_job(conn, job_id)
+    async with connection() as own_conn:
+        return await _get_job(own_conn, job_id)
+
+
+async def _get_job(conn: AsyncConnection, job_id: int) -> Job | None:
+    async with conn.cursor() as cur:
+        await cur.execute(
+            f"SELECT {_JOB_COLUMNS} FROM memory_jobs WHERE id = %s",
+            (job_id,),
+        )
+        row = await cur.fetchone()
+    return _job_from_row(row) if row is not None else None
+
+
+async def recover_stale_running(conn: AsyncConnection, timeout_sec: int) -> int:
+    """把心跳停滞超过 `timeout_sec` 的 running 重置为 pending，返回条数。"""
+    async with conn.cursor() as cur:
+        await cur.execute(
+            "UPDATE memory_jobs SET status = 'pending', "
+            "error = 'heartbeat timeout: requeued', updated_at = now() "
+            "WHERE status = 'running' "
+            "AND COALESCE(heartbeat_at, updated_at) < now() - "
+            "(%s * interval '1 second') RETURNING id",
+            (timeout_sec,),
+        )
+        rows = await cur.fetchall()
+    if rows:
+        logger.warning("pipeline 重放心跳超时任务 %d 条", len(rows))
+    return len(rows)
+
+
+async def claim_next_job(conn: AsyncConnection) -> Job | None:
+    """原子领取最早的一条 pending：置 running、attempts+1、写心跳。"""
+    async with conn.cursor() as cur:
+        await cur.execute(
+            "UPDATE memory_jobs SET status = 'running', attempts = attempts + 1, "
+            "heartbeat_at = now(), updated_at = now(), error = NULL "
+            "WHERE id = (SELECT id FROM memory_jobs WHERE status = 'pending' "
+            "ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) "
+            f"RETURNING {_JOB_COLUMNS}"
+        )
+        row = await cur.fetchone()
+    return _job_from_row(row) if row is not None else None
+
+
+async def start_stage(conn: AsyncConnection, job: Job) -> None:
+    """stage 开始：已在 running 只刷新心跳；直接调用 pending/failed 则转 running。"""
+    async with conn.cursor() as cur:
+        if job.status == "running":
+            await cur.execute(
+                "UPDATE memory_jobs SET heartbeat_at = now(), updated_at = now() "
+                "WHERE id = %s",
+                (job.id,),
+            )
+        else:
+            await cur.execute(
+                "UPDATE memory_jobs SET status = 'running', attempts = attempts + 1, "
+                "heartbeat_at = now(), updated_at = now(), error = NULL "
+                "WHERE id = %s",
+                (job.id,),
+            )
+
+
+async def touch_heartbeat(conn: AsyncConnection, job_id: int) -> None:
+    async with conn.cursor() as cur:
+        await cur.execute(
+            "UPDATE memory_jobs SET heartbeat_at = now(), updated_at = now() "
+            "WHERE id = %s",
+            (job_id,),
+        )
+
+
+async def mark_done(conn: AsyncConnection, job_id: int) -> None:
+    async with conn.cursor() as cur:
+        await cur.execute(
+            "UPDATE memory_jobs SET status = 'done', error = NULL, "
+            "heartbeat_at = now(), updated_at = now() WHERE id = %s",
+            (job_id,),
+        )
+
+
+async def mark_failed(
+    conn: AsyncConnection,
+    job_id: int,
+    *,
+    status: str = "failed",
+    error: str,
+) -> None:
+    if status not in ("failed", "partial"):
+        raise ValueError(f"非法失败状态：{status}")
+    clipped = error if len(error) <= 2000 else error[:2000]
+    async with conn.cursor() as cur:
+        await cur.execute(
+            "UPDATE memory_jobs SET status = %s, error = %s, "
+            "heartbeat_at = now(), updated_at = now() WHERE id = %s",
+            (status, clipped, job_id),
+        )
