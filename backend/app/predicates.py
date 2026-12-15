@@ -16,15 +16,19 @@ from typing import Literal
 logger = logging.getLogger(__name__)
 
 
+# predicate 谓语 一个完整的句子由主语 (Subject)和谓语 (Predicate)两大部分构成
+# 主语是句子谈论的对象 而谓语则是关于这个对象所说的一切
 @dataclass(frozen=True)
 class Predicate:
     name: str
     display_name: str
     cardinality: Literal["single", "multi"]
+    # 基数 一个 subject在这个predicate下能有几个 object
     pinned: bool
     # pinned 用方案给的权重（姓名 100 / 生日 95 / 过敏 95）；非 pinned 用档位 3=高 2=中 1=低。
     # 注入排序按 (pinned DESC, priority DESC, last_confirmed_at DESC)。
     priority: int
+    # 优先级数字 注入排序的权重 数字越大越优先
 
 
 # §5.2：single = 姓名 / 生日 / 职业 / 城市；multi = 喜欢 / 讨厌 / 家人 / 过敏
