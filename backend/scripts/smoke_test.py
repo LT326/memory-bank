@@ -6414,6 +6414,312 @@ async def probe_api_read() -> int:
     return 0
 
 
+async def probe_health() -> int:
+    """T4.5：/api/health 四探针 + /api/debug/last-turn 快照（真 PG/Milvus/真模型）。"""
+    cfg = get_settings()
+    failures: list[str] = []
+
+    def check(condition: bool, message: str) -> None:
+        if condition:
+            print(f"  OK   {message}")
+        else:
+            failures.append(message)
+            print(f"  FAIL {message}")
+
+    async def find_probe_sessions() -> list[int]:
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT id FROM sessions WHERE title LIKE 'health probe%'"
+            )
+            return [int(row[0]) for row in await cur.fetchall()]
+
+    old_ids = await find_probe_sessions()
+    old_residue = await _chat_probe_cleanup(cfg, old_ids)
+    print(f"=== 清理上次残留的 health 探针数据 ===\n  残留：{old_residue}")
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = int(sock.getsockname()[1])
+    backend_dir = Path(__file__).resolve().parents[1]
+    log_path = Path(tempfile.gettempdir()) / f"mb_health_probe_{os.getpid()}.log"
+    env = os.environ.copy()
+    env["APP_HOST"] = "127.0.0.1"
+    env["APP_PORT"] = str(port)
+    log_file = log_path.open("w", encoding="utf-8")
+    proc: subprocess.Popen | None = None
+    session_id = 0
+    milvus = make_milvus_client(cfg)
+    base_url = f"http://127.0.0.1:{port}"
+
+    def http_get(path: str) -> tuple[int, Any]:
+        with httpx2.Client(timeout=60.0) as client:
+            response = client.get(f"{base_url}{path}")
+            try:
+                return response.status_code, response.json()
+            except ValueError:
+                return response.status_code, response.text
+
+    try:
+        proc = subprocess.Popen(  # noqa: ASYNC220 - Windows Selector 循环不支持 asyncio 子进程
+            [sys.executable, "-m", "app.main"],
+            cwd=str(backend_dir),
+            env=env,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+        )
+        ready = False
+        deadline = time_module.time() + 30.0
+        while time_module.time() < deadline:
+            if proc.poll() is not None:
+                break
+            try:
+                code, _ = http_get("/openapi.json")
+            except (httpx2.HTTPError, OSError):
+                await asyncio.sleep(0.3)
+                continue
+            if code == 200:
+                ready = True
+                break
+            await asyncio.sleep(0.3)
+        check(ready, "服务启动并在 30s 内就绪")
+        if not ready:
+            log_file.flush()
+            tail = log_path.read_text(encoding="utf-8", errors="replace")[-2000:]
+            print("  server log tail:\n" + tail)
+            return 1
+
+        print("\n=== /api/debug/last-turn 空快照 ===")
+        code, body = http_get("/api/debug/last-turn")
+        check(
+            code == 404 and body.get("detail") == "no turn yet",
+            "新进程无快照时 404 no turn yet",
+        )
+
+        print("\n=== /api/health ===")
+        code, body = http_get("/api/health")
+        print(f"  health: {body}")
+        checks = body.get("checks", {}) if isinstance(body, dict) else {}
+        check(code == 200 and body.get("status") == "ok", "health 200 且 status=ok")
+        check(
+            set(checks) == {"postgres", "milvus", "deepseek", "dashscope"}
+            and all(item.get("ok") is True for item in checks.values())
+            and all(
+                isinstance(item.get("latency_ms"), int) for item in checks.values()
+            ),
+            "四项检查全部 ok 且含 latency_ms",
+        )
+
+        # ---------- 造数：8 轮会话 + pinned 档案 + 窗外带标注 chunk ----------
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "INSERT INTO sessions (title) VALUES ('health probe A') RETURNING id"
+            )
+            session_id = int((await cur.fetchone())[0])
+            turns: dict[int, int] = {}
+            for index in range(1, 9):
+                await cur.execute(
+                    "INSERT INTO turns (session_id, turn_index) VALUES (%s, %s) "
+                    "RETURNING id",
+                    (session_id, index),
+                )
+                tid = int((await cur.fetchone())[0])
+                turns[index] = tid
+                if index == 1:
+                    await cur.execute(
+                        "INSERT INTO messages (turn_id, role, content) "
+                        "VALUES (%s, 'user', %s), (%s, 'assistant', %s)",
+                        (
+                            tid,
+                            "我很喜欢看 探针hq-龙猫电影",
+                            tid,
+                            "那部 探针hq-龙猫电影 确实很好看",
+                        ),
+                    )
+                else:
+                    await cur.execute(
+                        "INSERT INTO messages (turn_id, role, content) "
+                        "VALUES (%s, 'user', %s), (%s, 'assistant', %s)",
+                        (
+                            tid,
+                            f"H_第{index}轮用户",
+                            tid,
+                            f"H_第{index}轮助手",
+                        ),
+                    )
+            await cur.execute(
+                "INSERT INTO facts (subject, predicate, object, status, "
+                "evidence_turn_id, evidence_quote) VALUES "
+                "('user', 'name', '小明', 'active', %s, '我叫小明'), "
+                "('user', 'allergy', '猫毛', 'active', %s, '我对猫毛过敏'), "
+                "('user', 'likes', '探针hq-旧电影', 'retracted', %s, '我不喜欢了')",
+                (turns[2], turns[2], turns[1]),
+            )
+            await cur.execute(
+                "UPDATE facts SET retracted_at = now() WHERE object = '探针hq-旧电影'"
+            )
+            chunk_text = "用户说 探针hq-龙猫电影 非常好看，是他的最爱"
+            await cur.execute(
+                "INSERT INTO chunks (turn_id, session_id, seq, text) "
+                "VALUES (%s, %s, 0, %s) RETURNING id",
+                (turns[1], session_id, chunk_text),
+            )
+            chunk_id = int((await cur.fetchone())[0])
+            await cur.execute(
+                "SELECT FLOOR(EXTRACT(EPOCH FROM created_at))::BIGINT "
+                "FROM turns WHERE id = %s",
+                (turns[1],),
+            )
+            turn1_epoch = int((await cur.fetchone())[0])
+        vector = (await embed_texts([chunk_text]))[0]
+        milvus.upsert(
+            cfg.milvus_collection,
+            [
+                {
+                    "pk": chunk_id,
+                    "kind": "chunk",
+                    "text": chunk_text,
+                    "text_raw": build_text_raw(chunk_text),
+                    "dense": vector,
+                    "session_id": session_id,
+                    "turn_id": turns[1],
+                    "created_at": turn1_epoch,
+                }
+            ],
+        )
+
+        print("\n=== /api/chat + /api/debug/last-turn ===")
+        chat_message = "我叫什么？我对什么过敏？探针hq-龙猫电影 好看吗？"
+        status, _, events = await asyncio.to_thread(
+            _post_chat_sse,
+            base_url,
+            {
+                "session_id": session_id,
+                "message": chat_message,
+                "deep_thinking": False,
+            },
+        )
+        content = "".join(
+            payload["delta"] for name, payload in events if name == "content"
+        )
+        done = next((payload for name, payload in events if name == "done"), {})
+        print(
+            f"  events: {[name for name, _ in events][:6]} ... done={done.get('finish_reason')}"
+        )
+        check(
+            status == 200 and done.get("finish_reason") == "stop", "chat SSE 正常完成"
+        )
+        check("小明" in content and "猫" in content, "回答含档案事实（小明 / 猫）")
+
+        deadline = time_module.time() + 60.0
+        jobs_settled = False
+        while time_module.time() < deadline:
+            async with connection() as conn, conn.cursor() as cur:
+                await cur.execute(
+                    "SELECT count(*) FROM memory_jobs WHERE session_id = %s "
+                    "AND status IN ('pending', 'running')",
+                    (session_id,),
+                )
+                busy = int((await cur.fetchone())[0])
+            if busy == 0:
+                jobs_settled = True
+                break
+            await asyncio.sleep(0.5)
+        check(jobs_settled, "本轮记忆流水线 job 已收敛")
+
+        code, snapshot = http_get("/api/debug/last-turn")
+        required_keys = {
+            "session_id",
+            "turn_id",
+            "turn_index",
+            "created_at",
+            "model",
+            "deep_thinking",
+            "queries",
+            "time_range",
+            "messages",
+            "sections",
+            "date_reminder",
+            "recalls",
+            "dropped_recall_pks",
+            "reasoning_ms",
+            "elapsed_ms",
+            "finish_reason",
+            "usage",
+        }
+        check(
+            code == 200
+            and required_keys.issubset(snapshot)
+            and snapshot["session_id"] == session_id,
+            "debug/last-turn 返回完整快照",
+        )
+        messages = snapshot.get("messages", [])
+        system = messages[0]["content"] if messages else ""
+        check(
+            "用户 姓名 小明" in system
+            and "用户 过敏 猫毛" in system
+            and prompt.CONFLICT_PRIORITY_TEXT in system,
+            "快照 system 可见档案注入与冲突优先级",
+        )
+        expected_reminder = prompt.build_date_reminder(datetime.now().astimezone())
+        check(
+            len(messages) >= 3
+            and messages[-2]
+            == {"role": "latest_reminder", "content": expected_reminder}
+            and messages[-1] == {"role": "user", "content": chat_message},
+            "latest_reminder 紧挨本轮 user 且格式正确",
+        )
+        recalls = snapshot.get("recalls", [])
+        check(
+            bool(recalls)
+            and any(
+                item.get("annotation") == episodic.CHUNK_ANNOTATION for item in recalls
+            ),
+            "快照 recalls 非空且带否认标注",
+        )
+        recall_section = snapshot.get("sections", {}).get("recalls", "")
+        check(
+            "探针hq-龙猫电影" in recall_section
+            and episodic.CHUNK_ANNOTATION in recall_section,
+            "prompt 召回段含窗外片段与标注（V35 未去重掉）",
+        )
+        check(
+            snapshot.get("model") == cfg.deepseek_chat_model
+            and snapshot.get("deep_thinking") is False
+            and snapshot.get("finish_reason") == "stop"
+            and isinstance(snapshot.get("elapsed_ms"), int)
+            and snapshot["elapsed_ms"] > 0,
+            "快照含 model / deep_thinking / 耗时元信息",
+        )
+    finally:
+        residue = await _chat_probe_cleanup(cfg, [session_id] if session_id else [])
+        print(f"\n  cleanup：{residue}")
+        if any(residue.values()):
+            failures.append(f"health 探针清理不完整: {residue}")
+        if proc is not None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=10)
+        close_milvus = getattr(milvus, "close", None)
+        if callable(close_milvus):
+            close_milvus()
+        log_file.close()
+        try:
+            log_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    print("\n=== 断言结果 ===")
+    if failures:
+        for failure in failures:
+            print(f"  FAIL {failure}")
+        return 1
+    print("  全部通过")
+    return 0
+
+
 PROBES = {
     "deepseek": probe_deepseek,
     "embedding": probe_embedding,
@@ -6435,6 +6741,7 @@ PROBES = {
     "prompt": probe_prompt,
     "events": probe_events,
     "api_read": probe_api_read,
+    "health": probe_health,
 }
 
 

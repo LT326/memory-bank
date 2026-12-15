@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
@@ -32,8 +33,11 @@ from app import events, predicates, prompt
 from app.clients import (
     async_client_ctx,
     close_app_clients,
+    get_shared_clients,
     make_app_clients,
+    make_dashscope_client,
     make_deepseek_client,
+    make_milvus_client,
     set_shared_clients,
 )
 from app.config import Settings, get_settings
@@ -53,9 +57,8 @@ SSE_HEADERS = {
 }
 
 EVENTS_HEARTBEAT_SEC = 15.0
-
-# T4.5 `/api/debug/last-turn` 的快照接缝；T4.5 会替换为完整快照存取
-_last_prompt_result: prompt.PromptResult | None = None
+HEALTH_CHECK_TIMEOUT_SEC = 3.0
+_SECRET_TOKEN_RE = re.compile(r"sk-[A-Za-z0-9_\-]+")
 
 
 @asynccontextmanager
@@ -321,21 +324,20 @@ async def _chat_event_stream(
     except Exception as exc:  # noqa: BLE001 - 检索失败降级为空召回
         logger.warning("chat 检索降级：%s", type(exc).__name__)
         recalls = []
+    recall_items = [_recall_payload(recall) for recall in recalls]
     yield _sse(
         "recall",
         {
             "queries": list(queries),
             "time_range": list(time_range) if time_range is not None else None,
-            "items": [_recall_payload(recall) for recall in recalls],
+            "items": recall_items,
         },
     )
 
     try:
-        global _last_prompt_result
         prompt_result = await prompt.build_prompt(
             session_id, turn_id, payload.message, recalls=recalls
         )
-        _last_prompt_result = prompt_result
         messages = prompt_result.messages
     except Exception as exc:  # noqa: BLE001
         logger.warning("chat prompt 组装失败 turn=%s: %s", turn_id, type(exc).__name__)
@@ -346,6 +348,26 @@ async def _chat_event_stream(
         return
 
     deep_thinking = _effective_thinking(payload.deep_thinking, cfg)
+    snapshot: dict[str, Any] = {
+        "session_id": session_id,
+        "turn_id": turn_id,
+        "turn_index": turn_index,
+        "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "model": cfg.deepseek_chat_model,
+        "deep_thinking": deep_thinking,
+        "queries": list(queries),
+        "time_range": list(time_range) if time_range is not None else None,
+        "messages": messages,
+        "sections": dict(prompt_result.sections),
+        "date_reminder": prompt_result.date_reminder,
+        "recalls": recall_items,
+        "dropped_recall_pks": list(prompt_result.dropped_recall_pks),
+        "reasoning_ms": None,
+        "elapsed_ms": None,
+        "finish_reason": None,
+        "usage": None,
+    }
+    prompt.remember_last_prompt(snapshot)
     kwargs: dict[str, Any] = {
         "model": cfg.deepseek_chat_model,
         "messages": messages,
@@ -438,6 +460,15 @@ async def _chat_event_stream(
         )
         return
 
+    snapshot.update(
+        {
+            "reasoning_ms": reasoning_ms,
+            "elapsed_ms": elapsed_ms,
+            "finish_reason": finish_reason,
+            "usage": usage,
+        }
+    )
+    prompt.remember_last_prompt(snapshot)
     yield _sse(
         "done",
         {
@@ -840,6 +871,101 @@ async def memory_events(request: Request) -> StreamingResponse:
         media_type="text/event-stream; charset=utf-8",
         headers=SSE_HEADERS,
     )
+
+
+def _sanitize_health_error(exc: Exception) -> str:
+    raw = str(exc).strip()
+    first = raw.splitlines()[0] if raw else ""
+    cleaned = _SECRET_TOKEN_RE.sub("sk-***", first)
+    cleaned = re.sub(r"Bearer\s+\S+", "Bearer ***", cleaned)
+    text = f"{type(exc).__name__}: {cleaned}" if cleaned else type(exc).__name__
+    return text[:200]
+
+
+async def _check_postgres(cfg: Settings) -> None:
+    del cfg
+    async with connection() as conn, conn.cursor() as cur:
+        await cur.execute("SELECT 1")
+        await cur.fetchone()
+
+
+async def _check_milvus(cfg: Settings) -> None:
+    shared = get_shared_clients()
+    if shared is not None:
+        shared.milvus.has_collection(cfg.milvus_collection)
+        return
+    client = make_milvus_client(cfg)
+    try:
+        client.has_collection(cfg.milvus_collection)
+    finally:
+        close = getattr(client, "close", None)
+        if callable(close):
+            close()
+
+
+async def _check_deepseek(cfg: Settings) -> None:
+    async with async_client_ctx(cfg, None, "deepseek", make_deepseek_client) as client:
+        await client.models.list()
+
+
+async def _check_dashscope(cfg: Settings) -> None:
+    async with async_client_ctx(
+        cfg, None, "dashscope", make_dashscope_client
+    ) as client:
+        response = await client.embeddings.create(
+            model=cfg.embedding_model,
+            input=["ping"],
+            dimensions=cfg.embedding_dim,
+        )
+        if not getattr(response, "data", None):
+            raise RuntimeError("empty embedding response")
+
+
+async def check_health() -> dict[str, Any]:
+    cfg = get_settings()
+    specs: tuple[tuple[str, Any], ...] = (
+        ("postgres", _check_postgres),
+        ("milvus", _check_milvus),
+        ("deepseek", _check_deepseek),
+        ("dashscope", _check_dashscope),
+    )
+
+    async def run_check(name: str, func: Any) -> tuple[str, dict[str, Any]]:
+        started = time.monotonic()
+        try:
+            await asyncio.wait_for(func(cfg), timeout=HEALTH_CHECK_TIMEOUT_SEC)
+        except Exception as exc:  # noqa: BLE001 - 单项失败记入 checks
+            return name, {
+                "ok": False,
+                "latency_ms": int((time.monotonic() - started) * 1000),
+                "error": _sanitize_health_error(exc),
+            }
+        return name, {
+            "ok": True,
+            "latency_ms": int((time.monotonic() - started) * 1000),
+        }
+
+    results = await asyncio.gather(*(run_check(name, func) for name, func in specs))
+    checks = dict(results)
+    status = "ok" if all(item["ok"] for item in checks.values()) else "degraded"
+    return {"status": status, "checks": checks}
+
+
+@app.get("/api/debug/last-turn")
+async def get_last_turn() -> dict[str, Any]:
+    snapshot = prompt.get_last_prompt()
+    if snapshot is None:
+        raise HTTPException(status_code=404, detail="no turn yet")
+    return snapshot
+
+
+@app.get("/api/health")
+async def health() -> dict[str, Any]:
+    try:
+        return await check_health()
+    except Exception as exc:  # noqa: BLE001 - health 自身永不 500
+        logger.warning("health 检查异常：%s", type(exc).__name__)
+        return {"status": "degraded", "checks": {}}
 
 
 def main() -> None:

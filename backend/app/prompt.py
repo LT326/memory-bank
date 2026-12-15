@@ -303,3 +303,23 @@ async def build_prompt(
         now=now,
         cfg=cfg,
     )
+
+
+_last_prompt: dict[str, Any] | None = None
+
+
+def remember_last_prompt(snapshot: dict[str, Any]) -> None:
+    """保存上一轮完整 Prompt 快照（进程内单槽，每轮覆盖；§C V59）。"""
+    global _last_prompt
+    _last_prompt = snapshot
+
+
+def get_last_prompt() -> dict[str, Any] | None:
+    """返回上一轮 Prompt 快照；重启或尚未聊天时为 None。"""
+    return _last_prompt
+
+
+def clear_last_prompt() -> None:
+    """清空快照（测试/诊断用）。"""
+    global _last_prompt
+    _last_prompt = None
