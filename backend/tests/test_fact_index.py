@@ -212,3 +212,32 @@ def test_index_facts_propagates_milvus_failure(monkeypatch):
 
     with pytest.raises(RuntimeError, match="milvus down"):
         asyncio.run(profile.index_facts([401]))
+
+
+def test_index_facts_embed_failure_happens_before_milvus_writes(monkeypatch):
+    _, milvus, _ = _patch(monkeypatch, [_row(501), _row(502, status="retracted")])
+
+    async def fail_embed(texts: list[str]) -> list[list[float]]:
+        raise RuntimeError("embed down")
+
+    monkeypatch.setattr(profile, "embed_texts", fail_embed)
+
+    with pytest.raises(RuntimeError, match="embed down"):
+        asyncio.run(profile.index_facts([501, 502]))
+    # embedding 先于任何 Milvus 写入：失败时不能已经 delete 掉旧索引
+    assert milvus.calls == []
+
+
+def test_index_facts_replay_after_milvus_failure_is_idempotent(monkeypatch):
+    _, milvus, embed_calls = _patch(
+        monkeypatch, [_row(601), _row(602, status="retracted")], fail_upsert=True
+    )
+
+    with pytest.raises(RuntimeError, match="milvus down"):
+        asyncio.run(profile.index_facts([601, 602]))
+    assert milvus.calls == [("delete", "test_facts", [602])]
+
+    milvus.fail_upsert = False
+    assert asyncio.run(profile.index_facts([601, 602])) == 1
+    assert [call[0] for call in milvus.calls] == ["delete", "delete", "upsert"]
+    assert len(embed_calls) == 2

@@ -2472,6 +2472,9 @@ async def probe_fact_index() -> int:
     turn_id = 0
     expected_created_at = 0
     probe_fact_ids: list[int] = []
+    prefix = "探针fi-"
+    prefix_pattern = f"{prefix}%"
+    probe_title = "fact_index probe"
 
     def query_rows(ids: list[int]) -> list[dict]:
         if not ids:
@@ -2509,10 +2512,46 @@ async def probe_fact_index() -> int:
         )
 
     try:
+        print("=== 清理上次失败残留的 fact_index 探针数据 ===")
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT id FROM facts WHERE object LIKE %s", (prefix_pattern,)
+            )
+            stale_fact_ids = {int(row[0]) for row in await cur.fetchall()}
+            await cur.execute(
+                "SELECT id FROM sessions WHERE title = %s", (probe_title,)
+            )
+            stale_session_ids = [int(row[0]) for row in await cur.fetchall()]
+            if stale_session_ids:
+                await cur.execute(
+                    "SELECT id FROM facts WHERE evidence_turn_id IN "
+                    "(SELECT id FROM turns WHERE session_id = ANY(%s))",
+                    (stale_session_ids,),
+                )
+                stale_fact_ids.update(int(row[0]) for row in await cur.fetchall())
+            if stale_fact_ids:
+                stale_ids = sorted(stale_fact_ids)
+                client.delete(cfg.milvus_collection, ids=stale_ids)
+                await cur.execute(
+                    "UPDATE facts SET supersedes_id = NULL "
+                    "WHERE id = ANY(%s) OR supersedes_id = ANY(%s)",
+                    (stale_ids, stale_ids),
+                )
+                await cur.execute("DELETE FROM facts WHERE id = ANY(%s)", (stale_ids,))
+                probe_fact_ids.extend(stale_ids)
+            if stale_session_ids:
+                await cur.execute(
+                    "DELETE FROM sessions WHERE id = ANY(%s)", (stale_session_ids,)
+                )
+        print(
+            f"  上次残留：facts={len(stale_fact_ids)} "
+            f"sessions={len(stale_session_ids)} 已清理"
+        )
+
         async with connection() as conn, conn.cursor() as cur:
             await cur.execute(
                 "INSERT INTO sessions (title) VALUES (%s) RETURNING id",
-                ("fact_index probe",),
+                (probe_title,),
             )
             session_id = (await cur.fetchone())[0]
             await cur.execute(
@@ -2528,8 +2567,8 @@ async def probe_fact_index() -> int:
             f"expected_created_at={expected_created_at} ==="
         )
 
-        banana = "探针-香蕉"
-        apple = "探针-苹果"
+        banana = f"{prefix}香蕉"
+        apple = f"{prefix}苹果"
         async with connection() as conn:
             banana_res = await profile.resolve(
                 [cand("user", "likes", banana, "我喜欢香蕉")], conn
@@ -2598,8 +2637,8 @@ async def probe_fact_index() -> int:
             failures.append("retracted fact 未被 delete by pk 幂等移除")
 
         print("\n=== superseded fact → delete by pk；新 active → upsert ===")
-        city_old = "探针-成都"
-        city_new = "探针-重庆"
+        city_old = f"{prefix}成都"
+        city_new = f"{prefix}重庆"
         async with connection() as conn:
             old_res = await profile.resolve(
                 [cand("user", "city", city_old, "我住在成都")], conn
@@ -2632,28 +2671,45 @@ async def probe_fact_index() -> int:
         ):
             failures.append("superseded 旧条未删除或新 active 条未正确 upsert")
     finally:
-        if probe_fact_ids:
-            client.delete(cfg.milvus_collection, ids=sorted(set(probe_fact_ids)))
-        if session_id is not None:
-            async with connection() as conn, conn.cursor() as cur:
-                await cur.execute(
-                    "UPDATE facts SET supersedes_id = NULL WHERE evidence_turn_id = %s",
-                    (turn_id,),
-                )
-                await cur.execute(
-                    "DELETE FROM facts WHERE evidence_turn_id = %s", (turn_id,)
-                )
-                await cur.execute("DELETE FROM sessions WHERE id = %s", (session_id,))
-                await cur.execute(
-                    "SELECT count(*) FROM facts WHERE evidence_turn_id = %s", (turn_id,)
-                )
-                residue = (await cur.fetchone())[0]
-            milvus_residue = (
-                query_rows(sorted(set(probe_fact_ids))) if probe_fact_ids else []
+        cleanup_fact_ids: set[int] = set(probe_fact_ids)
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT id FROM facts WHERE evidence_turn_id = %s OR object LIKE %s",
+                (turn_id, prefix_pattern),
             )
-            print(
-                f"\n  cleanup：PG 探针 facts 残留 {residue} 行，"
-                f"Milvus 探针 fact 残留 {len(milvus_residue)} 条，session 已删除"
+            cleanup_fact_ids.update(int(row[0]) for row in await cur.fetchall())
+            if cleanup_fact_ids:
+                cleanup_ids = sorted(cleanup_fact_ids)
+                await cur.execute(
+                    "UPDATE facts SET supersedes_id = NULL "
+                    "WHERE id = ANY(%s) OR supersedes_id = ANY(%s)",
+                    (cleanup_ids, cleanup_ids),
+                )
+                await cur.execute(
+                    "DELETE FROM facts WHERE id = ANY(%s)", (cleanup_ids,)
+                )
+            await cur.execute(
+                "DELETE FROM sessions WHERE id = %s OR title = %s",
+                (session_id if session_id is not None else -1, probe_title),
+            )
+            await cur.execute(
+                "SELECT count(*) FROM facts WHERE evidence_turn_id = %s "
+                "OR object LIKE %s",
+                (turn_id, prefix_pattern),
+            )
+            residue = (await cur.fetchone())[0]
+        if cleanup_fact_ids:
+            client.delete(cfg.milvus_collection, ids=sorted(cleanup_fact_ids))
+        milvus_residue = (
+            query_rows(sorted(cleanup_fact_ids)) if cleanup_fact_ids else []
+        )
+        print(
+            f"\n  cleanup：PG 探针 facts 残留 {residue} 行，"
+            f"Milvus 探针 fact 残留 {len(milvus_residue)} 条，session 已删除"
+        )
+        if residue or milvus_residue:
+            failures.append(
+                f"探针清理不完整：PG={residue} Milvus={len(milvus_residue)}"
             )
 
     print("\n=== 断言结果 ===")
