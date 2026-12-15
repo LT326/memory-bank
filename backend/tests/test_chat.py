@@ -26,12 +26,9 @@ def test_sse_frame_format():
 
 
 def test_effective_thinking_uses_request_then_default():
-    cfg = SimpleNamespace(thinking_chat_default=True)
-    assert _effective_thinking(None, cfg) is True
-    assert _effective_thinking(False, cfg) is False
-    assert (
-        _effective_thinking(True, SimpleNamespace(thinking_chat_default=False)) is True
-    )
+    assert _effective_thinking(None, True) is True
+    assert _effective_thinking(False, True) is False
+    assert _effective_thinking(True, False) is True
 
 
 def test_usage_to_dict_variants():

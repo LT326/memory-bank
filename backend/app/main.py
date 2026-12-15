@@ -27,7 +27,7 @@ import uvicorn
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from psycopg.errors import UniqueViolation
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, StrictBool, field_validator
 
 from app import events, predicates, prompt
 from app.clients import (
@@ -112,6 +112,34 @@ class SessionCreateRequest(BaseModel):
         return trimmed or None
 
 
+class PersonaPayload(BaseModel):
+    name: str
+    personality: str
+    style: str
+    relationship: str
+    deep_thinking: StrictBool
+
+    @field_validator("name")
+    @classmethod
+    def _name_valid(cls, value: str) -> str:
+        trimmed = value.strip()
+        if not trimmed:
+            raise ValueError("name 不能为空")
+        if len(trimmed) > prompt.PERSONA_NAME_MAX:
+            raise ValueError(f"name 不能超过 {prompt.PERSONA_NAME_MAX} 字")
+        return trimmed
+
+    @field_validator("personality", "style", "relationship")
+    @classmethod
+    def _text_valid(cls, value: str) -> str:
+        trimmed = value.strip()
+        if not trimmed:
+            raise ValueError("字段不能为空")
+        if len(trimmed) > prompt.PERSONA_FIELD_MAX:
+            raise ValueError(f"字段不能超过 {prompt.PERSONA_FIELD_MAX} 字")
+        return trimmed
+
+
 _FACT_COLUMNS = (
     "id, subject, predicate, object, status, retracted_at, supersedes_id, "
     "evidence_turn_id, evidence_quote, created_at, updated_at, "
@@ -150,8 +178,8 @@ def _sse(event: str, payload: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {data}\n\n"
 
 
-def _effective_thinking(requested: bool | None, cfg: Settings) -> bool:
-    return requested if requested is not None else cfg.thinking_chat_default
+def _effective_thinking(requested: bool | None, default: bool) -> bool:
+    return requested if requested is not None else default
 
 
 def _usage_to_dict(usage: Any) -> dict[str, Any] | None:
@@ -335,8 +363,13 @@ async def _chat_event_stream(
     )
 
     try:
+        persona = await prompt.load_persona()
         prompt_result = await prompt.build_prompt(
-            session_id, turn_id, payload.message, recalls=recalls
+            session_id,
+            turn_id,
+            payload.message,
+            recalls=recalls,
+            persona_text=prompt.render_persona(persona),
         )
         messages = prompt_result.messages
     except Exception as exc:  # noqa: BLE001
@@ -347,7 +380,7 @@ async def _chat_event_stream(
         )
         return
 
-    deep_thinking = _effective_thinking(payload.deep_thinking, cfg)
+    deep_thinking = _effective_thinking(payload.deep_thinking, persona.deep_thinking)
     snapshot: dict[str, Any] = {
         "session_id": session_id,
         "turn_id": turn_id,
@@ -822,6 +855,38 @@ async def retry_turn(turn_id: int) -> dict[str, Any]:
         if status != "pending" and after.get(stage) == "pending"
     ]
     return {"turn_id": turn_id, "requeued": requeued}
+
+
+def _persona_payload(persona: prompt.Persona) -> dict[str, Any]:
+    return {
+        "name": persona.name,
+        "personality": persona.personality,
+        "style": persona.style,
+        "relationship": persona.relationship,
+        "deep_thinking": persona.deep_thinking,
+    }
+
+
+@app.get("/api/persona")
+async def get_persona() -> dict[str, Any]:
+    return _persona_payload(await prompt.load_persona())
+
+
+@app.put("/api/persona")
+async def put_persona(payload: PersonaPayload) -> dict[str, Any]:
+    try:
+        saved = await prompt.save_persona(
+            prompt.Persona(
+                name=payload.name,
+                personality=payload.personality,
+                style=payload.style,
+                relationship=payload.relationship,
+                deep_thinking=bool(payload.deep_thinking),
+            )
+        )
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return _persona_payload(saved)
 
 
 @app.post("/api/chat")

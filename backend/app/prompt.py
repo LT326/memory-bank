@@ -16,13 +16,33 @@ from typing import Any
 
 from app import predicates
 from app.config import Settings, get_settings
-from app.db import connection
+from app.db import connection, transaction
 from app.memory import jobs, short_term
 from app.memory.episodic import Recall
 from app.memory.reflection import Reflection
 from app.memory.short_term import Message, Summary
 
 DEFAULT_PERSONA_TEXT = "你是长期陪伴用户的 AI 助手。"
+
+
+@dataclass(frozen=True)
+class Persona:
+    name: str
+    personality: str
+    style: str
+    relationship: str
+    deep_thinking: bool
+
+
+DEFAULT_PERSONA = Persona(
+    name="小忆",
+    personality="温和、耐心、记性好",
+    style="口语化、简洁",
+    relationship="长期陪伴的朋友",
+    deep_thinking=True,
+)
+PERSONA_NAME_MAX = 100
+PERSONA_FIELD_MAX = 2000
 
 REMINDER_LOCATION = "武汉"
 REMINDER_PLATFORM = "Web"
@@ -323,3 +343,90 @@ def clear_last_prompt() -> None:
     """清空快照（测试/诊断用）。"""
     global _last_prompt
     _last_prompt = None
+
+
+def validate_persona(persona: Persona) -> Persona:
+    """校验并 trim 人设字段：name ≤100 非空，其余 ≤2000 非空，deep_thinking 必须 bool。"""
+    cleaned: dict[str, Any] = {}
+    for field_name in ("name", "personality", "style", "relationship"):
+        raw = getattr(persona, field_name)
+        if not isinstance(raw, str):
+            raise TypeError(f"{field_name} 必须为字符串")
+        trimmed = raw.strip()
+        limit = PERSONA_NAME_MAX if field_name == "name" else PERSONA_FIELD_MAX
+        if not trimmed:
+            raise ValueError(f"{field_name} 不能为空")
+        if len(trimmed) > limit:
+            raise ValueError(f"{field_name} 不能超过 {limit} 字")
+        cleaned[field_name] = trimmed
+    if not isinstance(persona.deep_thinking, bool):
+        raise TypeError("deep_thinking 必须为 bool")
+    return Persona(**cleaned, deep_thinking=persona.deep_thinking)
+
+
+def render_persona(persona: Persona) -> str:
+    """把人设渲染成 Prompt 第 1 段文本（中文标签）。"""
+    return (
+        "你的人设：\n"
+        f"姓名：{persona.name}\n"
+        f"性格：{persona.personality}\n"
+        f"风格：{persona.style}\n"
+        f"关系：{persona.relationship}"
+    )
+
+
+async def load_persona() -> Persona:
+    """读取 `persona` 单行（id=1）；行缺失时回退默认人设与配置的思考默认值。"""
+    async with connection() as conn, conn.cursor() as cur:
+        await cur.execute(
+            "SELECT name, personality, style, relationship, deep_thinking "
+            "FROM persona WHERE id = 1"
+        )
+        row = await cur.fetchone()
+    if row is None:
+        cfg = get_settings()
+        return Persona(
+            name=DEFAULT_PERSONA.name,
+            personality=DEFAULT_PERSONA.personality,
+            style=DEFAULT_PERSONA.style,
+            relationship=DEFAULT_PERSONA.relationship,
+            deep_thinking=bool(cfg.thinking_chat_default),
+        )
+    return Persona(
+        name=row[0],
+        personality=row[1],
+        style=row[2],
+        relationship=row[3],
+        deep_thinking=bool(row[4]),
+    )
+
+
+async def save_persona(persona: Persona) -> Persona:
+    """校验后 UPSERT `persona` id=1 并刷新 `updated_at`。"""
+    cleaned = validate_persona(persona)
+    async with connection() as conn, transaction(conn), conn.cursor() as cur:
+        await cur.execute(
+            "INSERT INTO persona (id, name, personality, style, relationship, "
+            "deep_thinking) VALUES (1, %s, %s, %s, %s, %s) "
+            "ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, "
+            "personality = EXCLUDED.personality, style = EXCLUDED.style, "
+            "relationship = EXCLUDED.relationship, "
+            "deep_thinking = EXCLUDED.deep_thinking, updated_at = now() "
+            "RETURNING name, personality, style, relationship, deep_thinking",
+            (
+                cleaned.name,
+                cleaned.personality,
+                cleaned.style,
+                cleaned.relationship,
+                cleaned.deep_thinking,
+            ),
+        )
+        row = await cur.fetchone()
+    assert row is not None
+    return Persona(
+        name=row[0],
+        personality=row[1],
+        style=row[2],
+        relationship=row[3],
+        deep_thinking=bool(row[4]),
+    )

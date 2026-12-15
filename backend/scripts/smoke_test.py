@@ -6720,6 +6720,236 @@ async def probe_health() -> int:
     return 0
 
 
+async def probe_persona() -> int:
+    """T4.6：/api/persona 读写校验 + 人设生效 + 深度思考开关默认/覆盖。"""
+    cfg = get_settings()
+    failures: list[str] = []
+
+    def check(condition: bool, message: str) -> None:
+        if condition:
+            print(f"  OK   {message}")
+        else:
+            failures.append(message)
+            print(f"  FAIL {message}")
+
+    async def find_probe_sessions() -> list[int]:
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT id FROM sessions WHERE title LIKE 'persona probe%'"
+            )
+            return [int(row[0]) for row in await cur.fetchall()]
+
+    old_ids = await find_probe_sessions()
+    old_residue = await _chat_probe_cleanup(cfg, old_ids)
+    print(f"=== 清理上次残留的 persona 探针数据 ===\n  残留：{old_residue}")
+
+    async with connection() as conn, conn.cursor() as cur:
+        await cur.execute(
+            "SELECT name, personality, style, relationship, deep_thinking "
+            "FROM persona WHERE id = 1"
+        )
+        original_row = await cur.fetchone()
+    original_persona = tuple(original_row) if original_row is not None else None
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = int(sock.getsockname()[1])
+    backend_dir = Path(__file__).resolve().parents[1]
+    log_path = Path(tempfile.gettempdir()) / f"mb_persona_probe_{os.getpid()}.log"
+    env = os.environ.copy()
+    env["APP_HOST"] = "127.0.0.1"
+    env["APP_PORT"] = str(port)
+    log_file = log_path.open("w", encoding="utf-8")
+    proc: subprocess.Popen | None = None
+    session_ids: list[int] = []
+    base_url = f"http://127.0.0.1:{port}"
+
+    def http_json(
+        method: str, path: str, json_body: dict[str, Any] | None = None
+    ) -> tuple[int, Any]:
+        with httpx2.Client(timeout=60.0) as client:
+            response = client.request(method, f"{base_url}{path}", json=json_body)
+            try:
+                return response.status_code, response.json()
+            except ValueError:
+                return response.status_code, response.text
+
+    try:
+        proc = subprocess.Popen(  # noqa: ASYNC220 - Windows Selector 循环不支持 asyncio 子进程
+            [sys.executable, "-m", "app.main"],
+            cwd=str(backend_dir),
+            env=env,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+        )
+        ready = False
+        deadline = time_module.time() + 30.0
+        while time_module.time() < deadline:
+            if proc.poll() is not None:
+                break
+            try:
+                code, _ = http_json("GET", "/openapi.json")
+            except (httpx2.HTTPError, OSError):
+                await asyncio.sleep(0.3)
+                continue
+            if code == 200:
+                ready = True
+                break
+            await asyncio.sleep(0.3)
+        check(ready, "服务启动并在 30s 内就绪")
+        if not ready:
+            log_file.flush()
+            tail = log_path.read_text(encoding="utf-8", errors="replace")[-2000:]
+            print("  server log tail:\n" + tail)
+            return 1
+
+        print("\n=== /api/persona 读取与校验 ===")
+        code, body = http_json("GET", "/api/persona")
+        check(
+            code == 200
+            and body
+            == {
+                "name": "小忆",
+                "personality": "温和、耐心、记性好",
+                "style": "口语化、简洁",
+                "relationship": "长期陪伴的朋友",
+                "deep_thinking": True,
+            },
+            "GET /api/persona 返回种子默认值且 deep_thinking=true",
+        )
+        new_persona = {
+            "name": "小忆测试",
+            "personality": "活泼、直接",
+            "style": "简洁、幽默",
+            "relationship": "测试伙伴",
+            "deep_thinking": False,
+        }
+        code, body = http_json("PUT", "/api/persona", new_persona)
+        check(code == 200 and body == new_persona, "PUT /api/persona 保存成功")
+        code, body = http_json("GET", "/api/persona")
+        check(code == 200 and body == new_persona, "保存后 GET 一致")
+        bad_payloads = [
+            {**new_persona, "name": "   "},
+            {**new_persona, "style": "x" * 2001},
+            {**new_persona, "deep_thinking": "yes"},
+            {k: v for k, v in new_persona.items() if k != "relationship"},
+        ]
+        invalid_codes = [
+            http_json("PUT", "/api/persona", payload)[0] for payload in bad_payloads
+        ]
+        check(all(code == 422 for code in invalid_codes), "非法 PUT 均返回 422")
+
+        print("\n=== 人设生效 + 思考开关默认关 ===")
+        status, _, events = await asyncio.to_thread(
+            _post_chat_sse,
+            base_url,
+            {"message": "你好呀，简单介绍一下你自己。"},
+        )
+        names = [name for name, _ in events]
+        session_event = next(
+            (payload for name, payload in events if name == "session"), {}
+        )
+        if session_event:
+            session_ids.append(int(session_event["session_id"]))
+        content = "".join(
+            payload["delta"] for name, payload in events if name == "content"
+        )
+        done = next((payload for name, payload in events if name == "done"), {})
+        check(status == 200 and done.get("finish_reason") == "stop", "chat SSE 完成")
+        check(
+            bool(content.strip()) and "reasoning" not in names,
+            "人设默认关思考：无 reasoning 事件",
+        )
+        code, snapshot = http_json("GET", "/api/debug/last-turn")
+        system = snapshot["messages"][0]["content"] if code == 200 else ""
+        check(
+            code == 200
+            and "姓名：小忆测试" in system
+            and "性格：活泼、直接" in system
+            and "风格：简洁、幽默" in system
+            and "关系：测试伙伴" in system
+            and snapshot.get("deep_thinking") is False,
+            "下一次 chat 的 system 与 debug 快照立即体现新人设且 deep_thinking=false",
+        )
+
+        print("\n=== 请求级 deep_thinking 覆盖 ===")
+        status, _, events = await asyncio.to_thread(
+            _post_chat_sse,
+            base_url,
+            {
+                "session_id": session_event.get("session_id"),
+                "message": "用一句话回答：1+1 等于几？",
+                "deep_thinking": True,
+            },
+        )
+        names = [name for name, _ in events]
+        content = "".join(
+            payload["delta"] for name, payload in events if name == "content"
+        )
+        done = next((payload for name, payload in events if name == "done"), {})
+        check(
+            status == 200
+            and "reasoning" in names
+            and bool(content.strip())
+            and done.get("finish_reason") == "stop",
+            "请求级 deep_thinking=true 出现 reasoning 事件",
+        )
+        code, snapshot = http_json("GET", "/api/debug/last-turn")
+        check(
+            code == 200
+            and snapshot.get("deep_thinking") is True
+            and "姓名：小忆测试" in snapshot["messages"][0]["content"],
+            "覆盖后 debug 快照 deep_thinking=true 且人设仍生效",
+        )
+
+        if session_ids:
+            deadline = time_module.time() + 60.0
+            while time_module.time() < deadline:
+                async with connection() as conn, conn.cursor() as cur:
+                    await cur.execute(
+                        "SELECT count(*) FROM memory_jobs WHERE session_id = ANY(%s) "
+                        "AND status IN ('pending', 'running')",
+                        (session_ids,),
+                    )
+                    busy = int((await cur.fetchone())[0])
+                if busy == 0:
+                    break
+                await asyncio.sleep(0.5)
+    finally:
+        if original_persona is not None:
+            async with connection() as conn, transaction(conn), conn.cursor() as cur:
+                await cur.execute(
+                    "UPDATE persona SET name = %s, personality = %s, style = %s, "
+                    "relationship = %s, deep_thinking = %s, updated_at = now() "
+                    "WHERE id = 1",
+                    original_persona,
+                )
+        residue = await _chat_probe_cleanup(cfg, session_ids)
+        print(f"\n  cleanup：{residue}（persona 已恢复）")
+        if any(residue.values()):
+            failures.append(f"persona 探针清理不完整: {residue}")
+        if proc is not None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=10)
+        log_file.close()
+        try:
+            log_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    print("\n=== 断言结果 ===")
+    if failures:
+        for failure in failures:
+            print(f"  FAIL {failure}")
+        return 1
+    print("  全部通过")
+    return 0
+
+
 PROBES = {
     "deepseek": probe_deepseek,
     "embedding": probe_embedding,
@@ -6742,6 +6972,7 @@ PROBES = {
     "events": probe_events,
     "api_read": probe_api_read,
     "health": probe_health,
+    "persona": probe_persona,
 }
 
 
