@@ -23,12 +23,12 @@ from datetime import datetime
 from typing import Any
 
 import uvicorn
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from psycopg.errors import UniqueViolation
 from pydantic import BaseModel, field_validator
 
-from app import prompt
+from app import events, prompt
 from app.clients import (
     async_client_ctx,
     close_app_clients,
@@ -51,6 +51,8 @@ SSE_HEADERS = {
     "Cache-Control": "no-cache",
     "X-Accel-Buffering": "no",
 }
+
+EVENTS_HEARTBEAT_SEC = 15.0
 
 # T4.5 `/api/debug/last-turn` 的快照接缝；T4.5 会替换为完整快照存取
 _last_prompt_result: prompt.PromptResult | None = None
@@ -418,6 +420,35 @@ async def chat(payload: ChatRequest) -> StreamingResponse:
     turn_id, turn_index = await _create_turn_row(session_id, payload.message)
     return StreamingResponse(
         _chat_event_stream(cfg, payload, session_id, turn_id, turn_index),
+        media_type="text/event-stream; charset=utf-8",
+        headers=SSE_HEADERS,
+    )
+
+
+@app.get("/api/memory/events")
+async def memory_events(request: Request) -> StreamingResponse:
+    """记忆更新事件 SSE：握手 `ready` → 推送 `memory_updated`（无回放）。"""
+    queue = events.subscribe()
+
+    async def stream() -> AsyncIterator[str]:
+        try:
+            yield events.format_sse("ready", {})
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    message = await asyncio.wait_for(
+                        queue.get(), timeout=EVENTS_HEARTBEAT_SEC
+                    )
+                except TimeoutError:
+                    yield ": ping\n\n"
+                    continue
+                yield events.format_sse(message["event"], message["payload"])
+        finally:
+            events.unsubscribe(queue)
+
+    return StreamingResponse(
+        stream(),
         media_type="text/event-stream; charset=utf-8",
         headers=SSE_HEADERS,
     )

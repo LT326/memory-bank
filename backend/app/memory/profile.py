@@ -337,6 +337,24 @@ class ResolveError(RuntimeError):
     """复杂表达批量 LLM 裁决失败：不可静默跳过，交调用方回滚并重试 stage。"""
 
 
+def action_counts(result: ResolveResult) -> dict[str, int]:
+    """`memory_updated` 计数口径（§C V55）：新增 / 更新 / 撤回。"""
+    added = 0
+    updated = 0
+    retracted = 0
+    for action in result.actions:
+        if action.action == "DELETE":
+            retracted += 1
+        elif action.action == "UPDATE":
+            updated += 1
+        elif action.action == "ADD":
+            if action.reason == "confirm":
+                updated += 1
+            else:
+                added += 1
+    return {"added": added, "updated": updated, "retracted": retracted}
+
+
 @dataclass(frozen=True)
 class _LlmDecision:
     index: int

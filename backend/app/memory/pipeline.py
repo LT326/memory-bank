@@ -21,6 +21,7 @@ from dataclasses import dataclass
 
 from psycopg import AsyncConnection
 
+from app import events
 from app.clients import make_milvus_client, milvus_client_ctx
 from app.config import get_settings
 from app.db import acquire_worker_lock, connection, release_worker_lock, transaction
@@ -37,6 +38,7 @@ CHUNK_MAX_CHARS = 800
 # worker 重启/重放缓存缺失时回退为重新抽取（不丢事实，只多一次 LLM 调用）。
 _candidate_cache: dict[int, list[profile.FactCandidate]] = {}
 _changed_facts_cache: dict[int, list[int]] = {}
+_turn_outcome_cache: dict[int, dict[str, int]] = {}
 
 
 @dataclass(frozen=True)
@@ -212,6 +214,7 @@ async def _stage_resolve(job: jobs.Job, conn: AsyncConnection) -> None:
         await jobs.mark_done(conn, job.id)
     _candidate_cache.pop(job.turn_id, None)
     _changed_facts_cache[job.turn_id] = result.changed_fact_ids
+    _turn_outcome_cache[job.turn_id] = profile.action_counts(result)
     logger.info(
         "stage resolve job=%s turn=%s actions=%d changed_facts=%d",
         job.id,
@@ -305,6 +308,63 @@ def _safe_error(exc: Exception) -> str:
     return f"{type(exc).__name__}: {first_line}"[:500]
 
 
+async def _publish_memory_updated(
+    session_id: int,
+    turn_id: int | None,
+    status: str,
+    counts: dict[str, int] | None = None,
+    *,
+    conn: AsyncConnection | None = None,
+) -> None:
+    """发布 `memory_updated`（§C V55）；任何失败只记日志，不影响任务状态。"""
+    counts = counts or {}
+    try:
+
+        async def _do_publish(use_conn: AsyncConnection) -> None:
+            async with use_conn.cursor() as cur:
+                await cur.execute(
+                    "SELECT max(version) FROM summaries WHERE session_id = %s",
+                    (session_id,),
+                )
+                row = await cur.fetchone()
+                summary_version = (
+                    int(row[0]) if row is not None and row[0] is not None else None
+                )
+                resolved_turn_id = turn_id
+                if resolved_turn_id is None:
+                    await cur.execute(
+                        "SELECT id FROM turns WHERE session_id = %s "
+                        "ORDER BY turn_index DESC LIMIT 1",
+                        (session_id,),
+                    )
+                    turn_row = await cur.fetchone()
+                    if turn_row is None:
+                        return
+                    resolved_turn_id = int(turn_row[0])
+            payload = {
+                "turn_id": int(resolved_turn_id),
+                "status": status,
+                "added": int(counts.get("added", 0)),
+                "updated": int(counts.get("updated", 0)),
+                "retracted": int(counts.get("retracted", 0)),
+                "summary_version": summary_version,
+            }
+            events.publish("memory_updated", payload)
+
+        if conn is not None:
+            await _do_publish(conn)
+        else:
+            async with connection() as own_conn:
+                await _do_publish(own_conn)
+    except Exception as exc:  # noqa: BLE001 - 事件发布失败不能影响任务
+        logger.warning(
+            "memory_updated 发布失败 session=%s turn=%s: %s",
+            session_id,
+            turn_id,
+            type(exc).__name__,
+        )
+
+
 async def _heartbeat_loop(job_id: int, interval_sec: int) -> None:
     delay = interval_sec if interval_sec > 0 else 30
     while True:
@@ -327,10 +387,21 @@ async def _execute_stage(job: jobs.Job, conn: AsyncConnection) -> None:
     try:
         if job.task_type == "turn":
             await _run_turn_stage(job, conn)
+            if job.stage == "fact_index" and job.turn_id is not None:
+                counts = _turn_outcome_cache.pop(job.turn_id, None) or {}
+                await _publish_memory_updated(
+                    job.session_id, job.turn_id, "done", counts, conn=conn
+                )
         elif job.task_type == "summarize":
             await _run_summarize_job(job, conn)
+            await _publish_memory_updated(
+                job.session_id, job.trigger_turn_id, "done", {}, conn=conn
+            )
         elif job.task_type == "reflect":
             await _run_reflect_job(job, conn)
+            await _publish_memory_updated(
+                job.session_id, job.trigger_turn_id, "done", {}, conn=conn
+            )
         else:
             raise ValueError(f"未知 task_type：{job.task_type}")
     except Exception as exc:
@@ -357,6 +428,15 @@ async def _execute_stage(job: jobs.Job, conn: AsyncConnection) -> None:
             status,
             error_text,
         )
+        if job.task_type == "turn" and job.turn_id is not None:
+            counts = _turn_outcome_cache.pop(job.turn_id, None) or {}
+            await _publish_memory_updated(
+                job.session_id, job.turn_id, status, counts, conn=conn
+            )
+        elif job.task_type in ("summarize", "reflect"):
+            await _publish_memory_updated(
+                job.session_id, job.trigger_turn_id, status, {}, conn=conn
+            )
         raise
     finally:
         heartbeat_task.cancel()

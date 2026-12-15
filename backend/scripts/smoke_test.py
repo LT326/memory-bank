@@ -19,6 +19,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time as time_module
 from datetime import UTC, date, datetime, time, timedelta, timezone
 from pathlib import Path
@@ -5387,6 +5388,309 @@ async def probe_prompt() -> int:
     return 0
 
 
+def _read_memory_events(
+    url: str,
+    events_out: list[tuple[str, dict[str, Any]]],
+    ready_event: threading.Event,
+    stop_event: threading.Event,
+    errors: list[str],
+    headers_out: dict[str, str],
+) -> None:
+    """SSE 订阅线程：收集 ready 之后的事件直到连接关闭/停止。"""
+    try:
+        with (
+            httpx2.Client(timeout=60.0) as client,
+            client.stream("GET", url) as response,
+        ):
+            headers_out.update(
+                {key.lower(): value for key, value in response.headers.items()}
+            )
+            if response.status_code != 200:
+                errors.append(f"SSE status={response.status_code}")
+                return
+            current_event = ""
+            for raw_line in response.iter_lines():
+                if stop_event.is_set():
+                    break
+                line = (
+                    raw_line.decode("utf-8")
+                    if isinstance(raw_line, bytes)
+                    else raw_line
+                )
+                if line.startswith("event: "):
+                    current_event = line[len("event: ") :].strip()
+                elif line.startswith("data: "):
+                    data = line[len("data: ") :]
+                    try:
+                        parsed = json.loads(data)
+                    except ValueError:
+                        parsed = {"_raw": data}
+                    if current_event == "ready":
+                        ready_event.set()
+                    else:
+                        events_out.append((current_event, parsed))
+                    current_event = ""
+    except (httpx2.HTTPError, OSError) as exc:
+        if not stop_event.is_set():
+            errors.append(f"SSE reader: {type(exc).__name__}")
+
+
+async def probe_events() -> int:
+    """T4.3：EventBus / SSE 端点 / pipeline 成功与失败发布 memory_updated。"""
+    cfg = get_settings()
+    failures: list[str] = []
+
+    def check(condition: bool, message: str) -> None:
+        if condition:
+            print(f"  OK   {message}")
+        else:
+            failures.append(message)
+            print(f"  FAIL {message}")
+
+    async def find_probe_sessions() -> list[int]:
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT id FROM sessions WHERE title LIKE 'events probe%'"
+            )
+            return [int(row[0]) for row in await cur.fetchall()]
+
+    async def seed_session(
+        title: str,
+        *,
+        turns: int,
+        message: str | None = None,
+        summary_version: int | None = None,
+    ) -> tuple[int, dict[int, int]]:
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "INSERT INTO sessions (title) VALUES (%s) RETURNING id", (title,)
+            )
+            sid = int((await cur.fetchone())[0])
+            mapping: dict[int, int] = {}
+            for index in range(1, turns + 1):
+                await cur.execute(
+                    "INSERT INTO turns (session_id, turn_index) VALUES (%s, %s) "
+                    "RETURNING id",
+                    (sid, index),
+                )
+                tid = int((await cur.fetchone())[0])
+                mapping[index] = tid
+                if message is not None and index == 1:
+                    await cur.execute(
+                        "INSERT INTO messages (turn_id, role, content) "
+                        "VALUES (%s, 'user', %s)",
+                        (tid, message),
+                    )
+            if summary_version is not None:
+                await cur.execute(
+                    "INSERT INTO summaries (session_id, version, range_start, "
+                    "range_end, topic, open_items, tone) "
+                    "VALUES (%s, %s, 1, 1, '探针话题', '无', '平稳')",
+                    (sid, summary_version),
+                )
+        return sid, mapping
+
+    old_ids = await find_probe_sessions()
+    old_residue = await _chat_probe_cleanup(cfg, old_ids)
+    print(f"=== 清理上次残留的 events 探针数据 ===\n  残留：{old_residue}")
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = int(sock.getsockname()[1])
+    backend_dir = Path(__file__).resolve().parents[1]
+    log_path = Path(tempfile.gettempdir()) / f"mb_events_probe_{os.getpid()}.log"
+    env = os.environ.copy()
+    env["APP_HOST"] = "127.0.0.1"
+    env["APP_PORT"] = str(port)
+    # 只让子进程的辅助 DeepSeek 调用快速失败，用于稳定触发 failed 事件
+    env["DEEPSEEK_API_KEY"] = "sk-probe-invalid-key"
+    env["DEEPSEEK_MAX_RETRIES"] = "0"
+    env["DEEPSEEK_TIMEOUT_SEC"] = "5"
+    log_file = log_path.open("w", encoding="utf-8")
+    proc: subprocess.Popen | None = None
+    session_ids: list[int] = []
+    stop_event = threading.Event()
+    threads: list[threading.Thread] = []
+
+    try:
+        proc = subprocess.Popen(  # noqa: ASYNC220 - Windows Selector 循环不支持 asyncio 子进程
+            [sys.executable, "-m", "app.main"],
+            cwd=str(backend_dir),
+            env=env,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+        )
+        base_url = f"http://127.0.0.1:{port}"
+        ready = False
+        deadline = time_module.time() + 30.0
+        while time_module.time() < deadline:
+            if proc.poll() is not None:
+                break
+            try:
+                response = httpx2.get(f"{base_url}/openapi.json", timeout=1.0)
+            except (httpx2.HTTPError, OSError):
+                await asyncio.sleep(0.3)
+                continue
+            if response.status_code == 200:
+                ready = True
+                break
+            await asyncio.sleep(0.3)
+        check(ready, "服务启动并在 30s 内就绪")
+        if not ready:
+            log_file.flush()
+            tail = log_path.read_text(encoding="utf-8", errors="replace")[-2000:]
+            print("  server log tail:\n" + tail)
+            return 1
+
+        sid_a, turns_a = await seed_session(
+            "events probe A", turns=1, summary_version=3
+        )
+        sid_b, turns_b = await seed_session(
+            "events probe B", turns=1, message="探针失败轮次消息"
+        )
+        sid_c, turns_c = await seed_session("events probe C", turns=1)
+        sid_d, turns_d = await seed_session("events probe D", turns=12)
+        session_ids.extend([sid_a, sid_b, sid_c, sid_d])
+        turn_a1, turn_b1, turn_c1, turn_d12 = (
+            turns_a[1],
+            turns_b[1],
+            turns_c[1],
+            turns_d[12],
+        )
+
+        streams: list[list[tuple[str, dict[str, Any]]]] = [[], []]
+        ready_events = [threading.Event(), threading.Event()]
+        reader_errors: list[str] = []
+        headers_list: list[dict[str, str]] = [{}, {}]
+        for index in range(2):
+            thread = threading.Thread(
+                target=_read_memory_events,
+                args=(
+                    f"{base_url}/api/memory/events",
+                    streams[index],
+                    ready_events[index],
+                    stop_event,
+                    reader_errors,
+                    headers_list[index],
+                ),
+                daemon=True,
+            )
+            thread.start()
+            threads.append(thread)
+        ready_results = []
+        for event in ready_events:
+            ready_results.append(await asyncio.to_thread(event.wait, 10.0))
+        both_ready = all(ready_results)
+        check(both_ready, "两个 SSE 订阅者都收到 ready")
+        check(
+            all(
+                "text/event-stream" in headers.get("content-type", "")
+                for headers in headers_list
+            ),
+            "SSE Content-Type 为 text/event-stream",
+        )
+
+        await jobs.enqueue_turn_jobs(turn_a1)
+        await jobs.enqueue_turn_jobs(turn_b1)
+        await jobs.enqueue_cross_turn_job(
+            "summarize", sid_c, 1, 1, trigger_turn_id=turn_c1
+        )
+        await jobs.enqueue_cross_turn_job(
+            "summarize", sid_d, 1, 4, trigger_turn_id=turn_d12
+        )
+
+        deadline = time_module.time() + 120.0
+        while time_module.time() < deadline:
+            if all(len(items) >= 4 for items in streams):
+                break
+            await asyncio.sleep(0.5)
+        print(f"\n  stream0 events: {streams[0]}")
+        print(f"  stream1 events: {streams[1]}")
+        check(not reader_errors, f"SSE 读取无错误（{reader_errors}）")
+        check(
+            len(streams[0]) == 4 and len(streams[1]) == 4,
+            "两个订阅者各收到 4 条 memory_updated",
+        )
+
+        expected_keys = {
+            "turn_id",
+            "status",
+            "added",
+            "updated",
+            "retracted",
+            "summary_version",
+        }
+        payloads = [payload for _, payload in streams[0]]
+        check(
+            all(name == "memory_updated" for name, _ in streams[0]),
+            "事件名均为 memory_updated",
+        )
+        check(
+            all(set(payload) == expected_keys for payload in payloads),
+            "payload 键集合恰好 6 个",
+        )
+        by_key = {
+            (payload["turn_id"], payload["status"]): payload for payload in payloads
+        }
+        check(
+            by_key.get((turn_a1, "done"), {}).get("summary_version") == 3,
+            "成功 turn 事件 status=done 且 summary_version=3",
+        )
+        check((turn_b1, "failed") in by_key, "失败 turn 事件 status=failed")
+        check(
+            by_key.get((turn_c1, "done"), {}).get("summary_version") is None,
+            "成功 summarize 事件 status=done",
+        )
+        check((turn_d12, "failed") in by_key, "失败 summarize 事件 status=failed")
+        check(
+            all(
+                payload["added"] == 0
+                and payload["updated"] == 0
+                and payload["retracted"] == 0
+                for payload in payloads
+            ),
+            "无事实写入的探针事件计数均为 0",
+        )
+        sorted_first = sorted(
+            json.dumps(payload, ensure_ascii=False, sort_keys=True)
+            for _, payload in streams[0]
+        )
+        sorted_second = sorted(
+            json.dumps(payload, ensure_ascii=False, sort_keys=True)
+            for _, payload in streams[1]
+        )
+        check(sorted_first == sorted_second, "两个订阅者收到相同 payload")
+    finally:
+        stop_event.set()
+        if session_ids:
+            residue = await _chat_probe_cleanup(cfg, session_ids)
+            print(f"\n  cleanup：{residue}")
+            if any(residue.values()):
+                failures.append(f"events 探针清理不完整: {residue}")
+        if proc is not None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=10)
+        for thread in threads:
+            thread.join(timeout=5)
+        log_file.close()
+        try:
+            log_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    print("\n=== 断言结果 ===")
+    if failures:
+        for failure in failures:
+            print(f"  FAIL {failure}")
+        return 1
+    print("  全部通过")
+    return 0
+
+
 PROBES = {
     "deepseek": probe_deepseek,
     "embedding": probe_embedding,
@@ -5406,6 +5710,7 @@ PROBES = {
     "stale": probe_stale,
     "chat": probe_chat,
     "prompt": probe_prompt,
+    "events": probe_events,
 }
 
 
