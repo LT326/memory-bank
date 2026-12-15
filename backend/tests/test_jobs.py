@@ -200,3 +200,80 @@ def test_run_reflect_job_does_not_force_full_recompute(monkeypatch):
     assert seen["range_end"] == 20
     assert seen["persisted_version"] == 2
     assert seen["done_job"] == 12
+
+
+def test_enqueue_recompute_validates_args_without_db():
+    with pytest.raises(ValueError):
+        asyncio.run(jobs.enqueue_recompute(1, "bogus", 1, 10))
+    with pytest.raises(ValueError):
+        asyncio.run(jobs.enqueue_recompute(1, "summarize", 10, 1))
+
+
+def test_stale_annotation_shared_with_chunk_annotation():
+    from app.memory import episodic
+
+    assert jobs.STALE_ANNOTATION == episodic.CHUNK_ANNOTATION
+
+
+class _PropCursor:
+    def __init__(self, conn) -> None:
+        self.conn = conn
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def execute(self, sql, params=None):
+        self.conn.statements.append((sql, params))
+        if sql.startswith("SELECT f.status"):
+            self.conn.last_one = self.conn.fact_row
+        elif sql.startswith("UPDATE summaries"):
+            self.conn.last_rows = self.conn.summary_rows
+        elif sql.startswith("UPDATE reflections"):
+            self.conn.last_rows = self.conn.reflection_rows
+        else:
+            self.conn.last_rows = []
+
+    async def fetchone(self):
+        return self.conn.last_one
+
+    async def fetchall(self):
+        return list(self.conn.last_rows)
+
+
+class _PropConn:
+    def __init__(self, fact_row, summary_rows=(), reflection_rows=()) -> None:
+        self.fact_row = fact_row
+        self.summary_rows = list(summary_rows)
+        self.reflection_rows = list(reflection_rows)
+        self.statements: list[tuple] = []
+        self.last_one = None
+        self.last_rows: list = []
+
+    def cursor(self):
+        return _PropCursor(self)
+
+
+def test_propagate_stale_in_tx_marks_and_enqueues_latest_version():
+    conn = _PropConn(
+        ("retracted", 42, 7, 6),
+        summary_rows=[(1, 1, 10), (2, 1, 20)],
+        reflection_rows=[(1, 1, 10)],
+    )
+    affected = asyncio.run(jobs.propagate_stale_in_tx(conn, 99))
+    assert affected == 3
+    updates = [(s, p) for s, p in conn.statements if s.startswith("UPDATE ")]
+    assert len(updates) == 2
+    inserts = [p for s, p in conn.statements if s.startswith("INSERT INTO memory_jobs")]
+    assert inserts == [
+        ("summarize", 7, 1, 20, 42),
+        ("reflect", 7, 1, 10, 42),
+    ]
+
+
+def test_propagate_stale_in_tx_ignores_active_fact():
+    conn = _PropConn(("active", 42, 7, 6))
+    assert asyncio.run(jobs.propagate_stale_in_tx(conn, 99)) == 0
+    assert len(conn.statements) == 1

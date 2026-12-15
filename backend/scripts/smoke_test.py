@@ -4377,7 +4377,28 @@ async def probe_stale() -> int:
                 (list(probe_titles),),
             )
             old_session_ids = [int(row[0]) for row in await cur.fetchall()]
+            if old_session_ids:
+                await cur.execute(
+                    "UPDATE summaries SET stale_reason = NULL "
+                    "WHERE session_id = ANY(%s) OR stale_reason = ANY(%s)",
+                    (old_session_ids, old_fact_ids or [-1]),
+                )
+                await cur.execute(
+                    "UPDATE reflections SET stale_reason = NULL "
+                    "WHERE session_id = ANY(%s) OR stale_reason = ANY(%s)",
+                    (old_session_ids, old_fact_ids or [-1]),
+                )
             if old_fact_ids:
+                await cur.execute(
+                    "UPDATE summaries SET stale_reason = NULL "
+                    "WHERE stale_reason = ANY(%s)",
+                    (old_fact_ids,),
+                )
+                await cur.execute(
+                    "UPDATE reflections SET stale_reason = NULL "
+                    "WHERE stale_reason = ANY(%s)",
+                    (old_fact_ids,),
+                )
                 await cur.execute(
                     "UPDATE facts SET supersedes_id = NULL "
                     "WHERE id = ANY(%s) OR supersedes_id = ANY(%s)",
@@ -4575,12 +4596,25 @@ async def probe_stale() -> int:
                 self.chat = SimpleNamespace(completions=_FakeCompletions(content))
 
         fake_ds = _FakeDeepSeek(fake_content)
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT count(*) FROM memory_jobs WHERE status = 'pending' "
+                "AND NOT (session_id = ANY(%s))",
+                (session_ids,),
+            )
+            foreign_pending = int((await cur.fetchone())[0])
+        print(f"  队列中非探针 pending 任务数={foreign_pending}")
+        if foreign_pending:
+            failures.append(
+                f"存在 {foreign_pending} 条非探针 pending 任务，拒绝 drain 以免污染"
+            )
         original_summary_factory = short_term.make_deepseek_client
         original_reflection_factory = reflection.make_deepseek_client
         short_term.make_deepseek_client = lambda cfg: fake_ds
         reflection.make_deepseek_client = lambda cfg: fake_ds
         try:
-            await pipeline.run_worker(drain=True)
+            if foreign_pending == 0:
+                await pipeline.run_worker(drain=True)
         finally:
             short_term.make_deepseek_client = original_summary_factory
             reflection.make_deepseek_client = original_reflection_factory
@@ -4638,6 +4672,17 @@ async def probe_stale() -> int:
                 "SELECT id FROM facts WHERE object LIKE %s", (prefix_pattern,)
             )
             cleanup_fact_ids = [int(row[0]) for row in await cur.fetchall()]
+            if session_ids:
+                await cur.execute(
+                    "UPDATE summaries SET stale_reason = NULL "
+                    "WHERE session_id = ANY(%s) OR stale_reason = ANY(%s)",
+                    (session_ids, cleanup_fact_ids or [-1]),
+                )
+                await cur.execute(
+                    "UPDATE reflections SET stale_reason = NULL "
+                    "WHERE session_id = ANY(%s) OR stale_reason = ANY(%s)",
+                    (session_ids, cleanup_fact_ids or [-1]),
+                )
             if cleanup_fact_ids:
                 await cur.execute(
                     "UPDATE facts SET supersedes_id = NULL "

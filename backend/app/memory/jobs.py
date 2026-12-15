@@ -3,8 +3,9 @@
 状态集合：`pending / running / done / failed / partial`。
 - turn 任务按 `(turn_id, stage)` 唯一；跨轮 `summarize / reflect` 按
   `(task_type, session_id, range_start, range_end)` 唯一（§C V24）。
-- 重复入队不新增行；若旧行已是 `failed / partial`，重复入队会把它重置为 `pending`
-  以便重放（`done / running / pending` 保持不动）。
+- 普通入队（`enqueue_turn_jobs` / `enqueue_cross_turn_job`）重复入队不新增行，
+  只把 `failed / partial` 旧行复位为 `pending` 以便重放；`enqueue_recompute`
+  用于 stale 重算，会把非 `running` 的旧行（含 `done`）复位 `pending`。
 - 心跳由每个 stage 开始与结束各更新一次，执行期间由 pipeline 后台任务按
   `JOB_HEARTBEAT_INTERVAL_SEC` 刷新（§C V8）；`running` 心跳停滞超过
   `JOB_HEARTBEAT_TIMEOUT_SEC` 时由 `recover_stale_running()` 重置为 `pending` 重放。
@@ -168,6 +169,10 @@ async def enqueue_recompute(
     trigger_turn_id: int | None = None,
 ) -> None:
     """stale 重算入队：按 V24 键幂等；已 done/failed/partial 的旧行复位为 pending。"""
+    if task_type not in CROSS_TURN_TASKS:
+        raise ValueError(f"未知跨轮 task_type：{task_type}")
+    if range_start < 1 or range_start > range_end:
+        raise ValueError("range 必须满足 1 <= range_start <= range_end")
     async with connection() as conn, transaction(conn):
         await _enqueue_recompute_in_tx(
             conn,
