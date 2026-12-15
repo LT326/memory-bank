@@ -3372,12 +3372,43 @@ async def probe_reflection() -> int:
 
         await add_turns(session_id, 10, 1)
         records.clear()
-        live = await reflection.maybe_reflect(session_id)
+        live_kwargs: list[dict] = []
+        original_factory = reflection.make_deepseek_client
+
+        class _RecordingCompletions:
+            def __init__(self, inner: Any) -> None:
+                self.inner = inner
+
+            async def create(self, **kwargs: Any) -> Any:
+                live_kwargs.append(kwargs)
+                return await self.inner.create(**kwargs)
+
+        class _RecordingChat:
+            def __init__(self, completions: Any) -> None:
+                self.completions = _RecordingCompletions(completions)
+
+        class _RecordingClient:
+            def __init__(self, inner: Any) -> None:
+                self.chat = _RecordingChat(inner.chat.completions)
+
+        reflection.make_deepseek_client = lambda cfg: _RecordingClient(
+            original_factory(cfg)
+        )
+        try:
+            live = await reflection.maybe_reflect(session_id)
+        finally:
+            reflection.make_deepseek_client = original_factory
+        live_prompt = live_kwargs[0]["messages"][0]["content"] if live_kwargs else ""
         live_content = live.content if live is not None else ""
         print(
             f"  10 轮真实反思：version={live.version if live else None} "
             f"range={live.range_start if live else None}-{live.range_end if live else None} "
             f"content={live.content if live else None!r}"
+        )
+        print(
+            f"  真实 prompt 含 active 快照={active_fact in live_prompt} "
+            f"不含 retracted 事实={retracted_obj not in live_prompt} "
+            f"含禁止重述约束={'禁止重述档案 facts' in live_prompt}"
         )
         attempt_logs = [msg for msg in records if "reflection attempt=" in msg]
         print(
@@ -3401,6 +3432,15 @@ async def probe_reflection() -> int:
             failures.append("真实反思 reasoning_tokens 不是缺省或 0（漏关思考）")
         if live is not None and "探针rf-苹果" in live.content:
             failures.append("真实画像重述了已 retracted 的事实")
+        if (
+            not live_prompt
+            or active_fact not in live_prompt
+            or retracted_obj in live_prompt
+            or "禁止重述档案 facts" not in live_prompt
+        ):
+            failures.append(
+                "真实反思 prompt 未带 active 快照/禁止重述约束或泄露了 retracted 事实"
+            )
         rows = await reflection_rows(session_id)
         if len(rows) != 1 or rows[0][:3] != (1, 1, 10) or rows[0][4]:
             failures.append("reflections 首行 version/range/stale 不符")
@@ -3554,6 +3594,39 @@ async def probe_reflection() -> int:
         )
         if not stale_ok:
             failures.append("上一版 stale 时未强制原文全量重算")
+
+        print("\n=== stale 最新版同轮数可重算（不等到下一个 10 倍数边界）===")
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "UPDATE reflections SET stale = true "
+                "WHERE session_id = %s AND version = 2",
+                (stale_session,),
+            )
+        records.clear()
+        fake_stale_same, stale_same = await scripted(
+            stale_session, [_FakeResponse(payload("sv3"))]
+        )
+        stale_same_prompt = fake_stale_same.chat.completions.kwargs[0]["messages"][0][
+            "content"
+        ]
+        stale_same_ok = (
+            stale_same is not None
+            and stale_same.version == 3
+            and (stale_same.range_start, stale_same.range_end) == (1, 20)
+            and user_text(1) in stale_same_prompt
+            and assistant_text(20) in stale_same_prompt
+            and "模拟画像sv2" not in stale_same_prompt
+            and any("full_recompute=True" in msg for msg in records)
+        )
+        print(
+            f"  version={stale_same.version if stale_same else None} "
+            f"range={stale_same.range_start if stale_same else None}-"
+            f"{stale_same.range_end if stale_same else None} "
+            f"含第1轮原文={user_text(1) in stale_same_prompt} "
+            f"丢弃旧 stale 画像={'模拟画像sv2' not in stale_same_prompt}"
+        )
+        if not stale_same_ok:
+            failures.append("stale 最新版在相同轮数下未触发重算入口")
 
         print("\n=== 与调用方同事务（外层回滚时画像写入一并回滚）===")
         rollback_session = await create_session("reflection rollback probe", 10)

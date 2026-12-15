@@ -72,24 +72,58 @@ def _plan_reflection(
     max_turn_index: int,
     every_turns: int,
     refresh_every: int,
+    force: bool = False,
+    target_end: int | None = None,
 ) -> _ReflectionPlan | None:
-    """纯触发规则：每 every_turns 轮（含该倍数）出一版；每 refresh_every 版全量重算。"""
-    if max_turn_index < every_turns or max_turn_index % every_turns != 0:
+    """纯触发规则：跨过新的 every_turns 边界出一版；每 refresh_every 版全量重算。
+
+    - 以 `boundary = floor(max_turn_index / every_turns) * every_turns` 为触发点：
+      即使任务迟到（如 21 轮才执行），仍补上第 20 轮边界对应的版本，range_end=boundary。
+    - 增量 raw_start 接在上一版 `range_end + 1`，不丢中间轮次；若落后超过一个边界
+      或上一版 stale / 显式 force，则从原文全量重算。
+    - stale 最新版或显式 force 时，即使尚未跨过新边界也会重算（T3.10 重算入口）。
+    """
+    if max_turn_index < first_turn:
         return None
-    if latest is not None and latest.range_end >= max_turn_index:
+    latest_stale = latest is not None and latest.stale
+
+    if force or latest_stale:
+        if target_end is not None:
+            target = target_end
+        elif latest is not None:
+            boundary = (max_turn_index // every_turns) * every_turns
+            target = max(latest.range_end, boundary)
+        else:
+            target = max_turn_index
+        target = min(target, max_turn_index)
+        if target < first_turn:
+            return None
+        version = latest.version + 1 if latest is not None else 1
+        return _ReflectionPlan(
+            version=version,
+            range_start=first_turn,
+            range_end=target,
+            full_recompute=True,
+            raw_start=first_turn,
+        )
+
+    boundary = (max_turn_index // every_turns) * every_turns
+    if boundary < every_turns:
+        return None
+    if latest is not None and latest.range_end >= boundary:
         return None
     version = latest.version + 1 if latest is not None else 1
-    full_recompute = (latest is not None and latest.stale) or (
+    skipped_boundaries = (
+        latest is not None and boundary - latest.range_end > every_turns
+    )
+    full_recompute = skipped_boundaries or (
         refresh_every > 0 and version % refresh_every == 0
     )
-    if full_recompute or latest is None:
-        raw_start = first_turn
-    else:
-        raw_start = max(first_turn, max_turn_index - every_turns + 1)
+    raw_start = first_turn if full_recompute or latest is None else latest.range_end + 1
     return _ReflectionPlan(
         version=version,
         range_start=first_turn,
-        range_end=max_turn_index,
+        range_end=boundary,
         full_recompute=full_recompute,
         raw_start=raw_start,
     )
@@ -223,6 +257,16 @@ async def _generate_reflection(
                 "reflection partial：finish_reason=%s，不使用", choice.finish_reason
             )
             raise ReflectError(f"reflection partial: {choice.finish_reason}")
+        if (
+            isinstance(completion_tokens, int)
+            and completion_tokens > REFLECTION_MAX_TOKENS
+        ):
+            logger.warning(
+                "reflection 超长：completion_tokens=%s > max_tokens=%s",
+                completion_tokens,
+                REFLECTION_MAX_TOKENS,
+            )
+            continue
         if not content.strip():
             continue
         parsed = _parse_reflection_payload(content)
@@ -235,11 +279,18 @@ async def _generate_reflection(
     raise ReflectError("reflection LLM returned no valid profile")
 
 
-async def prepare_reflection(session_id: int) -> ReflectionDraft | None:
+async def prepare_reflection(
+    session_id: int,
+    *,
+    force: bool = False,
+    range_end: int | None = None,
+) -> ReflectionDraft | None:
     """读 DB + 调 LLM 生成反思画像草稿，不写库；未到触发轮次返回 `None`。
 
-    LLM 调用期间不持有 PostgreSQL 事务；T3.9 可在事务外调用本函数，
-    再在事务内用 `persist_reflection(conn, draft)` 与 `stage=done` 一起提交。
+    `force=True, range_end=...` 供 T3.10 的 stale 重算 job 对齐入队区间；最新版为
+    `stale=true` 时默认路径也会自动强制全量重算。LLM 调用期间不持有 PostgreSQL 事务；
+    T3.9 可在事务外调用本函数，再在事务内用 `persist_reflection(conn, draft)` 与
+    `stage=done` 一起提交。
     """
     cfg = get_settings()
     every_turns = cfg.reflection_every_turns
@@ -282,6 +333,8 @@ async def prepare_reflection(session_id: int) -> ReflectionDraft | None:
             max_turn_index=max_turn_index,
             every_turns=every_turns,
             refresh_every=REFLECTION_FULL_REFRESH_EVERY,
+            force=force,
+            target_end=range_end,
         )
         if plan is None:
             return None
@@ -371,13 +424,19 @@ async def persist_reflection(
     )
 
 
-async def maybe_reflect(session_id: int) -> Reflection | None:
-    """每 `REFLECTION_EVERY_TURNS` 轮生成/更新反思画像；未触发返回 `None`。
+async def maybe_reflect(
+    session_id: int,
+    *,
+    force: bool = False,
+    range_end: int | None = None,
+) -> Reflection | None:
+    """跨过新边界或最新版 stale 时生成/更新反思画像；否则返回 `None`。
 
     LLM 生成与落库分离（与 T3.7 摘要同构）：LLM 期间不持有数据库事务，
     T3.9 在事务内调用 `persist_reflection(conn, draft)` 可与 `stage=done` 同提交。
+    T3.10 重算可传 `force=True, range_end=job.range_end` 强制对齐区间。
     """
-    draft = await prepare_reflection(session_id)
+    draft = await prepare_reflection(session_id, force=force, range_end=range_end)
     if draft is None:
         return None
     async with connection() as conn:

@@ -49,15 +49,16 @@ def test_plan_reflection_triggers_every_ten_turns():
     assert plan == reflection._ReflectionPlan(
         version=1, range_start=1, range_end=10, full_recompute=False, raw_start=1
     )
-    assert (
-        reflection._plan_reflection(
-            None,
-            first_turn=1,
-            max_turn_index=15,
-            every_turns=10,
-            refresh_every=5,
-        )
-        is None
+    # 迟到执行仍补第 10 轮边界，不包含未满 10 轮的尾巴
+    late_first = reflection._plan_reflection(
+        None,
+        first_turn=1,
+        max_turn_index=15,
+        every_turns=10,
+        refresh_every=5,
+    )
+    assert late_first == reflection._ReflectionPlan(
+        version=1, range_start=1, range_end=10, full_recompute=False, raw_start=1
     )
     assert (
         reflection._plan_reflection(
@@ -68,6 +69,42 @@ def test_plan_reflection_triggers_every_ten_turns():
             refresh_every=5,
         )
         is None
+    )
+    assert (
+        reflection._plan_reflection(
+            _reflection(),
+            first_turn=1,
+            max_turn_index=19,
+            every_turns=10,
+            refresh_every=5,
+        )
+        is None
+    )
+
+
+def test_plan_reflection_late_catchup_has_no_raw_gap():
+    latest = _reflection()
+    # 第 20 轮延迟到第 21 轮才执行：仍补 1-20，原文从 11 无缝接上
+    late = reflection._plan_reflection(
+        latest,
+        first_turn=1,
+        max_turn_index=21,
+        every_turns=10,
+        refresh_every=5,
+    )
+    assert late == reflection._ReflectionPlan(
+        version=2, range_start=1, range_end=20, full_recompute=False, raw_start=11
+    )
+    # 拖到第 30 轮且跳过多个边界：直接原文全量，不留下 11~20 缺口
+    skipped = reflection._plan_reflection(
+        latest,
+        first_turn=1,
+        max_turn_index=30,
+        every_turns=10,
+        refresh_every=5,
+    )
+    assert skipped == reflection._ReflectionPlan(
+        version=2, range_start=1, range_end=30, full_recompute=True, raw_start=1
     )
 
 
@@ -107,6 +144,29 @@ def test_plan_reflection_stale_latest_forces_full_recompute():
     )
     assert plan == reflection._ReflectionPlan(
         version=3, range_start=1, range_end=30, full_recompute=True, raw_start=1
+    )
+    # stale 重算不一定等下一个 10 倍数边界：同轮数也能重算同区间
+    same_boundary = reflection._plan_reflection(
+        stale,
+        first_turn=1,
+        max_turn_index=20,
+        every_turns=10,
+        refresh_every=5,
+    )
+    assert same_boundary == reflection._ReflectionPlan(
+        version=3, range_start=1, range_end=20, full_recompute=True, raw_start=1
+    )
+    forced = reflection._plan_reflection(
+        _reflection(version=2, range_end=20),
+        first_turn=1,
+        max_turn_index=25,
+        every_turns=10,
+        refresh_every=5,
+        force=True,
+        target_end=20,
+    )
+    assert forced == reflection._ReflectionPlan(
+        version=3, range_start=1, range_end=20, full_recompute=True, raw_start=1
     )
 
 
@@ -284,6 +344,28 @@ def test_generate_reflection_partial_and_api_exception_fail_fast(monkeypatch):
             )
         )
     assert client.chat.completions.calls == 1
+
+    client = _patch_llm(
+        monkeypatch,
+        [
+            _response(
+                '{"content": "x"}',
+                completion_tokens=reflection.REFLECTION_MAX_TOKENS + 1,
+            )
+            for _ in range(3)
+        ],
+    )
+    with pytest.raises(reflection.ReflectError):
+        asyncio.run(
+            reflection._generate_reflection(
+                "prompt",
+                version=1,
+                range_start=1,
+                range_end=10,
+                full_recompute=False,
+            )
+        )
+    assert client.chat.completions.calls == 3
 
 
 def test_generate_reflection_empty_choices_and_bad_json_retry(monkeypatch):
