@@ -37,7 +37,7 @@ from app.db import (
 )
 from app.embedding import embed_texts
 from app.event_loop import use_selector_event_loop
-from app.memory import episodic
+from app.memory import episodic, profile
 from app.predicates import render_fact
 from app.text_norm import build_text_raw
 
@@ -1675,6 +1675,347 @@ async def probe_rewrite() -> int:
     return 0
 
 
+async def probe_extract() -> int:
+    failures: list[str] = []
+    records: list[str] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record.getMessage())
+
+    handler = _Capture(level=logging.INFO)
+    watched = [
+        logging.getLogger("app.memory.profile"),
+        logging.getLogger("app.predicates"),
+    ]
+    previous_levels = {item: item.level for item in watched}
+    for item in watched:
+        item.setLevel(logging.INFO)
+        item.addHandler(handler)
+
+    class _FakeMessage:
+        def __init__(self, content: str) -> None:
+            self.content = content
+
+    class _FakeChoice:
+        def __init__(self, content: str, finish_reason: str = "stop") -> None:
+            self.message = _FakeMessage(content)
+            self.finish_reason = finish_reason
+
+    class _FakeResponse:
+        def __init__(self, content: str, finish_reason: str = "stop") -> None:
+            self.choices = [_FakeChoice(content, finish_reason)]
+            self.usage = SimpleNamespace(completion_tokens_details=None)
+
+    class _FakeEmptyResponse:
+        def __init__(self) -> None:
+            self.choices: list[Any] = []
+            self.usage = SimpleNamespace(completion_tokens_details=None)
+
+    class _ScriptedCompletions:
+        def __init__(self, responses: list[Any]) -> None:
+            self.responses = list(responses)
+            self.calls = 0
+            self.kwargs: list[dict] = []
+
+        async def create(self, **kwargs: Any) -> Any:
+            self.kwargs.append(kwargs)
+            index = min(self.calls, len(self.responses) - 1)
+            self.calls += 1
+            item = self.responses[index]
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+    class _FakeChat:
+        def __init__(self, responses: list[Any]) -> None:
+            self.completions = _ScriptedCompletions(responses)
+
+    class _FakeClient:
+        def __init__(self, responses: list[Any]) -> None:
+            self.chat = _FakeChat(responses)
+
+    async def run_scripted(
+        responses: list[Any],
+        turn_text: str = "我喜欢香蕉",
+        turn_id: int = 101,
+    ) -> tuple[_FakeClient, list[profile.FactCandidate]]:
+        fake = _FakeClient(responses)
+        original = profile.make_deepseek_client
+        profile.make_deepseek_client = lambda cfg: fake
+        try:
+            result = await profile.extract_facts(turn_text, turn_id)
+        finally:
+            profile.make_deepseek_client = original
+        return fake, result
+
+    valid_payload = json.dumps(
+        {
+            "facts": [
+                {
+                    "subject": "我",
+                    "predicate": "likes",
+                    "object": "香蕉",
+                    "evidence_quote": "我最喜欢的水果是香蕉",
+                }
+            ]
+        },
+        ensure_ascii=False,
+    )
+
+    try:
+        print("=== 词表内三元组：校验与归一化 ===")
+        valid = profile.validate_candidate(
+            profile.FactCandidate(
+                subject="我",
+                predicate="喜欢",
+                object="  Banana ",
+                evidence_turn_id=7,
+                evidence_quote=" 我最喜欢香蕉 ",
+            )
+        )
+        print(f"  validate_candidate(我, 喜欢, '  Banana ') -> {valid}")
+        if (
+            valid is None
+            or (valid.subject, valid.predicate, valid.object)
+            != ("user", "likes", "banana")
+            or valid.evidence_quote != "我最喜欢香蕉"
+        ):
+            failures.append("词表内三元组未被正确归一化保留")
+        friend = profile.validate_candidate(
+            profile.FactCandidate(
+                subject="user.friend.小明",
+                predicate="likes",
+                object="篮球",
+                evidence_turn_id=7,
+                evidence_quote="我朋友小明喜欢打篮球",
+            )
+        )
+        print(f"  canonical friend subject -> {friend}")
+        if friend is None or friend.subject != "user.friend.小明":
+            failures.append("canonical 写法 user.friend.<name> 未被幂等接受")
+
+        print("\n=== 表外 predicate / subject 拦截（风险 14）===")
+        records.clear()
+        bad_predicate = profile.validate_candidate(
+            profile.FactCandidate("user", "自造谓词", "香蕉", 7, "我喜欢香蕉")
+        )
+        print(
+            f"  表外 predicate -> {bad_predicate}；"
+            f"日志 = {[m for m in records if 'unknown_predicate' in m]}"
+        )
+        if bad_predicate is not None or not any(
+            "unknown_predicate" in message for message in records
+        ):
+            failures.append("表外 predicate 未被拦下或未记 unknown_predicate 日志")
+        records.clear()
+        bad_subject = profile.validate_candidate(
+            profile.FactCandidate("我的同事小红", "likes", "香蕉", 7, "小红喜欢香蕉")
+        )
+        print(
+            f"  表外 subject   -> {bad_subject}；"
+            f"日志 = {[m for m in records if 'unknown_subject' in m]}"
+        )
+        if bad_subject is not None or not any(
+            "unknown_subject" in message for message in records
+        ):
+            failures.append("表外 subject 未被拦下或未记 unknown_subject 日志")
+
+        print("\n=== 缺证据字段的候选被丢弃 ===")
+        records.clear()
+        missing_turn = profile.validate_candidate(
+            profile.FactCandidate("user", "likes", "香蕉", None, "我喜欢香蕉")
+        )
+        missing_quote = profile.validate_candidate(
+            profile.FactCandidate("user", "likes", "香蕉", 7, "   ")
+        )
+        print(f"  缺 evidence_turn_id -> {missing_turn}")
+        print(f"  缺 evidence_quote   -> {missing_quote}")
+        print(f"  日志 = {[m for m in records if 'drop_candidate' in m]}")
+        if missing_turn is not None or missing_quote is not None:
+            failures.append("缺证据字段的候选没有被丢弃")
+        if not any("drop_candidate" in message for message in records):
+            failures.append("丢弃缺证据候选时没有记 drop_candidate 日志")
+
+        print("\n=== 抽取流水线：混合候选经校验过滤 ===")
+        records.clear()
+        mixed_payload = json.dumps(
+            {
+                "facts": [
+                    {
+                        "subject": "我",
+                        "predicate": "喜欢",
+                        "object": "  Banana ",
+                        "evidence_quote": " 我最喜欢水果是香蕉 ",
+                    },
+                    {
+                        "subject": "user",
+                        "predicate": "自造谓词",
+                        "object": "x",
+                        "evidence_quote": "自造事实",
+                    },
+                    {
+                        "subject": "我的同事小红",
+                        "predicate": "likes",
+                        "object": "x",
+                        "evidence_quote": "小红喜欢x",
+                    },
+                    {
+                        "subject": "我",
+                        "predicate": "likes",
+                        "object": "苹果",
+                        "evidence_quote": "   ",
+                    },
+                ]
+            },
+            ensure_ascii=False,
+        )
+        fake, extracted = await run_scripted(
+            [_FakeResponse(mixed_payload)], turn_id=321
+        )
+        for candidate in extracted:
+            print(f"  保留 -> {candidate}")
+        print(
+            f"  拦截日志 unknown_predicate={any('unknown_predicate' in m for m in records)} "
+            f"unknown_subject={any('unknown_subject' in m for m in records)} "
+            f"drop_candidate={any('drop_candidate' in m for m in records)}"
+        )
+        if fake.chat.completions.calls != 1:
+            failures.append("混合候选一次合法响应不应重试")
+        if len(extracted) != 1 or (
+            extracted[0].subject,
+            extracted[0].predicate,
+            extracted[0].object,
+            extracted[0].evidence_turn_id,
+            extracted[0].evidence_quote,
+        ) != ("user", "likes", "banana", 321, "我最喜欢水果是香蕉"):
+            failures.append(f"混合候选过滤结果不对：{extracted}")
+        if not (
+            any("unknown_predicate" in m for m in records)
+            and any("unknown_subject" in m for m in records)
+            and any("drop_candidate" in m for m in records)
+        ):
+            failures.append("混合候选过滤缺少预期日志")
+
+        print("\n=== 空候选集合法（不重试） ===")
+        fake, empty = await run_scripted([_FakeResponse('{"facts": []}')])
+        print(f"  调用 {fake.chat.completions.calls} 次 -> {empty}")
+        if fake.chat.completions.calls != 1 or empty != []:
+            failures.append('{"facts": []} 应返回空列表且不重试')
+
+        print("\n=== 空 content 兜底重试 ===")
+        fake, retried = await run_scripted(
+            [_FakeResponse("   "), _FakeResponse(valid_payload)]
+        )
+        print(f"  调用 {fake.chat.completions.calls} 次 -> {retried}")
+        if fake.chat.completions.calls != 2 or len(retried) != 1:
+            failures.append("空 content 没有触发重试")
+
+        print("\n=== partial 不使用（finish_reason=length）===")
+        fake, partial = await run_scripted(
+            [_FakeResponse(valid_payload, finish_reason="length")]
+        )
+        print(f"  调用 {fake.chat.completions.calls} 次 -> {partial}")
+        if fake.chat.completions.calls != 1 or partial != []:
+            failures.append("partial 没有被丢弃，或被重试")
+
+        print("\n=== 调用异常兜底 ===")
+        fake, failed = await run_scripted([TimeoutError("boom")])
+        print(f"  调用 {fake.chat.completions.calls} 次 -> {failed}")
+        if fake.chat.completions.calls != 1 or failed != []:
+            failures.append("API 异常没有兜底成空列表")
+
+        print("\n=== choices 为空走重试 ===")
+        fake, recovered = await run_scripted(
+            [_FakeEmptyResponse(), _FakeResponse(valid_payload)]
+        )
+        print(f"  调用 {fake.chat.completions.calls} 次 -> {recovered}")
+        if fake.chat.completions.calls != 2 or len(recovered) != 1:
+            failures.append("choices 为空没有走重试")
+
+        print("\n=== schema 不符耗尽重试 ===")
+        fake, exhausted = await run_scripted([_FakeResponse('{"facts": "abc"}')] * 3)
+        print(f"  调用 {fake.chat.completions.calls} 次 -> {exhausted}")
+        if (
+            fake.chat.completions.calls != profile.MAX_EXTRACT_ATTEMPTS
+            or exhausted != []
+        ):
+            failures.append("schema 不符没有耗尽重试后返回空列表")
+
+        print("\n=== 非法 turn_id 不发起调用 ===")
+        fake, bad_turn = await run_scripted([_FakeResponse(valid_payload)], turn_id=0)
+        print(f"  调用 {fake.chat.completions.calls} 次 -> {bad_turn}")
+        if fake.chat.completions.calls != 0 or bad_turn != []:
+            failures.append("非法 turn_id 仍发起了抽取调用")
+
+        print("\n=== 调用参数（§6.2 第 1、3、4 条）===")
+        fake, _ = await run_scripted([_FakeResponse(valid_payload)])
+        kwargs = fake.chat.completions.kwargs[0]
+        checks = {
+            "temperature=0": kwargs.get("temperature") == 0,
+            "max_tokens 显式设": isinstance(kwargs.get("max_tokens"), int),
+            "response_format=json_object": kwargs.get("response_format")
+            == {"type": "json_object"},
+            "思考关闭": kwargs.get("extra_body") == {"thinking": {"type": "disabled"}},
+            "prompt 含 json 与样例": "json" in kwargs["messages"][0]["content"]
+            and "格式样例" in kwargs["messages"][0]["content"],
+        }
+        for label, ok in checks.items():
+            print(f"  {label} -> {ok}")
+        if not all(checks.values()):
+            failures.append("调用参数不符合 §6.2")
+
+        print("\n=== 真实抽取（DeepSeek 非思考 JSON，不写库）===")
+        records.clear()
+        turn_text = (
+            "我叫阿哲，在武汉做后端工程师，最喜欢的水果是香蕉，对花生过敏。"
+            "我妹妹在武汉读大学，我朋友小明喜欢打篮球。"
+        )
+        live = await profile.extract_facts(turn_text, 424242)
+        for candidate in live:
+            print(
+                f"  {candidate.subject} | {candidate.predicate} | {candidate.object} | "
+                f"turn={candidate.evidence_turn_id} | quote={candidate.evidence_quote!r}"
+            )
+        if not live:
+            failures.append("真实抽取没有返回任何候选事实")
+        for candidate in live:
+            if candidate.predicate not in predicates.PREDICATES:
+                failures.append(
+                    f"真实抽取返回了词表外 predicate：{candidate.predicate}"
+                )
+            if (
+                candidate.subject not in predicates.SUBJECTS
+                and not candidate.subject.startswith(predicates.FRIEND_SUBJECT_PREFIX)
+            ):
+                failures.append(f"真实抽取返回了表外 subject：{candidate.subject}")
+            if (
+                candidate.evidence_turn_id != 424242
+                or not candidate.evidence_quote
+                or candidate.object != predicates.normalize_object(candidate.object)
+            ):
+                failures.append(f"真实抽取候选未满足证据/归一化约束：{candidate}")
+        if not any("finish_reason=stop" in message for message in records):
+            failures.append("日志里没有 finish_reason=stop")
+        if not any(
+            "reasoning_tokens=None" in message or "reasoning_tokens=0" in message
+            for message in records
+        ):
+            failures.append("reasoning_tokens 不是缺省或 0（漏关思考）")
+    finally:
+        for item in watched:
+            item.removeHandler(handler)
+            item.setLevel(previous_levels[item])
+
+    print("\n=== 断言结果 ===")
+    if failures:
+        for failure in failures:
+            print(f"  FAIL {failure}")
+        return 1
+    print("  全部通过")
+    return 0
+
+
 PROBES = {
     "deepseek": probe_deepseek,
     "embedding": probe_embedding,
@@ -1685,6 +2026,7 @@ PROBES = {
     "episodic": probe_episodic,
     "time_expr": probe_time_expr,
     "rewrite": probe_rewrite,
+    "extract": probe_extract,
 }
 
 

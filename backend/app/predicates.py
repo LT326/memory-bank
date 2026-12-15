@@ -101,6 +101,11 @@ def canonical_subject(alias: str) -> str | None:
                 if name:
                     canonical = f"{FRIEND_SUBJECT_PREFIX}{name}"
                 break
+    if canonical is None and key.startswith(FRIEND_SUBJECT_PREFIX):
+        # 已是 canonical 写法（如抽取模型直接回写 user.friend.小明）时保持幂等
+        name = key[len(FRIEND_SUBJECT_PREFIX) :].strip()
+        if name:
+            canonical = f"{FRIEND_SUBJECT_PREFIX}{name}"
     if canonical is None:
         logger.warning("unknown_subject: %s", alias)
     return canonical
