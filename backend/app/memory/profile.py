@@ -1,10 +1,12 @@
-"""长期记忆档案：事实抽取 + 冲突消解（方案 §5.2 / §5.4 / 风险 14 / §C V27）。
+"""长期记忆档案：事实抽取 + 冲突消解 + fact 索引（方案 §5.2 / §5.4 / §5.6 / §C V27）。
 
 - 抽取：非思考 JSON 抽取本轮候选事实；predicate 命中受控词表、subject 经注册表归一、
   object 确定性归一化、每条带证据字段。表外一律丢弃并记日志（只落 episodic 不落 facts）。
 - 消解：cardinality 规则优先（single → superseded + supersedes_id 版本链；multi → ADD；
   重复确认走部分唯一索引 upsert）；高精度否定句式走软删除；复杂表达按轮批量交 LLM。
   写入由调用方事务兜底（resolve 内部用 savepoint 包住全部写入，不与外层事务冲突）。
+- fact_index：active fact 渲染文本 → 百炼 embedding → Milvus upsert；非 active 按 pk
+  delete（幂等）。调用方须先提交 PG，写入 Milvus 成功后再开单独事务标 `stage=done`。
 """
 
 from __future__ import annotations
@@ -19,9 +21,11 @@ from typing import Literal
 from psycopg import AsyncConnection
 
 from app import predicates
-from app.clients import make_deepseek_client
+from app.clients import make_deepseek_client, make_milvus_client
 from app.config import get_settings
-from app.db import transaction
+from app.db import connection, transaction
+from app.embedding import embed_texts
+from app.text_norm import build_text_raw
 
 logger = logging.getLogger(__name__)
 
@@ -730,3 +734,104 @@ async def resolve(
             action.reason,
         )
     return result
+
+
+@dataclass(frozen=True)
+class _FactIndexEntry:
+    fact_id: int
+    subject: str
+    predicate: str
+    object: str
+    status: str
+    evidence_turn_id: int
+    session_id: int
+    created_at: int
+
+
+def _build_fact_milvus_row(
+    entry: _FactIndexEntry, rendered: str, dense: list[float]
+) -> dict[str, object]:
+    """构造 fact-kind 写入行；`created_at` 取 turns.created_at 的 epoch 秒（§C V38）。"""
+    return {
+        "pk": entry.fact_id,
+        "kind": "fact",
+        "text": rendered,
+        "text_raw": build_text_raw(rendered),
+        "dense": dense,
+        "session_id": entry.session_id,
+        "turn_id": entry.evidence_turn_id,
+        "created_at": entry.created_at,
+    }
+
+
+async def _load_fact_index_entries(
+    fact_ids: list[int],
+) -> list[_FactIndexEntry]:
+    async with connection() as conn, conn.cursor() as cur:
+        await cur.execute(
+            "SELECT f.id, f.subject, f.predicate, f.object, f.status, "
+            "f.evidence_turn_id, t.session_id, "
+            "FLOOR(EXTRACT(EPOCH FROM t.created_at))::BIGINT "
+            "FROM facts f JOIN turns t ON t.id = f.evidence_turn_id "
+            "WHERE f.id = ANY(%s) ORDER BY f.id",
+            (fact_ids,),
+        )
+        rows = await cur.fetchall()
+    return [
+        _FactIndexEntry(
+            fact_id=int(row[0]),
+            subject=row[1],
+            predicate=row[2],
+            object=row[3],
+            status=row[4],
+            evidence_turn_id=int(row[5]),
+            session_id=int(row[6]),
+            created_at=int(row[7]),
+        )
+        for row in rows
+    ]
+
+
+async def index_facts(fact_ids: list[int]) -> int:
+    """§5.6 fact_index：本轮新增/变更 fact 写 Milvus，返回实际 upsert 的 active 条数。
+
+    - active fact：`render_fact()` 渲染文本 → `embed_texts()`（内部按 10 行分片）→
+      Milvus `upsert`，`kind='fact'`、`pk=facts.id`（§C V26）、`text_raw` 走
+      `build_text_raw()`、`created_at` 取 `turns.created_at` floor 到秒（§C V38）。
+    - superseded / retracted fact：`delete by pk`，重复删除幂等。
+    - PG 中不存在的 id 一律忽略：pk 与 chunk 共享序列（§C V26），盲删可能误删 chunk。
+    - 本函数只写 Milvus，不碰 `memory_jobs`；调用方必须先提交 PG 事务，待本函数成功
+      后再开单独事务标 `stage=done`（§5.6 第 2 条，绝不允许先标 done 再写 Milvus）。
+    """
+    ids = sorted(set(fact_ids))
+    if not ids:
+        return 0
+    entries = await _load_fact_index_entries(ids)
+    if len(entries) != len(ids):
+        logger.warning("fact_index 忽略 %d 个不存在的 fact id", len(ids) - len(entries))
+    if not entries:
+        return 0
+
+    active_entries = [entry for entry in entries if entry.status == "active"]
+    stale_ids = [entry.fact_id for entry in entries if entry.status != "active"]
+
+    rendered_texts: list[str] = [
+        predicates.render_fact(entry.subject, entry.predicate, entry.object)
+        for entry in active_entries
+    ]
+    vectors = await embed_texts(rendered_texts) if rendered_texts else []
+
+    cfg = get_settings()
+    client = make_milvus_client(cfg)
+    if stale_ids:
+        client.delete(cfg.milvus_collection, ids=stale_ids)
+    rows = [
+        _build_fact_milvus_row(entry, rendered, vector)
+        for entry, rendered, vector in zip(
+            active_entries, rendered_texts, vectors, strict=True
+        )
+    ]
+    if rows:
+        client.upsert(cfg.milvus_collection, rows)
+    logger.info("fact_index upserted=%d deleted=%d", len(rows), len(stale_ids))
+    return len(rows)

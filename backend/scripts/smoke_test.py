@@ -2464,6 +2464,207 @@ async def probe_resolve() -> int:
     return 0
 
 
+async def probe_fact_index() -> int:
+    cfg = get_settings()
+    failures: list[str] = []
+    client = make_milvus_client(cfg)
+    session_id: int | None = None
+    turn_id = 0
+    expected_created_at = 0
+    probe_fact_ids: list[int] = []
+
+    def query_rows(ids: list[int]) -> list[dict]:
+        if not ids:
+            return []
+        return list(
+            client.query(
+                collection_name=cfg.milvus_collection,
+                filter=f"pk in {ids}",
+                output_fields=[
+                    "pk",
+                    "kind",
+                    "text",
+                    "text_raw",
+                    "session_id",
+                    "turn_id",
+                    "created_at",
+                ],
+                consistency_level="Strong",
+            )
+        )
+
+    def cand(subject: str, predicate: str, obj: str, quote: str):
+        return profile.FactCandidate(subject, predicate, obj, turn_id, quote)
+
+    def row_matches(row: dict, fact_id: int, predicate: str, obj: str) -> bool:
+        want = render_fact("user", predicate, obj)
+        return (
+            row.get("kind") == "fact"
+            and int(row["pk"]) == fact_id
+            and row.get("text") == want
+            and row.get("text_raw") == build_text_raw(want)
+            and int(row["session_id"]) == session_id
+            and int(row["turn_id"]) == turn_id
+            and int(row["created_at"]) == expected_created_at
+        )
+
+    try:
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "INSERT INTO sessions (title) VALUES (%s) RETURNING id",
+                ("fact_index probe",),
+            )
+            session_id = (await cur.fetchone())[0]
+            await cur.execute(
+                "INSERT INTO turns (session_id, turn_index, created_at) "
+                "VALUES (%s, 1, TIMESTAMPTZ '2026-12-15 10:00:00.123456+00') "
+                "RETURNING id, created_at",
+                (session_id,),
+            )
+            turn_id, turn_created_at = await cur.fetchone()
+            expected_created_at = int(turn_created_at.timestamp())
+        print(
+            f"=== 准备样本 session={session_id} turn={turn_id} "
+            f"expected_created_at={expected_created_at} ==="
+        )
+
+        banana = "探针-香蕉"
+        apple = "探针-苹果"
+        async with connection() as conn:
+            banana_res = await profile.resolve(
+                [cand("user", "likes", banana, "我喜欢香蕉")], conn
+            )
+            apple_res = await profile.resolve(
+                [cand("user", "likes", apple, "我喜欢苹果")], conn
+            )
+        banana_id = banana_res.added_ids[0]
+        apple_id = apple_res.added_ids[0]
+        probe_fact_ids.extend([banana_id, apple_id])
+
+        print("\n=== active facts → render_fact + embed + Milvus upsert ===")
+        indexed = await profile.index_facts([banana_id, apple_id])
+        rows = query_rows([banana_id, apple_id])
+        by_pk = {int(row["pk"]): row for row in rows}
+        print(
+            f"  index_facts 返回={indexed} Milvus 行数={len(rows)} pks={sorted(by_pk)}"
+        )
+        for fid, obj in ((banana_id, banana), (apple_id, apple)):
+            row = by_pk.get(fid)
+            print(
+                f"  pk={fid} kind={row['kind'] if row else None} "
+                f"text={row['text'] if row else None!r} "
+                f"created_at={row['created_at'] if row else None}"
+            )
+            if row is None or not row_matches(row, fid, "likes", obj):
+                failures.append(f"active fact {fid} 未按契约出现在 Milvus")
+        if indexed != 2:
+            failures.append(f"index_facts 返回 {indexed}，期望 2")
+
+        print("\n=== 重复 index：upsert 不产生重复实体 ===")
+        repeated = await profile.index_facts([banana_id, apple_id])
+        rows_after = query_rows([banana_id, apple_id])
+        pk_counts = [int(row["pk"]) for row in rows_after]
+        print(
+            f"  重复 index_facts 返回={repeated} 行数={len(rows_after)} "
+            f"pk 列表={sorted(pk_counts)}"
+        )
+        if (
+            repeated != 2
+            or len(rows_after) != 2
+            or set(pk_counts)
+            != {
+                banana_id,
+                apple_id,
+            }
+        ):
+            failures.append("重复 index 产生了重复实体或返回计数错误")
+
+        print("\n=== retracted fact → delete by pk（幂等）===")
+        async with connection() as conn:
+            retract_res = await profile.resolve(
+                [cand("user", "likes", apple, "我不吃苹果了")], conn
+            )
+        if retract_res.deleted_ids != [apple_id]:
+            failures.append("否定消解未把苹果置 retracted")
+        removed = await profile.index_facts([apple_id])
+        apple_rows = query_rows([apple_id])
+        removed_again = await profile.index_facts([apple_id])
+        apple_rows_again = query_rows([apple_id])
+        print(
+            f"  首次 delete 返回={removed} 剩余={len(apple_rows)}；"
+            f"重复 delete 返回={removed_again} 剩余={len(apple_rows_again)}"
+        )
+        if removed != 0 or apple_rows or removed_again != 0 or apple_rows_again:
+            failures.append("retracted fact 未被 delete by pk 幂等移除")
+
+        print("\n=== superseded fact → delete by pk；新 active → upsert ===")
+        city_old = "探针-成都"
+        city_new = "探针-重庆"
+        async with connection() as conn:
+            old_res = await profile.resolve(
+                [cand("user", "city", city_old, "我住在成都")], conn
+            )
+        old_id = old_res.added_ids[0]
+        probe_fact_ids.append(old_id)
+        old_indexed = await profile.index_facts([old_id])
+        old_before = query_rows([old_id])
+        async with connection() as conn:
+            new_res = await profile.resolve(
+                [cand("user", "city", city_new, "我搬到重庆了")], conn
+            )
+        new_id = new_res.updated_ids[0]
+        probe_fact_ids.append(new_id)
+        superseded = await profile.index_facts([old_id, new_id])
+        old_after = query_rows([old_id])
+        new_after = query_rows([new_id])
+        new_ok = bool(new_after) and row_matches(new_after[0], new_id, "city", city_new)
+        print(
+            f"  旧 index 返回={old_indexed} 旧条存在={bool(old_before)}；"
+            f"supersede 后返回={superseded} 旧条剩余={len(old_after)} "
+            f"新条存在={bool(new_after)} 新条文本={new_after[0]['text'] if new_after else None!r}"
+        )
+        if (
+            old_indexed != 1
+            or not old_before
+            or superseded != 1
+            or old_after
+            or not new_ok
+        ):
+            failures.append("superseded 旧条未删除或新 active 条未正确 upsert")
+    finally:
+        if probe_fact_ids:
+            client.delete(cfg.milvus_collection, ids=sorted(set(probe_fact_ids)))
+        if session_id is not None:
+            async with connection() as conn, conn.cursor() as cur:
+                await cur.execute(
+                    "UPDATE facts SET supersedes_id = NULL WHERE evidence_turn_id = %s",
+                    (turn_id,),
+                )
+                await cur.execute(
+                    "DELETE FROM facts WHERE evidence_turn_id = %s", (turn_id,)
+                )
+                await cur.execute("DELETE FROM sessions WHERE id = %s", (session_id,))
+                await cur.execute(
+                    "SELECT count(*) FROM facts WHERE evidence_turn_id = %s", (turn_id,)
+                )
+                residue = (await cur.fetchone())[0]
+            milvus_residue = (
+                query_rows(sorted(set(probe_fact_ids))) if probe_fact_ids else []
+            )
+            print(
+                f"\n  cleanup：PG 探针 facts 残留 {residue} 行，"
+                f"Milvus 探针 fact 残留 {len(milvus_residue)} 条，session 已删除"
+            )
+
+    print("\n=== 断言结果 ===")
+    if failures:
+        for failure in failures:
+            print(f"  FAIL {failure}")
+        return 1
+    print("  全部通过")
+    return 0
+
+
 PROBES = {
     "deepseek": probe_deepseek,
     "embedding": probe_embedding,
@@ -2476,6 +2677,7 @@ PROBES = {
     "rewrite": probe_rewrite,
     "extract": probe_extract,
     "resolve": probe_resolve,
+    "fact_index": probe_fact_index,
 }
 
 
