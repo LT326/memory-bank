@@ -5,9 +5,11 @@
   * `extract / resolve`：数据写入与 `mark_done` 同一 PostgreSQL 事务；
   * `embed / fact_index`：PG 写入先提交 → Milvus upsert → 单独事务标 done；
   * `summarize / reflect`：prepare_* 在事务外调 LLM，persist_* + mark_done 同事务。
-- 心跳：每个 stage 开始/结束各更新一次 `heartbeat_at`（§C V8）；worker 启动时重放
+- 心跳：每个 stage 开始/结束各更新一次 `heartbeat_at`，执行期间另由后台任务按
+  `JOB_HEARTBEAT_INTERVAL_SEC` 用短连接刷新（§C V8）；worker 启动时重放
   `pending` 与心跳超时的 `running`。
-- worker 用 `acquire_worker_lock()` 独占连接贯穿生命周期（风险 32），串行处理队列。
+- worker 用 `acquire_worker_lock()` 独占连接贯穿生命周期（风险 32），串行处理队列；
+  常驻模式下连接异常会释放旧连接并退避重新取锁。
 """
 
 from __future__ import annotations
@@ -407,6 +409,8 @@ async def run_worker(*, drain: bool = False) -> None:
         try:
             worker_conn = await acquire_worker_lock(jobs.WORKER_LOCK_KEY)
         except RuntimeError as exc:
+            if drain and "连接池已关闭" in str(exc):
+                raise
             logger.warning("pipeline worker 退出：%s", exc)
             return
         except Exception as exc:
@@ -427,6 +431,4 @@ async def run_worker(*, drain: bool = False) -> None:
                 await release_worker_lock(worker_conn)
             except Exception as rel_exc:  # noqa: BLE001 - 退出清理失败只记录
                 logger.warning("pipeline release lock 失败：%s", type(rel_exc).__name__)
-        if drain:
-            return
         await asyncio.sleep(2.0)

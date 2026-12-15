@@ -93,6 +93,8 @@ def _plan_summary(
             target = max(latest.range_end, overflow_end)
         else:
             target = overflow_end
+        if latest is not None:
+            target = max(target, latest.range_end)
         if max_turn_index is not None:
             target = min(target, max_turn_index)
         if target < 1:

@@ -136,6 +136,21 @@ def test_plan_summary_stale_latest_forces_full_refresh():
     assert forced == short_term._SummaryPlan(
         version=3, range_start=1, range_end=8, full_refresh=True, raw_start=1
     )
+    # 重算 target 小于最新版 range_end 时不得缩窄覆盖区间
+    clamped = short_term._plan_summary(
+        _summary(version=2, range_end=8, stale=True),
+        first_overflow=1,
+        overflow_end=8,
+        new_turn_count=0,
+        batch_turns=4,
+        refresh_every=5,
+        force=True,
+        target_end=4,
+        max_turn_index=16,
+    )
+    assert clamped == short_term._SummaryPlan(
+        version=3, range_start=1, range_end=8, full_refresh=True, raw_start=1
+    )
 
 
 def test_parse_summary_payload_valid_and_invalid():

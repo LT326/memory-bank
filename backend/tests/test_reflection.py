@@ -168,6 +168,19 @@ def test_plan_reflection_stale_latest_forces_full_recompute():
     assert forced == reflection._ReflectionPlan(
         version=3, range_start=1, range_end=20, full_recompute=True, raw_start=1
     )
+    # 重算 target 小于最新版 range_end 时不得缩窄覆盖区间
+    clamped = reflection._plan_reflection(
+        _reflection(version=1, range_end=30, stale=True),
+        first_turn=1,
+        max_turn_index=40,
+        every_turns=10,
+        refresh_every=5,
+        force=True,
+        target_end=10,
+    )
+    assert clamped == reflection._ReflectionPlan(
+        version=2, range_start=1, range_end=30, full_recompute=True, raw_start=1
+    )
 
 
 def test_parse_reflection_payload_valid_and_invalid():

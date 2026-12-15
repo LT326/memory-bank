@@ -95,6 +95,8 @@ def _plan_reflection(
             target = max(latest.range_end, boundary)
         else:
             target = max_turn_index
+        if latest is not None:
+            target = max(target, latest.range_end)
         target = min(target, max_turn_index)
         if target < first_turn:
             return None

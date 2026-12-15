@@ -5,7 +5,8 @@
   `(task_type, session_id, range_start, range_end)` 唯一（§C V24）。
 - 重复入队不新增行；若旧行已是 `failed / partial`，重复入队会把它重置为 `pending`
   以便重放（`done / running / pending` 保持不动）。
-- 心跳由每个 stage 开始与结束各更新一次（§C V8），`running` 心跳停滞超过
+- 心跳由每个 stage 开始与结束各更新一次，执行期间由 pipeline 后台任务按
+  `JOB_HEARTBEAT_INTERVAL_SEC` 刷新（§C V8）；`running` 心跳停滞超过
   `JOB_HEARTBEAT_TIMEOUT_SEC` 时由 `recover_stale_running()` 重置为 `pending` 重放。
 """
 
