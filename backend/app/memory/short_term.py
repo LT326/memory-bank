@@ -474,6 +474,12 @@ async def persist_summary(conn: AsyncConnection, draft: SummaryDraft) -> Summary
                 ),
             )
             inserted = await cur.fetchone()
+            # §5.8：新版本落库即完成重算，同一事务内清掉本 session 旧版本的 stale 标记
+            await cur.execute(
+                "UPDATE summaries SET stale = false, stale_reason = NULL "
+                "WHERE session_id = %s AND version < %s AND stale = true",
+                (draft.session_id, draft.version),
+            )
     except IntegrityError as exc:
         raise SummarizeError("summarize version conflict") from exc
     logger.info(

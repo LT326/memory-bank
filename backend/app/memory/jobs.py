@@ -19,8 +19,12 @@ from datetime import datetime
 from psycopg import AsyncConnection
 
 from app.db import connection, transaction
+from app.memory.episodic import CHUNK_ANNOTATION
 
 logger = logging.getLogger(__name__)
+
+# §5.8 三层（chunk / summary / reflection）共用的失效标注文案
+STALE_ANNOTATION = CHUNK_ANNOTATION
 
 TURN_STAGES: tuple[str, ...] = ("embed", "extract", "resolve", "fact_index")
 CROSS_TURN_TASKS: tuple[str, ...] = ("summarize", "reflect")
@@ -127,6 +131,113 @@ async def enqueue_cross_turn_job(
             "WHERE memory_jobs.status IN ('failed', 'partial')",
             (task_type, session_id, range_start, range_end, trigger_turn_id),
         )
+
+
+async def _enqueue_recompute_in_tx(
+    conn: AsyncConnection,
+    session_id: int,
+    task_type: str,
+    range_start: int,
+    range_end: int,
+    trigger_turn_id: int | None = None,
+) -> None:
+    if task_type not in CROSS_TURN_TASKS:
+        raise ValueError(f"未知跨轮 task_type：{task_type}")
+    if range_start < 1 or range_start > range_end:
+        raise ValueError("range 必须满足 1 <= range_start <= range_end")
+    async with conn.cursor() as cur:
+        await cur.execute(
+            "INSERT INTO memory_jobs (task_type, session_id, range_start, "
+            "range_end, trigger_turn_id, status) "
+            "VALUES (%s, %s, %s, %s, %s, 'pending') "
+            "ON CONFLICT (task_type, session_id, range_start, range_end) "
+            "WHERE task_type <> 'turn' "
+            "DO UPDATE SET status = 'pending', error = NULL, "
+            "trigger_turn_id = COALESCE(EXCLUDED.trigger_turn_id, "
+            "memory_jobs.trigger_turn_id), updated_at = now() "
+            "WHERE memory_jobs.status <> 'running'",
+            (task_type, session_id, range_start, range_end, trigger_turn_id),
+        )
+
+
+async def enqueue_recompute(
+    session_id: int,
+    task_type: str,
+    range_start: int,
+    range_end: int,
+    trigger_turn_id: int | None = None,
+) -> None:
+    """stale 重算入队：按 V24 键幂等；已 done/failed/partial 的旧行复位为 pending。"""
+    async with connection() as conn, transaction(conn):
+        await _enqueue_recompute_in_tx(
+            conn,
+            session_id,
+            task_type,
+            range_start,
+            range_end,
+            trigger_turn_id=trigger_turn_id,
+        )
+
+
+async def propagate_stale_in_tx(conn: AsyncConnection, fact_id: int) -> int:
+    """在调用方事务内传播失效：标记覆盖该 turn 的 summary/reflection 为 stale。
+
+    仅对 `retracted` / `superseded` fact 生效；返回被标记的派生视图行数。
+    每张表只对覆盖该 turn 的最新版本入队重算（同一事务内写 memory_jobs）。
+    """
+    async with conn.cursor() as cur:
+        await cur.execute(
+            "SELECT f.status, f.evidence_turn_id, t.session_id, t.turn_index "
+            "FROM facts f JOIN turns t ON t.id = f.evidence_turn_id "
+            "WHERE f.id = %s",
+            (fact_id,),
+        )
+        row = await cur.fetchone()
+    if row is None:
+        logger.warning("propagate_stale fact=%s 不存在", fact_id)
+        return 0
+    status, evidence_turn_id, session_id, turn_index = row
+    if status not in ("retracted", "superseded"):
+        return 0
+    affected = 0
+    for table, task_type in (
+        ("summaries", "summarize"),
+        ("reflections", "reflect"),
+    ):
+        async with conn.cursor() as cur:
+            await cur.execute(
+                f"UPDATE {table} SET stale = true, stale_reason = %s "
+                "WHERE session_id = %s AND range_start <= %s AND range_end >= %s "
+                "RETURNING version, range_start, range_end",
+                (fact_id, session_id, turn_index, turn_index),
+            )
+            rows = list(await cur.fetchall())
+        affected += len(rows)
+        if rows:
+            latest = max(rows, key=lambda item: int(item[0]))
+            await _enqueue_recompute_in_tx(
+                conn,
+                int(session_id),
+                task_type,
+                int(latest[1]),
+                int(latest[2]),
+                trigger_turn_id=int(evidence_turn_id),
+            )
+    if affected:
+        logger.info(
+            "stale propagated fact=%s session=%s turn_index=%s affected=%d",
+            fact_id,
+            session_id,
+            turn_index,
+            affected,
+        )
+    return affected
+
+
+async def propagate_stale(fact_id: int) -> int:
+    """facts 被 retract/supersede 后标记覆盖该 turn 的 summary/reflection 并幂等入队重算。"""
+    async with connection() as conn, transaction(conn):
+        return await propagate_stale_in_tx(conn, fact_id)
 
 
 async def get_job(job_id: int, conn: AsyncConnection | None = None) -> Job | None:

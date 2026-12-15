@@ -404,6 +404,12 @@ async def persist_reflection(
                 ),
             )
             inserted = await cur.fetchone()
+            # §5.8：新版本落库即完成重算，同一事务内清掉本 session 旧版本的 stale 标记
+            await cur.execute(
+                "UPDATE reflections SET stale = false, stale_reason = NULL "
+                "WHERE session_id = %s AND version < %s AND stale = true",
+                (draft.session_id, draft.version),
+            )
     except IntegrityError as exc:
         raise ReflectError("reflection version conflict") from exc
     logger.info(

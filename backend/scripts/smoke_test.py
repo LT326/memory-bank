@@ -4294,6 +4294,401 @@ async def probe_pipeline() -> int:
     return 0
 
 
+async def probe_stale() -> int:
+    failures: list[str] = []
+    session_ids: list[int] = []
+    probe_titles = ("stale probe A", "stale probe B", "stale probe C")
+    prefix = "探针st-"
+    prefix_pattern = f"{prefix}%"
+
+    async def create_session_turns(
+        title: str, turn_count: int
+    ) -> tuple[int, dict[int, int]]:
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "INSERT INTO sessions (title) VALUES (%s) RETURNING id",
+                (title,),
+            )
+            sid = int((await cur.fetchone())[0])
+            session_ids.append(sid)
+            mapping: dict[int, int] = {}
+            for index in range(1, turn_count + 1):
+                await cur.execute(
+                    "INSERT INTO turns (session_id, turn_index) "
+                    "VALUES (%s, %s) RETURNING id",
+                    (sid, index),
+                )
+                tid = int((await cur.fetchone())[0])
+                mapping[index] = tid
+                await cur.execute(
+                    "INSERT INTO messages (turn_id, role, content) "
+                    "VALUES (%s, 'user', %s), (%s, 'assistant', %s)",
+                    (
+                        tid,
+                        f"ST_{title}_{index}_user",
+                        tid,
+                        f"ST_{title}_{index}_assistant",
+                    ),
+                )
+        return sid, mapping
+
+    async def insert_views(session_id: int) -> None:
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "INSERT INTO summaries (session_id, version, range_start, "
+                "range_end, topic, open_items, tone) "
+                "VALUES (%s, 1, 1, 10, '初始话题', '无', '平稳')",
+                (session_id,),
+            )
+            await cur.execute(
+                "INSERT INTO reflections (session_id, version, range_start, "
+                "range_end, content) VALUES (%s, 1, 1, 10, '初始画像')",
+                (session_id,),
+            )
+
+    async def view_rows(table: str, session_id: int) -> list[tuple]:
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                f"SELECT version, range_start, range_end, stale, stale_reason "
+                f"FROM {table} WHERE session_id = %s ORDER BY version",
+                (session_id,),
+            )
+            return list(await cur.fetchall())
+
+    async def session_jobs(session_id: int) -> list[tuple]:
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT task_type, status, range_start, range_end, trigger_turn_id "
+                "FROM memory_jobs WHERE session_id = %s AND task_type <> 'turn' "
+                "ORDER BY task_type",
+                (session_id,),
+            )
+            return list(await cur.fetchall())
+
+    try:
+        print("=== 清理上次残留的 stale 探针数据 ===")
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT id FROM facts WHERE object LIKE %s", (prefix_pattern,)
+            )
+            old_fact_ids = [int(row[0]) for row in await cur.fetchall()]
+            await cur.execute(
+                "SELECT id FROM sessions WHERE title = ANY(%s)",
+                (list(probe_titles),),
+            )
+            old_session_ids = [int(row[0]) for row in await cur.fetchall()]
+            if old_fact_ids:
+                await cur.execute(
+                    "UPDATE facts SET supersedes_id = NULL "
+                    "WHERE id = ANY(%s) OR supersedes_id = ANY(%s)",
+                    (old_fact_ids, old_fact_ids),
+                )
+                await cur.execute(
+                    "DELETE FROM facts WHERE id = ANY(%s)", (old_fact_ids,)
+                )
+            if old_session_ids:
+                await cur.execute(
+                    "DELETE FROM sessions WHERE id = ANY(%s)", (old_session_ids,)
+                )
+        print(
+            f"  上次残留：facts={len(old_fact_ids)} sessions={len(old_session_ids)} 已清理"
+        )
+
+        session_a, turns_a = await create_session_turns("stale probe A", 12)
+        session_b, _ = await create_session_turns("stale probe B", 10)
+        session_c, turns_c = await create_session_turns("stale probe C", 10)
+        for sid in (session_a, session_b, session_c):
+            await insert_views(sid)
+        print(
+            f"=== 准备样本 A={session_a}(12轮) B={session_b}(10轮) C={session_c}(10轮) ==="
+        )
+
+        print("\n=== retract 事实 → 同 session 覆盖区间视图标 stale 并幂等入队 ===")
+        retract_obj = f"{prefix}苹果"
+        async with connection() as conn:
+            seed = await profile.resolve(
+                [
+                    profile.FactCandidate(
+                        "user",
+                        "likes",
+                        retract_obj,
+                        turns_a[6],
+                        f"我喜欢{retract_obj}",
+                    )
+                ],
+                conn,
+            )
+        fact_id = seed.added_ids[0]
+        async with connection() as conn:
+            retract_result = await profile.resolve(
+                [
+                    profile.FactCandidate(
+                        "user",
+                        "likes",
+                        retract_obj,
+                        turns_a[6],
+                        f"我不吃{retract_obj}了",
+                    )
+                ],
+                conn,
+            )
+        print(f"  fact_id={fact_id} retract.deleted_ids={retract_result.deleted_ids}")
+        a_summaries = await view_rows("summaries", session_a)
+        a_reflections = await view_rows("reflections", session_a)
+        b_summaries = await view_rows("summaries", session_b)
+        b_reflections = await view_rows("reflections", session_b)
+        print(
+            f"  A summary={a_summaries[0][3:]} reflection={a_reflections[0][3:]}；"
+            f"B summary stale={b_summaries[0][3]} reflection stale={b_reflections[0][3]}"
+        )
+        if (
+            not a_summaries
+            or not a_reflections
+            or not a_summaries[0][3]
+            or a_summaries[0][4] != fact_id
+            or not a_reflections[0][3]
+            or a_reflections[0][4] != fact_id
+        ):
+            failures.append(
+                "retract 后 A 的 summary/reflection 未标 stale 或 stale_reason 不对"
+            )
+        if b_summaries[0][3] or b_reflections[0][3]:
+            failures.append("跨 session 同 turn_index 的视图被误标 stale")
+
+        a_jobs = await session_jobs(session_a)
+        print(f"  A 重算任务={a_jobs}")
+        tasks_a = {row[0]: row for row in a_jobs}
+        if set(tasks_a) != {"summarize", "reflect"} or any(
+            row[1] != "pending" or row[2:] != (1, 10, turns_a[6]) for row in a_jobs
+        ):
+            failures.append("stale 传播未按 V24 range 幂等入队 summarize/reflect")
+        for task in ("summarize", "reflect"):
+            before = [row for row in a_jobs if row[0] == task]
+            await jobs.enqueue_recompute(session_a, task, 1, 10)
+            after = await session_jobs(session_a)
+            same = [row for row in after if row[0] == task]
+            if len(before) != 1 or len(same) != 1:
+                failures.append(f"enqueue_recompute({task}) 产生了第二行")
+        affected = await jobs.propagate_stale(fact_id)
+        a_jobs_again = await session_jobs(session_a)
+        print(f"  重复 propagate_stale 返回={affected} 任务行数={len(a_jobs_again)}")
+        if affected < 2 or len(a_jobs_again) != 2:
+            failures.append("重复 propagate_stale 幂等性不符")
+
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "UPDATE memory_jobs SET status = 'done', error = NULL "
+                "WHERE session_id = %s AND task_type = 'summarize'",
+                (session_a,),
+            )
+        await jobs.enqueue_recompute(session_a, "summarize", 1, 10)
+        re_jobs = {row[0]: row[1] for row in await session_jobs(session_a)}
+        print(f"  done 旧任务再次 enqueue_recompute 后状态={re_jobs}")
+        if re_jobs.get("summarize") != "pending" or len(re_jobs) != 2:
+            failures.append("enqueue_recompute 未把已 done 的旧重算任务复位 pending")
+
+        print("\n=== supersede 事实 → 旧 fact 触发 stale ===")
+        city_old = f"{prefix}成都"
+        city_new = f"{prefix}重庆"
+        async with connection() as conn:
+            old_res = await profile.resolve(
+                [
+                    profile.FactCandidate(
+                        "user", "city", city_old, turns_c[4], "我住在探针成都"
+                    )
+                ],
+                conn,
+            )
+            new_res = await profile.resolve(
+                [
+                    profile.FactCandidate(
+                        "user", "city", city_new, turns_c[4], "我搬到探针重庆了"
+                    )
+                ],
+                conn,
+            )
+        old_city_id = old_res.added_ids[0]
+        c_summaries = await view_rows("summaries", session_c)
+        c_reflections = await view_rows("reflections", session_c)
+        print(
+            f"  supersede old_fact={old_city_id} new={new_res.updated_ids}；"
+            f"C summary={c_summaries[0][3:]} reflection={c_reflections[0][3:]}"
+        )
+        if (
+            not c_summaries[0][3]
+            or c_summaries[0][4] != old_city_id
+            or not c_reflections[0][3]
+            or c_reflections[0][4] != old_city_id
+        ):
+            failures.append("supersede 旧 fact 未传播 stale 到 C 的视图")
+
+        print("\n=== 三层共用标注文案 ===")
+        print(
+            f"  STALE_ANNOTATION == CHUNK_ANNOTATION: "
+            f"{jobs.STALE_ANNOTATION == episodic.CHUNK_ANNOTATION}；"
+            f"文案={jobs.STALE_ANNOTATION!r}"
+        )
+        if (
+            jobs.STALE_ANNOTATION != episodic.CHUNK_ANNOTATION
+            or "以当前档案为准" not in jobs.STALE_ANNOTATION
+        ):
+            failures.append("三层 stale 标注文案未共用同一常量")
+
+        print("\n=== worker 重算完成后 stale 归零 ===")
+        fake_content = json.dumps(
+            {
+                "topic": "重算话题",
+                "open_items": "无",
+                "tone": "平稳",
+                "content": "重算画像",
+            },
+            ensure_ascii=False,
+        )
+
+        class _FakeMessage:
+            def __init__(self, content: str) -> None:
+                self.content = content
+
+        class _FakeChoice:
+            def __init__(self, content: str) -> None:
+                self.message = _FakeMessage(content)
+                self.finish_reason = "stop"
+
+        class _FakeResponse:
+            def __init__(self, content: str) -> None:
+                self.choices = [_FakeChoice(content)]
+                self.usage = SimpleNamespace(
+                    completion_tokens_details=None, completion_tokens=60
+                )
+
+        class _FakeCompletions:
+            def __init__(self, content: str) -> None:
+                self.content = content
+                self.calls = 0
+
+            async def create(self, **kwargs: Any) -> Any:
+                self.calls += 1
+                return _FakeResponse(self.content)
+
+        class _FakeDeepSeek:
+            def __init__(self, content: str) -> None:
+                self.chat = SimpleNamespace(completions=_FakeCompletions(content))
+
+        fake_ds = _FakeDeepSeek(fake_content)
+        original_summary_factory = short_term.make_deepseek_client
+        original_reflection_factory = reflection.make_deepseek_client
+        short_term.make_deepseek_client = lambda cfg: fake_ds
+        reflection.make_deepseek_client = lambda cfg: fake_ds
+        try:
+            await pipeline.run_worker(drain=True)
+        finally:
+            short_term.make_deepseek_client = original_summary_factory
+            reflection.make_deepseek_client = original_reflection_factory
+
+        stale_counts: dict[str, int] = {}
+        for table in ("summaries", "reflections"):
+            async with connection() as conn, conn.cursor() as cur:
+                await cur.execute(
+                    f"SELECT count(*) FROM {table} WHERE session_id = ANY(%s) "
+                    "AND stale = true",
+                    (session_ids,),
+                )
+                stale_counts[table] = int((await cur.fetchone())[0])
+        a_summaries_after = await view_rows("summaries", session_a)
+        a_reflections_after = await view_rows("reflections", session_a)
+        c_summaries_after = await view_rows("summaries", session_c)
+        c_reflections_after = await view_rows("reflections", session_c)
+        b_summaries_after = await view_rows("summaries", session_b)
+        jobs_a_after = await session_jobs(session_a)
+        print(
+            f"  stale 残留={stale_counts} fake LLM 调用={fake_ds.chat.completions.calls}"
+        )
+        print(f"  A summaries={a_summaries_after} A reflections={a_reflections_after}")
+        print(
+            f"  C summaries={c_summaries_after} C reflections={c_reflections_after}；"
+            f"B summaries={b_summaries_after}"
+        )
+        print(f"  A 重算后任务状态={jobs_a_after}")
+        if any(stale_counts.values()):
+            failures.append(f"重算完成后仍有 stale 残留：{stale_counts}")
+        if (
+            len(a_summaries_after) < 2
+            or a_summaries_after[-1][0] < 2
+            or a_summaries_after[-1][3]
+            or not all(not row[3] and row[4] is None for row in a_summaries_after)
+        ):
+            failures.append("A summary 重算新版本或旧 stale 清零不符")
+        if (
+            len(a_reflections_after) < 2
+            or a_reflections_after[-1][0] < 2
+            or not all(not row[3] and row[4] is None for row in a_reflections_after)
+        ):
+            failures.append("A reflection 重算新版本或旧 stale 清零不符")
+        if len(c_summaries_after) < 2 or len(c_reflections_after) < 2:
+            failures.append("C（supersede 场景）未被 worker 重算")
+        if any(row[1] != "done" for row in jobs_a_after):
+            failures.append("A 重算任务未执行到 done")
+        if fake_ds.chat.completions.calls < 4:
+            failures.append(
+                f"重算 LLM 调用次数 {fake_ds.chat.completions.calls}，期望至少 4"
+            )
+    finally:
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT id FROM facts WHERE object LIKE %s", (prefix_pattern,)
+            )
+            cleanup_fact_ids = [int(row[0]) for row in await cur.fetchall()]
+            if cleanup_fact_ids:
+                await cur.execute(
+                    "UPDATE facts SET supersedes_id = NULL "
+                    "WHERE id = ANY(%s) OR supersedes_id = ANY(%s)",
+                    (cleanup_fact_ids, cleanup_fact_ids),
+                )
+                await cur.execute(
+                    "DELETE FROM facts WHERE id = ANY(%s)", (cleanup_fact_ids,)
+                )
+            if session_ids:
+                await cur.execute(
+                    "DELETE FROM sessions WHERE id = ANY(%s)", (session_ids,)
+                )
+            await cur.execute(
+                "SELECT count(*) FROM facts WHERE object LIKE %s", (prefix_pattern,)
+            )
+            fact_residue = int((await cur.fetchone())[0])
+            if session_ids:
+                await cur.execute(
+                    "SELECT count(*) FROM memory_jobs WHERE session_id = ANY(%s)",
+                    (session_ids,),
+                )
+                job_residue = int((await cur.fetchone())[0])
+                await cur.execute(
+                    "SELECT count(*) FROM summaries WHERE session_id = ANY(%s)",
+                    (session_ids,),
+                )
+                summary_residue = int((await cur.fetchone())[0])
+                await cur.execute(
+                    "SELECT count(*) FROM reflections WHERE session_id = ANY(%s)",
+                    (session_ids,),
+                )
+                reflection_residue = int((await cur.fetchone())[0])
+            else:
+                job_residue = summary_residue = reflection_residue = 0
+        print(
+            f"\n  cleanup：facts 残留 {fact_residue} 行、jobs 残留 {job_residue} 行、"
+            f"summaries 残留 {summary_residue} 行、reflections 残留 {reflection_residue} 行"
+        )
+        if fact_residue or job_residue or summary_residue or reflection_residue:
+            failures.append("stale 探针清理不完整")
+
+    print("\n=== 断言结果 ===")
+    if failures:
+        for failure in failures:
+            print(f"  FAIL {failure}")
+        return 1
+    print("  全部通过")
+    return 0
+
+
 PROBES = {
     "deepseek": probe_deepseek,
     "embedding": probe_embedding,
@@ -4310,6 +4705,7 @@ PROBES = {
     "short_term": probe_short_term,
     "reflection": probe_reflection,
     "pipeline": probe_pipeline,
+    "stale": probe_stale,
 }
 
 

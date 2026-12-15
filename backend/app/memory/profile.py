@@ -25,6 +25,7 @@ from app.clients import make_deepseek_client, make_milvus_client
 from app.config import get_settings
 from app.db import connection, transaction
 from app.embedding import embed_texts
+from app.memory import jobs
 from app.text_norm import build_text_raw
 
 logger = logging.getLogger(__name__)
@@ -786,6 +787,9 @@ async def apply_resolve(
                 prepared.decisions,
                 result,
             )
+        # §5.8：retract / supersede 后在同一事务内传播失效并幂等入队重算
+        for fact_id in result.changed_fact_ids:
+            await jobs.propagate_stale_in_tx(conn, fact_id)
     for action in result.actions:
         logger.info(
             "resolve action=%s source=%s fact_id=%s superseded_id=%s reason=%s",
