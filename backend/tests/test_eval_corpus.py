@@ -208,6 +208,15 @@ def test_fact_query_turn_must_contain_object(dataset):
     assert any("原文不含 expected_fact.object" in error for error in errors)
 
 
+def _replace_dialogue(corpus, dialogue_id, **changes):
+    return [
+        replace(dialogue, **changes)
+        if dialogue.dialogue_id == dialogue_id
+        else dialogue
+        for dialogue in corpus
+    ]
+
+
 def test_time_expr_tags_match_parser_and_offsets(dataset):
     corpus, fact_labels, query_labels = dataset
     llm_query = next(q for q in query_labels if q.query_id == "d11_time_complex")
@@ -215,16 +224,17 @@ def test_time_expr_tags_match_parser_and_offsets(dataset):
         q for q in query_labels if q.query_id != llm_query.query_id
     ]
     errors = metrics.validate_dataset(corpus, fact_labels, mutated)
-    assert any("time_expr_rule 查询缺少 turn_day_offsets" in error for error in errors)
+    assert any("确定性解析器返回 None" in error for error in errors)
 
-    movie = next(q for q in query_labels if q.query_id == "d05_movie")
-    wrong_offsets = replace(movie, turn_day_offsets=(0,) * 10)
-    mutated = [wrong_offsets] + [
-        q for q in query_labels if q.query_id != movie.query_id
-    ]
-    errors = metrics.validate_dataset(corpus, fact_labels, mutated)
+    wrong_offsets = _replace_dialogue(corpus, "D05", turn_day_offsets=(0,) * 10)
+    errors = metrics.validate_dataset(wrong_offsets, fact_labels, query_labels)
     assert any("不在时间窗内" in error for error in errors)
 
+    missing_offsets = _replace_dialogue(corpus, "D05", turn_day_offsets=None)
+    errors = metrics.validate_dataset(missing_offsets, fact_labels, query_labels)
+    assert any("缺少 turn_day_offsets" in error for error in errors)
+
+    movie = next(q for q in query_labels if q.query_id == "d05_movie")
     rule_as_llm = replace(movie, tags=("time_expr", "time_expr_llm"))
     mutated = [rule_as_llm] + [q for q in query_labels if q.query_id != movie.query_id]
     errors = metrics.validate_dataset(corpus, fact_labels, mutated)
@@ -279,3 +289,41 @@ def test_duplicate_expected_fact_and_turn_ids(dataset):
     mutated = [dup_query] + [q for q in query_labels if q.query_id != query.query_id]
     errors = metrics.validate_dataset(corpus, fact_labels, mutated)
     assert any("expected_turn_ids 含重复项" in error for error in errors)
+
+
+def test_injection_rank_matches_prompt_sort_key(dataset):
+    from datetime import UTC, datetime, timedelta
+
+    from app import predicates, prompt
+
+    corpus, fact_labels, query_labels = dataset
+    stats = metrics.dataset_stats(corpus, fact_labels, query_labels)
+    final_active = stats["final_active_by_dialogue"]["D04"]
+    target = metrics.FactTriple("user.friend.阿甲", "likes", "下棋")
+    assert (
+        metrics.injection_rank_at_end("D04", stats["final_active_by_dialogue"], target)
+        == 81
+    )
+
+    base = datetime(2026, 1, 1, tzinfo=UTC)
+    entries = []
+    for turn_index, seq, subject, predicate, obj in final_active:
+        predicate_entry = predicates.get_predicate(predicate)
+        assert predicate_entry is not None
+        row = prompt.FactRow(
+            id=seq,
+            subject=subject,
+            predicate=predicate,
+            object=obj,
+            last_confirmed_at=base + timedelta(days=turn_index),
+            recall_count=0,
+        )
+        entries.append(
+            (row, predicate_entry, predicates.render_fact(subject, predicate, obj))
+        )
+    ordered = sorted(entries, key=prompt._fact_sort_key)
+    assert (
+        ordered[80][0].subject,
+        ordered[80][0].predicate,
+        ordered[80][0].object,
+    ) == ("user.friend.阿甲", "likes", "下棋")

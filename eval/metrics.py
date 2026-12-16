@@ -6,17 +6,19 @@
 
 文件约定（V69）：
 - `eval/corpus/dialogues.jsonl`：每行
-  `{dialogue_id, split: "dev"|"heldout", tags, turns: [{turn_index, user, assistant}]}`
+  `{dialogue_id, split: "dev"|"heldout", tags, turns: [{turn_index, user, assistant}], turn_day_offsets?: [...]}`
+  可选 `turn_day_offsets` 与对话轮数等长：第 i 轮相对评测当天（now）的创建时间偏移天数
+  （0 = 当天、-1 = 昨天、-2 = 前天、-7 = 上周同一天），一段对话只有一条统一时间线；
+  引用该对话的 `time_expr_rule` 查询要求对话提供该字段、且 `expected_turn_ids` 对应轮次落入
+  `parse_time_window(query)` 窗口内（`time_chat_regression` 要求全部轮次在窗口内）；
+  `time_expr_llm` 查询必须被判为规则解析器返回 None。
 - `eval/labels/facts.jsonl`：每行
   `{dialogue_id, turn_index, expected_facts: [{subject, predicate, object, action}], forbidden_facts: [{subject, predicate, object}]}`
   `action ∈ {add, update, confirm, retract}`；每段对话每一轮都必须有一条标注。
 - `eval/labels/queries.jsonl`：每行
-  `{query_id, dialogue_id, split, query, target_kind: "chunk"|"fact", expected_turn_ids: [...], expected_fact: {...}|null, tags: [...], turn_day_offsets?: [...]}`
-  `chunk` 查询要求 `expected_fact == null`；`fact` 查询要求 `expected_fact` 非空。
-  可选 `turn_day_offsets` 与对话轮数等长：第 i 轮相对评测当天（now）的创建时间偏移天数
-  （0 = 当天、-1 = 昨天、-2 = 前天、-7 = 上周同一天）；所有 `time_expr_rule` 查询必须提供，
-  且 `expected_turn_ids` 对应轮次落入 `parse_time_window(query)` 窗口内（`time_chat_regression`
-  要求全部轮次在窗口内）；`time_expr_llm` 查询必须被判为规则解析器返回 None。
+  `{query_id, dialogue_id, split, query, target_kind: "chunk"|"fact", expected_turn_ids: [...], expected_fact: {...}|null, tags: [...]}`
+  `chunk` 查询要求 `expected_fact == null`；`fact` 查询要求 `expected_fact` 非空且对象出现在
+  `expected_turn_ids` 的 user 原文中。
 
 约束：语料全部合成，不得出现手机号 / 邮箱 / 身份证号等真实信息模式；`heldout` 查询恰好 10 条，
 不参与任何调参；回归 tag 与负例/冲突条数下限见 `validate_dataset`。本文件在 T6.1 只提供
@@ -99,6 +101,7 @@ class Dialogue:
     split: str
     tags: tuple[str, ...]
     turns: tuple[Turn, ...]
+    turn_day_offsets: tuple[int, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -134,7 +137,6 @@ class QueryLabel:
     expected_turn_ids: tuple[int, ...]
     expected_fact: FactTriple | None
     tags: tuple[str, ...]
-    turn_day_offsets: tuple[int, ...] | None = None
 
 
 def _load_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -232,12 +234,19 @@ def load_corpus(path: Path | None = None) -> list[Dialogue]:
                     assistant=_require_str(raw_turn, "assistant", turn_where),
                 )
             )
+        raw_offsets = row.get("turn_day_offsets")
+        offsets = (
+            None
+            if raw_offsets is None
+            else tuple(_require_int_list(row, "turn_day_offsets", where))
+        )
         dialogues.append(
             Dialogue(
                 dialogue_id=_require_str(row, "dialogue_id", where),
                 split=_require_str(row, "split", where),
                 tags=tuple(_require_str_list(row, "tags", where)),
                 turns=tuple(turns),
+                turn_day_offsets=offsets,
             )
         )
     return dialogues
@@ -286,12 +295,10 @@ def load_query_labels(path: Path | None = None) -> list[QueryLabel]:
             if raw_fact is None
             else _parse_triple(raw_fact, f"{where} expected_fact")
         )
-        raw_offsets = row.get("turn_day_offsets")
-        offsets = (
-            None
-            if raw_offsets is None
-            else tuple(_require_int_list(row, "turn_day_offsets", where))
-        )
+        if "turn_day_offsets" in row:
+            raise DatasetError(
+                f"{where} turn_day_offsets 属于 dialogues.jsonl（对话层级）"
+            )
         labels.append(
             QueryLabel(
                 query_id=_require_str(row, "query_id", where),
@@ -304,7 +311,6 @@ def load_query_labels(path: Path | None = None) -> list[QueryLabel]:
                 ),
                 expected_fact=expected_fact,
                 tags=tuple(_require_str_list(row, "tags", where)),
-                turn_day_offsets=offsets,
             )
         )
     return labels
@@ -482,7 +488,12 @@ def dataset_stats(
     )
     max_dialogue = max(max_active, key=lambda key: max_active[key], default=None)
 
-    forbidden_total = sum(len(label.forbidden_facts) for label in dev_fact_labels)
+    forbidden_keys = {
+        (label.dialogue_id, forbidden.subject, forbidden.predicate, forbidden.object)
+        for label in dev_fact_labels
+        for forbidden in label.forbidden_facts
+    }
+    forbidden_total = len(forbidden_keys)
     chitchat_turns = sum(1 for label in dev_fact_labels if not label.expected_facts)
     time_expr_queries = sum(1 for q in dev_queries if "time_expr" in q.tags)
     conflict_action_turns = len([turn for turn in conflict_turns if turn[0] in dev_ids])
@@ -556,6 +567,14 @@ def validate_dataset(
                 )
         elif not 6 <= turn_count <= 12:
             errors.append(f"{dialogue.dialogue_id} 轮数 {turn_count} 不在 6–12 内")
+        if (
+            dialogue.turn_day_offsets is not None
+            and len(dialogue.turn_day_offsets) != turn_count
+        ):
+            errors.append(
+                f"{dialogue.dialogue_id} turn_day_offsets 长度 "
+                f"{len(dialogue.turn_day_offsets)} 与对话轮数 {turn_count} 不一致"
+            )
         for turn in dialogue.turns:
             for field_name, text in (
                 ("user", turn.user),
@@ -692,16 +711,7 @@ def validate_dataset(
                         f"{where} expected_turn_ids={list(query.expected_turn_ids)} "
                         f"的原文不含 expected_fact.object：{query.expected_fact.object}"
                     )
-        offsets = query.turn_day_offsets
-        if offsets is not None:
-            if dialogue is not None and len(offsets) != len(dialogue.turns):
-                errors.append(
-                    f"{where} turn_day_offsets 长度 {len(offsets)} 与对话轮数 {len(dialogue.turns)} 不一致"
-                )
-            if "time_expr_rule" not in query.tags:
-                errors.append(
-                    f"{where} 只有 time_expr_rule 查询应提供 turn_day_offsets"
-                )
+        offsets = dialogue.turn_day_offsets if dialogue is not None else None
         if "time_expr_rule" in query.tags or "time_expr_llm" in query.tags:
             window = parse_time_window(query.query, _VALIDATION_NOW)
             if "time_expr_rule" in query.tags:
@@ -710,7 +720,9 @@ def validate_dataset(
                         f"{where} 标为 time_expr_rule 但确定性解析器返回 None"
                     )
                 if offsets is None:
-                    errors.append(f"{where} time_expr_rule 查询缺少 turn_day_offsets")
+                    errors.append(
+                        f"{where} 引用对话缺少 turn_day_offsets（time_expr_rule 查询必备）"
+                    )
                 elif dialogue is not None and len(offsets) == len(dialogue.turns):
                     indexed_offsets = list(enumerate(offsets, start=1))
 
@@ -851,7 +863,7 @@ def format_report(stats: dict[str, Any], errors: list[str]) -> str:
             f"合计={stats['negatives']['total']}"
         ),
         (
-            "更新/冲突（dev，不同条目）："
+            "更新/冲突（dev，冲突动作回合 + 时间查询）："
             f"update={stats['conflicts']['update']}，"
             f"retract={stats['conflicts']['retract']}，"
             f"confirm={stats['conflicts']['confirm']}，"
