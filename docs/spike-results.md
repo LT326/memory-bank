@@ -279,7 +279,7 @@ DETAIL:  Only roles with the SUPERUSER attribute may change the SUPERUSER attrib
 | no-profile pinned-only retrieval_any hit@1 / hit@k(5) | 0.884 / 1.000 | n=43；profile hit@1 / hit@k(5)=0.077 / 0.154（n=26）；验收 1/3 同为 3/3 hit@5 |
 | V40 无 dense 命中进入 top-5 占比 | 0.000 | 0 / 215 top-k 召回候选 |
 
-抽取 3 条 fp 明细（均属 T6.1 标注歧义 → §C V79，未改语料）：D02#6 `dislikes 苹果相关甜点`、D07#1 `likes 牛油锅底`、D11#8 `user.mother likes 桂花糕`（另一次复跑还出现 D11#1 `user.sister name 小雨`，说明标注歧义会随 LLM 抽取波动命中）。
+抽取 3 条 fp 明细（均属 T6.1 标注歧义 → §C V79，未改语料）：D02#6 `dislikes 苹果相关的甜点`、D07#1 `likes 牛油锅底`、D11#8 `user.mother likes 桂花糕`（另一次复跑还出现 D11#1 `user.sister name 小雨`，说明标注歧义会随 LLM 抽取波动命中）。
 误记 2 条明细：D02#6 与 D11#8 两条空预期轮被抽取为 active fact；被否定/替代的旧事实（D02 `likes 苹果`、D10 `dislikes 熬夜`）均已正确 retract，不再 active。
 
 ### 回归断言（7 条，全 PASS）
