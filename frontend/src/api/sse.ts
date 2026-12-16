@@ -184,11 +184,19 @@ export async function streamChat(
   const decoder = new TextDecoder("utf-8");
   try {
     while (true) {
-      const { done, value } = await reader.read();
-      if (done) {
+      let chunk: ReadableStreamReadResult<Uint8Array>;
+      try {
+        chunk = await reader.read();
+      } catch (error) {
+        if (isAbortError(error)) {
+          throw error;
+        }
+        throw new ChatStreamInterruptedError();
+      }
+      if (chunk.done) {
         break;
       }
-      parser.push(decoder.decode(value, { stream: true }));
+      parser.push(decoder.decode(chunk.value, { stream: true }));
     }
     const tail = decoder.decode();
     if (tail) {

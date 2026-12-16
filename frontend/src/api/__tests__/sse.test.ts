@@ -39,6 +39,27 @@ function errorResponse(status: number, statusText: string, body: unknown): Respo
   } as unknown as Response;
 }
 
+function brokenStreamResponse(firstChunk: string, readError: unknown): Response {
+  const encoded = encoder.encode(firstChunk);
+  let sent = false;
+  const body = {
+    getReader() {
+      return {
+        async read() {
+          if (!sent) {
+            sent = true;
+            return { done: false, value: encoded };
+          }
+          throw readError;
+        },
+        async cancel() {},
+        releaseLock() {},
+      };
+    },
+  };
+  return { ok: true, status: 200, statusText: "OK", body } as unknown as Response;
+}
+
 function parseAll(chunks: string[]): Array<[string, unknown]> {
   const events: Array<[string, unknown]> = [];
   const parser = createSseParser((event, data) => events.push([event, data]));
@@ -250,6 +271,26 @@ describe("streamChat", () => {
       ChatStreamInterruptedError,
     );
     expect(onContent).toHaveBeenCalledWith({ delta: "半截" });
+  });
+
+  it("读流中途传输异常按连接中断抛错", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        brokenStreamResponse('event: content\ndata: {"delta":"半截"}\n\n', new TypeError("network error")),
+      ),
+    );
+    const onContent = vi.fn();
+    await expect(streamChat({ message: "hi" }, { onContent })).rejects.toBeInstanceOf(
+      ChatStreamInterruptedError,
+    );
+    expect(onContent).toHaveBeenCalledWith({ delta: "半截" });
+  });
+
+  it("读流中途 AbortError 原样抛出", async () => {
+    const abortError = new DOMException("aborted", "AbortError");
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(brokenStreamResponse("", abortError)));
+    await expect(streamChat({ message: "hi" }, {})).rejects.toBe(abortError);
   });
 
   it("error 事件视为终态，流结束后不再抛中断错", async () => {

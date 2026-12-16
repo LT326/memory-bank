@@ -221,6 +221,28 @@ function cleanupSessions(sessionIds) {
   return JSON.parse(lines[lines.length - 1]);
 }
 
+async function waitForNewSessionId(existingIds, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const response = await fetch(`${BACKEND_TARGET}/api/sessions`, {
+        signal: AbortSignal.timeout(3000),
+      });
+      if (response.ok) {
+        const body = await response.json();
+        const created = (body.items ?? []).find((item) => !existingIds.includes(item.id));
+        if (created) {
+          return created.id;
+        }
+      }
+    } catch {
+      // 继续轮询
+    }
+    await sleep(100);
+  }
+  return null;
+}
+
 async function waitForTurnJobsDone(sessionId, timeoutMs = 120000) {
   const deadline = Date.now() + timeoutMs;
   let last = [];
@@ -318,6 +340,12 @@ async function probeChat({ browser }) {
       "会话列表与 persona 初始加载完成",
     );
     const baselineSessions = await page.locator('[data-testid="session-item"]').count();
+    const baselineSessionIds = await fetch(`${BACKEND_TARGET}/api/sessions`, {
+      signal: AbortSignal.timeout(3000),
+    })
+      .then((response) => response.json())
+      .then((body) => (body.items ?? []).map((item) => item.id))
+      .catch(() => []);
 
     const toggle = page.locator('[data-testid="thinking-toggle"]');
     if (await toggle.isChecked()) {
@@ -326,6 +354,11 @@ async function probeChat({ browser }) {
     await installChatRecorder(page);
     await page.fill('[data-testid="chat-input"]', "你好，请用一句话回复我。");
     await page.press('[data-testid="chat-input"]', "Enter");
+
+    const createdSessionId = await waitForNewSessionId(baselineSessionIds, 15000);
+    if (createdSessionId !== null) {
+      sessionId = createdSessionId;
+    }
 
     await waitForPage(
       page,
