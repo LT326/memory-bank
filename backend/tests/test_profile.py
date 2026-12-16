@@ -23,6 +23,13 @@ def _candidate(**overrides: object) -> profile.FactCandidate:
     return profile.FactCandidate(**values)  # type: ignore[arg-type]
 
 
+def test_build_prompt_mentions_negation_candidates():
+    prompt = profile._build_prompt("我现在不讨厌熬夜了，作息调整过来了。")
+    assert "否定" in prompt
+    assert "不再吃" in prompt
+    assert "不讨厌" in prompt
+
+
 def test_validate_candidate_normalizes_vocabulary_subject_and_object():
     validated = profile.validate_candidate(
         _candidate(predicate="喜欢", object="  Banana ", evidence_quote=" 香蕉 ")

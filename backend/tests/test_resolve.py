@@ -14,6 +14,10 @@ def test_classify_expression_high_precision_negation():
         "我戒了烟",
         "我现在不吃苹果了",
         "我已经戒了游戏",
+        "我再也不吃苹果了",
+        "我再也不吃苹果了，苹果让我胃疼",
+        "我现在不讨厌熬夜了",
+        "我再不吃甜食了",
     ):
         assert profile.classify_expression(quote) == "negation", quote
 
