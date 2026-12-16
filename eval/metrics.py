@@ -727,7 +727,7 @@ def validate_dataset(
         )
         if "time_expr_rule" in query.tags or "time_expr_llm" in query.tags:
             window = parse_time_window(query.query, _VALIDATION_NOW)
-            if offsets is None:
+            if dialogue is not None and offsets is None:
                 errors.append(f"{where} 引用对话缺少 turn_day_offsets（时间查询必备）")
             if "time_expr_rule" in query.tags:
                 if window is None:
