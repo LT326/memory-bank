@@ -1,8 +1,9 @@
-"""eval 语料/标注加载、schema 校验与覆盖统计（T6.1，方案 §10.1，§C V69）。
+"""eval 语料校验、记忆质量评测与死代码检测（T6.1/T6.2，方案 §10.1，§C V69–V71）。
 
 用法（工作目录 `backend/`）：
 
     uv run python ../eval/metrics.py --validate
+    uv run python ../eval/metrics.py --run --split dev [--no-profile-injection full|pinned-only]
 
 文件约定（V69）：
 - `eval/corpus/dialogues.jsonl`：每行
@@ -21,9 +22,10 @@
   `chunk` 查询要求 `expected_fact == null`；`fact` 查询要求 `expected_fact` 非空且对象出现在
   `expected_turn_ids` 的 user 原文中。
 
-约束：语料全部合成，不得出现手机号 / 邮箱 / 身份证号等真实信息模式；`heldout` 查询恰好 10 条，
-不参与任何调参；回归 tag 与负例/冲突条数下限见 `validate_dataset`。本文件在 T6.1 只提供
-`--validate`，指标计算与真库评测驱动由 T6.2 补齐。
+`--run`（T6.2）：真库/真 Milvus/真 LLM 逐段运行评测（隔离与清理见 V70），输出抽取
+precision/recall、误记率、profile/chunk 两路径 hit@1/hit@k、no-profile-injection 两档、
+7 条回归断言、V40/V42 统计、8 个死代码机制开/关差异比例（V71）；原始分数与逐条判决落
+`data/eval/<run_id>-<split>.json`。`--validate` 只做语料/标注校验、不连任何服务。
 """
 
 from __future__ import annotations
@@ -968,6 +970,32 @@ def compute_false_memory_rate(violations: int, negative_cases: int) -> dict[str,
         "violations": int(violations),
         "n": int(negative_cases),
         "rate": _rate(violations, negative_cases),
+    }
+
+
+def compute_false_memory_violations(
+    fact_rows: Sequence[tuple[int, str, str, str, str, int]],
+    chitchat_turn_ids: set[int],
+    forbidden_triples: set[FactKey],
+    active_facts: set[FactKey],
+) -> dict[str, int]:
+    """只统计当前 active 的误记（按 active fact 三元组去重）。
+
+    违反任一负例条件（evidence 来自空预期轮，或三元组属于 forbidden 旧事实）的 active
+    fact 只计一次；fact_rows 每项为 `(id, subject, predicate, object, status, evidence_turn_id)`。
+    """
+    active_rows = [row for row in fact_rows if row[4] == "active"]
+    chitchat_triples = {
+        (row[1], row[2], row[3])
+        for row in active_rows
+        if int(row[5]) in chitchat_turn_ids
+    }
+    forbidden_active_triples = forbidden_triples & active_facts
+    violating = chitchat_triples | forbidden_active_triples
+    return {
+        "chitchat_active": len(chitchat_triples),
+        "forbidden_active": len(forbidden_active_triples),
+        "total": len(violating),
     }
 
 
@@ -1966,8 +1994,8 @@ async def _prepare_eval_state(cfg: Any) -> dict[str, Any]:
     try:
         async with connection() as conn, conn.cursor() as cur:
             await cur.execute(
-                "SELECT id FROM sessions WHERE title LIKE %s ORDER BY id",
-                (f"{EVAL_TITLE_PREFIX}:%",),
+                "SELECT id FROM sessions WHERE starts_with(title, %s) ORDER BY id",
+                (f"{EVAL_TITLE_PREFIX}:",),
             )
             leftover_sessions = [int(row[0]) for row in await cur.fetchall()]
         for session_id in leftover_sessions:
@@ -2127,7 +2155,8 @@ def format_run_report(result: dict[str, Any]) -> str:
     )
     lines.append(f"原始分数与逐条判决：{result['raw_results_path']}")
     lines.append(
-        f"passed={result['passed']}；persona_unchanged={result['persona_unchanged']}"
+        f"passed={result['passed']}；persona_unchanged={result['persona_unchanged']}；"
+        f"job_failure_count={result.get('job_failure_count', 0)}"
     )
     return "\n".join(lines)
 
@@ -2278,10 +2307,12 @@ async def run_eval(
                         if not label.expected_facts
                         and label.turn_index in turn_ids_by_index
                     }
-                    false_memory_violations += sum(
-                        1 for row in fact_rows_all if int(row[5]) in chitchat_turn_ids
-                    )
-                    false_memory_violations += len(forbidden_triples & active_facts)
+                    false_memory_violations += compute_false_memory_violations(
+                        fact_rows_all,
+                        chitchat_turn_ids,
+                        forbidden_triples,
+                        active_facts,
+                    )["total"]
                     dialogue_state = {
                         "dialogue_id": dialogue.dialogue_id,
                         "session_id": session_id,
@@ -2648,6 +2679,9 @@ async def run_eval(
         residual_clean = all(
             not any(residue.values()) for residue in cleanup_residues.values()
         )
+        job_failure_count = sum(
+            len(state.get("job_failures", [])) for state in dialogue_states.values()
+        )
         passed = True
         if split == "dev":
             passed = (
@@ -2655,6 +2689,7 @@ async def run_eval(
                 and dead_code["passed"]
                 and residual_clean
                 and persona_unchanged
+                and job_failure_count == 0
             )
         result: dict[str, Any] = {
             "run_id": run_id,
@@ -2695,6 +2730,7 @@ async def run_eval(
             "queries": query_results,
             "cleanup": cleanup_residues,
             "persona_unchanged": persona_unchanged,
+            "job_failure_count": job_failure_count,
             "passed": passed,
         }
         EVAL_RESULTS_DIR.mkdir(parents=True, exist_ok=True)

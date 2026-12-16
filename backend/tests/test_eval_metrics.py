@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import json
 import sys
+from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -412,3 +415,189 @@ def test_metrics_are_json_serializable():
     encoded = json.dumps(payload, ensure_ascii=False)
     assert "extraction" in encoded
     assert json.loads(encoded)["dead_code"]["ratio"] == 1.0
+
+
+def test_false_memory_violations_only_count_active():
+    rows = [
+        (1, "user", "likes", "苹果", "active", 10),
+        (2, "user", "dislikes", "苹果相关甜点", "active", 11),
+        (3, "user", "likes", "旧物", "retracted", 12),
+        (4, "user", "likes", "已替代", "superseded", 13),
+        (5, "user", "city", "旧城", "active", 10),
+    ]
+    result = metrics.compute_false_memory_violations(
+        rows,
+        chitchat_turn_ids={11, 12, 13},
+        forbidden_triples={("user", "likes", "苹果"), ("user", "city", "旧城")},
+        active_facts={
+            ("user", "likes", "苹果"),
+            ("user", "dislikes", "苹果相关甜点"),
+            ("user", "city", "旧城"),
+        },
+    )
+    # 苹果来自空预期轮且同时是 forbidden：total 去重后为 甜点/苹果/旧城 = 3
+    assert result == {"chitchat_active": 1, "forbidden_active": 2, "total": 3}
+
+
+class _FakeCursor:
+    def __init__(self, db):
+        self.db = db
+        self._rows: list = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+    async def execute(self, sql, params=None):
+        self.db.executed.append((sql, params))
+        for marker, rows in self.db.rows_by_marker.items():
+            if marker in sql:
+                self._rows = list(rows(params) if callable(rows) else rows)
+                return
+        if "count(*)" in sql:
+            self._rows = [(0,)]
+        else:
+            self._rows = []
+
+    async def fetchall(self):
+        return list(self._rows)
+
+    async def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+
+class _FakeConnection:
+    def __init__(self, db):
+        self.db = db
+
+    def cursor(self):
+        return _FakeCursor(self.db)
+
+
+class _FakeDb:
+    def __init__(self, rows_by_marker=None):
+        self.executed: list[tuple[str, object]] = []
+        self.rows_by_marker = rows_by_marker or {}
+
+
+class _FakeMilvus:
+    def __init__(self, query_results=None):
+        self.deleted: list[list[int]] = []
+        self.query_results = list(query_results or [])
+
+    def delete(self, collection_name, ids=None):
+        self.deleted.append(list(ids or []))
+
+    def query(self, **kwargs):
+        return self.query_results.pop(0) if self.query_results else []
+
+    def close(self):
+        return None
+
+
+def _patch_db(monkeypatch, db):
+    import app.clients
+    import app.db
+
+    conn = _FakeConnection(db)
+
+    @asynccontextmanager
+    async def fake_connection():
+        yield conn
+
+    @asynccontextmanager
+    async def fake_transaction(_conn):
+        yield _conn
+
+    monkeypatch.setattr(app.db, "connection", fake_connection)
+    monkeypatch.setattr(app.db, "transaction", fake_transaction)
+    fake_milvus_holder = {}
+
+    def fake_make_milvus_client(_cfg):
+        client = fake_milvus_holder["client"]
+        return client
+
+    monkeypatch.setattr(app.clients, "make_milvus_client", fake_make_milvus_client)
+    return fake_milvus_holder
+
+
+def test_cleanup_eval_session_deletes_pg_and_milvus(monkeypatch):
+    db = _FakeDb(
+        {
+            "SELECT id FROM turns WHERE session_id": [(11,)],
+            "SELECT id FROM chunks WHERE session_id": [(101,)],
+            "SELECT id FROM facts WHERE evidence_turn_id": [(201,)],
+        }
+    )
+    holder = _patch_db(monkeypatch, db)
+    milvus = _FakeMilvus()
+    holder["client"] = milvus
+    residue = asyncio.run(
+        metrics.cleanup_eval_session(
+            SimpleNamespace(milvus_collection="col"), session_id=7
+        )
+    )
+    assert all(value == 0 for value in residue.values())
+    assert milvus.deleted == [[101, 201]]
+    executed_sql = [sql for sql, _ in db.executed]
+    assert any(
+        "UPDATE summaries SET stale_reason = NULL" in sql for sql in executed_sql
+    )
+    assert any("DELETE FROM facts WHERE id = ANY" in sql for sql in executed_sql)
+    assert any("DELETE FROM sessions WHERE id" in sql for sql in executed_sql)
+
+
+def test_cleanup_eval_session_retries_leftover_milvus(monkeypatch):
+    db = _FakeDb(
+        {
+            "SELECT id FROM turns WHERE session_id": [(11,)],
+            "SELECT id FROM chunks WHERE session_id": [(101,)],
+            "SELECT id FROM facts WHERE evidence_turn_id": [(201,)],
+        }
+    )
+    holder = _patch_db(monkeypatch, db)
+    milvus = _FakeMilvus(query_results=[[{"pk": 999}], []])
+    holder["client"] = milvus
+    residue = asyncio.run(
+        metrics.cleanup_eval_session(
+            SimpleNamespace(milvus_collection="col"), session_id=7
+        )
+    )
+    assert residue["milvus"] == 0
+    assert milvus.deleted == [[101, 201], [999]]
+
+
+def test_prepare_eval_state_uses_starts_with_not_like(monkeypatch):
+    db = _FakeDb({"starts_with(title": []})
+    holder = _patch_db(monkeypatch, db)
+    holder["client"] = _FakeMilvus()
+    result = asyncio.run(
+        metrics._prepare_eval_state(SimpleNamespace(milvus_collection="col"))
+    )
+    executed_sql = [sql for sql, _ in db.executed]
+    assert any("starts_with(title" in sql for sql in executed_sql)
+    assert not any("LIKE" in sql for sql in executed_sql)
+    assert result["cleaned_leftover_sessions"] == []
+
+
+def test_assert_jobs_drained_pending_raises_and_failed_reported(monkeypatch):
+    db_pending = _FakeDb({"FROM memory_jobs": [("turn", "extract", "pending", None)]})
+    _patch_db(monkeypatch, db_pending)
+    with pytest.raises(RuntimeError, match="未排空"):
+        asyncio.run(metrics._assert_jobs_drained(1))
+
+    db_failed = _FakeDb(
+        {"FROM memory_jobs": [("turn", "resolve", "partial", "ExtractError: x")]}
+    )
+    _patch_db(monkeypatch, db_failed)
+    result = asyncio.run(metrics._assert_jobs_drained(1))
+    assert result["failed"] == [
+        {
+            "task_type": "turn",
+            "stage": "resolve",
+            "status": "partial",
+            "error": "ExtractError: x",
+        }
+    ]

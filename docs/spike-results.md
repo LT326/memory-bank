@@ -262,7 +262,7 @@ DETAIL:  Only roles with the SUPERUSER attribute may change the SUPERUSER attrib
 ## §T6.2 评测运行、V42/V43 实测与死代码检测（T6.2）
 
 - 时间：2026-12-16；命令（工作目录 `backend`）：`uv run python ../eval/metrics.py --run --split dev`
-- 最终通过运行 ID：`20261216-155505`；原始分数与逐条判决：`data/eval/20261216-155505-dev.json`（`data/` 已忽略）
+- 最终通过运行 ID：`20261216-161045`（审计修复后复跑）；原始分数与逐条判决：`data/eval/20261216-161045-dev.json`（`data/` 已忽略）
 - 隔离（V70）：每段对话独立建 `__eval__:<dialogue_id>:<run_id>` session，跑完单段即清理 PG（session 级联 + facts）与 Milvus 实体；入口先清理历史 `__eval__:*` 残留，并要求库/集合为空（仅 persona），否则中止不触碰已有数据
 - 结果：**通过（passed=True）**——7 条回归断言全 PASS、8 个死代码机制差异比例均 > 0、清理残留全 0、persona 未变；`--run --split dev` 退出码 0
 
@@ -270,17 +270,17 @@ DETAIL:  Only roles with the SUPERUSER attribute may change the SUPERUSER attrib
 
 | 指标 | 数值 | 样本量 / 说明 |
 |---|---|---|
-| 抽取 micro precision / recall | 0.963 / 1.000 | n_expected=103, n_actual=107, tp=103, fp=4, fn=0 |
-| 抽取 macro precision / recall | 0.897 / 1.000 | n_dialogues=12（空-空对话按完美弃权计） |
+| 抽取 micro precision / recall | 0.972 / 1.000 | n_expected=103, n_actual=106, tp=103, fp=3, fn=0 |
+| 抽取 macro precision / recall | 0.910 / 1.000 | n_dialogues=12（空-空对话按完美弃权计） |
 | 误记率 | 0.024 | violations=2 / n=83（75 空预期轮 + 8 被否定/替代旧事实） |
-| 检索 profile 档 hit@1 / hit@k(5) | 0.308 / 0.731 | n=26；目标 fact 进入档案段比例=0.962（25/26） |
+| 检索 profile 档 hit@1 / hit@k(5) | 0.346 / 0.731 | n=26；目标 fact 进入档案段比例=0.962（25/26） |
 | 检索 chunk 档 hit@1 / hit@k(5) | 0.765 / 1.000 | n=17 |
 | no-profile full retrieval_any hit@1 / hit@k(5) | 0.884 / 1.000 | n=43；验收 1（3/3 hit@5，均 rank=1）；验收 3（3/3 hit@5，均 rank=1） |
 | no-profile pinned-only retrieval_any hit@1 / hit@k(5) | 0.884 / 1.000 | n=43；profile hit@1 / hit@k(5)=0.077 / 0.154（n=26）；验收 1/3 同为 3/3 hit@5 |
 | V40 无 dense 命中进入 top-5 占比 | 0.000 | 0 / 215 top-k 召回候选 |
 
-抽取 4 条 fp 明细（均属 T6.1 标注歧义 → §C V79，未改语料）：D02#6 `dislikes 苹果相关甜点`、D07#1 `likes 牛油锅底`、D11#1 `user.sister name 小雨`、D11#8 `user.mother likes 桂花糕`。
-误记 2 条明细：D02#6 与 D11#8 两条空预期轮被抽取为 fact；被否定/替代的旧事实（D02 `likes 苹果`、D10 `dislikes 熬夜`）均已正确 retract，不再 active。
+抽取 3 条 fp 明细（均属 T6.1 标注歧义 → §C V79，未改语料）：D02#6 `dislikes 苹果相关甜点`、D07#1 `likes 牛油锅底`、D11#8 `user.mother likes 桂花糕`（另一次复跑还出现 D11#1 `user.sister name 小雨`，说明标注歧义会随 LLM 抽取波动命中）。
+误记 2 条明细：D02#6 与 D11#8 两条空预期轮被抽取为 active fact；被否定/替代的旧事实（D02 `likes 苹果`、D10 `dislikes 熬夜`）均已正确 retract，不再 active。
 
 ### 回归断言（7 条，全 PASS）
 
@@ -323,10 +323,10 @@ DETAIL:  Only roles with the SUPERUSER attribute may change the SUPERUSER attrib
 - 首跑 `20261216-154623`：6/7 回归 PASS，`soft_delete_chunk_annotation` FAIL（`d02_apple_chunk`、`d10_negation_chunk`）。按卡片失败处理停在 §C V78，未改冻结权重/RRF/打分公式。
 - 根因①：D02 T5「我再也不吃苹果了」抽取候选，但 `profile._NEGATION_PATTERNS` 只匹配“我现在/目前/已经?不(再)?…了”词序，不匹配“再也不…了”→ 判 `complex`，LLM 裁决判 `ADD dislikes 苹果` 而非 DELETE 旧 `likes 苹果`。
 - 根因②：D10 T7「我现在不讨厌熬夜了」抽取返回 `[]`，旧 `dislikes 熬夜` 从未进入消解故未撤回。
-- 用户裁决选 V78(a)：2026-12-16 修复 `backend/app/memory/profile.py`：① `_NEGATION_PATTERNS` 覆盖「不再/再也不/再不…」词序并把「讨厌」纳入否定动词；② `_build_prompt` 增加“否定/放弃/撤回句也要输出候选（predicate 用被否定信息对应谓词、object 为被否定事物）”指令；③ 否定分支仍走规则 DELETE 且不按原候选新增。补充 `tests/test_resolve.py` / `tests/test_profile.py` 单测。
-- 修复后复跑 `20261216-155505`：7 条回归全 PASS、死代码 8/8 > 0、清理全 0，`passed=True`。
+- 用户裁决选 V78(a)：2026-12-16 修复 `backend/app/memory/profile.py`：① `_NEGATION_PATTERNS` 覆盖「不再/再也不/再不…」词序并把「讨厌」纳入否定动词；② `_build_prompt` 增加“否定/放弃/撤回句也要输出候选（predicate 用被否定信息对应谓词、object 为被否定事物）”指令（根因②抽取空候选所需的最小 (b) 类 prompt 补充，随 (a) 实现一并落地）；③ 否定分支仍走规则 DELETE 且不按原候选新增。补充 `tests/test_resolve.py` / `tests/test_profile.py` 单测。
+- 修复后多次复跑均 `passed=True`（`20261216-155505`、`20261216-161045`；LLM 抽取仍有轻微随机波动，回归/死代码结论稳定）；审计修复后最终运行 `20261216-161045`：7 条回归全 PASS、死代码 8/8 > 0、清理全 0、`job_failure_count=0`。
 
 ### 结论
 
 - T6.2 评测驱动、指标、隔离清理、8 个死代码机制、V42/V43 实测全部通过并留有原始 JSON；V78 已按用户裁决修复并复跑通过。
-- §C V79（4 条标注歧义）仍开着：本轮未改 T6.1 标注/语料，按原标注计入 fp=4、误记 2/83。
+- §C V79（4 条标注歧义候选）仍开着：本轮未改 T6.1 标注/语料，按原标注计入 fp=3、误记 2/83（最终运行 `20261216-161045`）。
