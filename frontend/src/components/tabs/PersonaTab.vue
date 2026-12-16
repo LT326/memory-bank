@@ -58,12 +58,16 @@ onMounted(() => {
   void loadPersona();
 });
 
+function charLength(value: string): number {
+  return Array.from(value).length;
+}
+
 function validate(): string | null {
   const name = form.name.trim();
   if (!name) {
     return "名字不能为空";
   }
-  if (name.length > NAME_MAX) {
+  if (charLength(name) > NAME_MAX) {
     return `名字不能超过 ${NAME_MAX} 字`;
   }
   const fields: Array<{ label: string; value: string }> = [
@@ -75,7 +79,7 @@ function validate(): string | null {
     if (!field.value) {
       return `${field.label}不能为空`;
     }
-    if (field.value.length > FIELD_MAX) {
+    if (charLength(field.value) > FIELD_MAX) {
       return `${field.label}不能超过 ${FIELD_MAX} 字`;
     }
   }

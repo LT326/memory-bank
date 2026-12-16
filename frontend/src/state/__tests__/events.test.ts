@@ -259,6 +259,16 @@ describe("memoryStore events", () => {
       summary_version: null,
     });
     expect(memoryState.memoryFailure).toEqual({ turnId: 14, status: "partial" });
+
+    source.emit("memory_updated", {
+      turn_id: 14,
+      status: "done",
+      added: 1,
+      updated: 0,
+      retracted: 0,
+      summary_version: null,
+    });
+    expect(memoryState.memoryFailure).toBeNull();
     await flushPromises();
   });
 

@@ -287,6 +287,11 @@ export function applyMemoryUpdated(payload: MemoryUpdatedPayload): void {
       turnId: payload.turn_id,
       status: payload.status,
     };
+  } else if (
+    payload.status === "done" &&
+    memoryState.memoryFailure?.turnId === payload.turn_id
+  ) {
+    memoryState.memoryFailure = null;
   }
   void refreshAllForEvent(sessionState.currentSessionId);
 }

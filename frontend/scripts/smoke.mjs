@@ -1486,12 +1486,19 @@ async function probeEvents({ browser }) {
       .then((response) => response.json())
       .then((body) => (body.items ?? []).map((item) => item.id))
       .catch(() => []);
+    const baselineFactIds = await fetch(`${BACKEND_TARGET}/api/memory/profile?status=active`, {
+      signal: AbortSignal.timeout(3000),
+    })
+      .then((response) => response.json())
+      .then((body) => (body.items ?? []).map((item) => item.id))
+      .catch(() => []);
     await page.fill('[data-testid="chat-input"]', "记住我喜欢喝乌龙茶。");
     await page.press('[data-testid="chat-input"]', "Enter");
     const createdId = await waitForNewSessionId(baselineIds, 15000);
-    if (createdId !== null) {
-      sessionId = createdId;
+    if (createdId === null) {
+      throw new Error("未能捕获新建会话 id，无法保证后续清理");
     }
+    sessionId = createdId;
     await waitForPage(
       page,
       () => {
@@ -1529,17 +1536,23 @@ async function probeEvents({ browser }) {
 
     await waitForPage(
       page,
-      () => {
+      (knownIds) => {
         const line = document.querySelector('[data-testid="memory-event-line"]');
         const cards = [
           ...document.querySelectorAll('[data-testid="fact-card"][data-status="active"]'),
         ];
         return (
-          !!line && cards.some((card) => (card.textContent || "").includes("茶"))
+          !!line &&
+          cards.some(
+            (card) =>
+              !knownIds.includes(Number(card.getAttribute("data-fact-id"))) &&
+              (card.textContent || "").includes("茶"),
+          )
         );
       },
       120000,
       "活动条出现事件行且档案自动刷新出含茶事实",
+      baselineFactIds,
     );
     const eventLineText = (await page.locator('[data-testid="memory-event-line"]').innerText()).trim();
     console.log(`活动条首次事件文本：${eventLineText}`);
@@ -1553,38 +1566,43 @@ async function probeEvents({ browser }) {
       `首条 memory_updated 新增计数 ≥ 1（实际 ${addedMatch?.[1] ?? "无"}）`,
     );
 
-    const teaCard = page
-      .locator('[data-testid="fact-card"][data-status="active"]')
-      .filter({ hasText: "茶" })
-      .first();
-    check((await teaCard.count()) > 0, "用户档案 Tab 无需手动刷新即出现含「茶」的新事实");
+    const teaFactId = await page.evaluate((knownIds) => {
+      const cards = [
+        ...document.querySelectorAll('[data-testid="fact-card"][data-status="active"]'),
+      ];
+      const card = cards.find(
+        (item) =>
+          !knownIds.includes(Number(item.getAttribute("data-fact-id"))) &&
+          (item.textContent || "").includes("茶"),
+      );
+      return card ? Number(card.getAttribute("data-fact-id")) : null;
+    }, baselineFactIds);
+    check(teaFactId !== null, "用户档案 Tab 无需手动刷新即出现新增的含「茶」事实");
+    const teaCard = page.locator(`[data-testid="fact-card"][data-fact-id="${teaFactId}"]`);
 
-    if (sessionId !== null) {
-      seedProbeSummary(sessionId);
-    }
+    seedProbeSummary(sessionId);
     await teaCard.locator('[data-testid="delete-button"]').click();
     await teaCard.locator('[data-testid="confirm-delete"]').waitFor({ state: "visible", timeout: 5000 });
     await teaCard.locator('[data-testid="confirm-delete"]').click();
     await waitForPage(
       page,
-      () => {
+      (factId) => {
         const line = document.querySelector('[data-testid="memory-event-line"]');
         const text = (line?.textContent || "").trim();
-        const cards = [
-          ...document.querySelectorAll('[data-testid="fact-card"][data-status="retracted"]'),
-        ];
+        const card = document.querySelector(
+          `[data-testid="fact-card"][data-fact-id="${factId}"]`,
+        );
         return (
           text.includes("撤回 1") &&
           text.includes("摘要 v1") &&
-          cards.some(
-            (card) =>
-              card.classList.contains("fact-card-inactive") &&
-              (card.textContent || "").includes("茶"),
-          )
+          !!card &&
+          card.getAttribute("data-status") === "retracted" &&
+          card.classList.contains("fact-card-inactive")
         );
       },
       20000,
       "撤回事件行与灰显卡片",
+      teaFactId,
     );
     const deleteLine = (await page.locator('[data-testid="memory-event-line"]').innerText()).trim();
     console.log(`删除事件行：${deleteLine}`);
@@ -1592,14 +1610,15 @@ async function probeEvents({ browser }) {
       /^第 \d+ 轮记忆已更新：新增 0 · 更新 0 · 撤回 1 · 摘要 v1$/.test(deleteLine),
       "撤回事件行含撤回 1 与摘要 v1",
     );
-    const retractedInactive = await page.evaluate(() =>
-      [...document.querySelectorAll('[data-testid="fact-card"][data-status="retracted"]')].some(
-        (card) =>
-          card.classList.contains("fact-card-inactive") &&
-          (card.textContent || "").includes("茶"),
-      ),
-    );
-    check(retractedInactive, "撤回后含「茶」卡片灰显");
+    const retractedInactive = await page.evaluate((factId) => {
+      const card = document.querySelector(`[data-testid="fact-card"][data-fact-id="${factId}"]`);
+      return (
+        !!card &&
+        card.getAttribute("data-status") === "retracted" &&
+        card.classList.contains("fact-card-inactive")
+      );
+    }, teaFactId);
+    check(retractedInactive, "撤回后该含「茶」事实卡片灰显");
   } finally {
     if (personaTouched) {
       try {
