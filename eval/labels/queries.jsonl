@@ -17,7 +17,7 @@
 {"query_id": "d06_map", "dialogue_id": "D06", "split": "dev", "query": "青石巷旧书店的手绘地图", "target_kind": "chunk", "expected_turn_ids": [5], "expected_fact": null, "tags": ["dual_channel_midrank"]}
 {"query_id": "d06_book_title", "dialogue_id": "D06", "split": "dev", "query": "星海手记", "target_kind": "chunk", "expected_turn_ids": [5], "expected_fact": null, "tags": []}
 {"query_id": "d07_hotpot", "dialogue_id": "D07", "split": "dev", "query": "我上次说的那家火锅店", "target_kind": "chunk", "expected_turn_ids": [10], "expected_fact": null, "tags": ["scenario_chunk_quota"]}
-{"query_id": "d07_hotpot_time", "dialogue_id": "D07", "split": "dev", "query": "上周三去的火锅店叫什么", "target_kind": "chunk", "expected_turn_ids": [10], "expected_fact": null, "tags": ["time_expr", "time_expr_llm"]}
+{"query_id": "d07_hotpot_time", "dialogue_id": "D07", "split": "dev", "query": "上周我去的那家火锅店叫什么", "target_kind": "chunk", "expected_turn_ids": [10], "expected_fact": null, "tags": ["time_expr", "time_expr_rule"]}
 {"query_id": "d07_likes", "dialogue_id": "D07", "split": "dev", "query": "我喜欢吃什么火锅", "target_kind": "fact", "expected_turn_ids": [1], "expected_fact": {"subject": "user", "predicate": "likes", "object": "麻辣火锅"}, "tags": []}
 {"query_id": "d08_id_dash", "dialogue_id": "D08", "split": "dev", "query": "SKU-20261208-A7", "target_kind": "chunk", "expected_turn_ids": [2], "expected_fact": null, "tags": ["identifier_sparse_raw"]}
 {"query_id": "d08_id_plain", "dialogue_id": "D08", "split": "dev", "query": "SKU20261208A7", "target_kind": "chunk", "expected_turn_ids": [2], "expected_fact": null, "tags": ["identifier_sparse_raw"]}
@@ -35,7 +35,7 @@
 {"query_id": "d11_sister_dislike", "dialogue_id": "D11", "split": "dev", "query": "我妹妹讨厌吃什么", "target_kind": "fact", "expected_turn_ids": [2], "expected_fact": {"subject": "user.sister", "predicate": "dislikes", "object": "苦瓜"}, "tags": []}
 {"query_id": "d01_time_sister", "dialogue_id": "D01", "split": "dev", "query": "前天我提到我妹妹喜欢什么", "target_kind": "fact", "expected_turn_ids": [3], "expected_fact": {"subject": "user.sister", "predicate": "likes", "object": "画画"}, "tags": ["time_expr", "time_expr_rule"]}
 {"query_id": "d11_time_mother", "dialogue_id": "D11", "split": "dev", "query": "上周我提到我妈妈住在哪里", "target_kind": "fact", "expected_turn_ids": [6], "expected_fact": {"subject": "user.mother", "predicate": "city", "object": "南京"}, "tags": ["time_expr", "time_expr_rule"]}
-{"query_id": "d11_time_complex", "dialogue_id": "D11", "split": "dev", "query": "大概三周前我说我妈妈搬去了哪里", "target_kind": "fact", "expected_turn_ids": [6], "expected_fact": {"subject": "user.mother", "predicate": "city", "object": "南京"}, "tags": ["time_expr", "time_expr_llm"]}
+{"query_id": "d09_time_complex", "dialogue_id": "D09", "split": "dev", "query": "大概三周前我说我搬去了哪里", "target_kind": "fact", "expected_turn_ids": [5], "expected_fact": {"subject": "user", "predicate": "city", "object": "锦城"}, "tags": ["time_expr", "time_expr_llm"]}
 {"query_id": "d11_mother_chunk", "dialogue_id": "D11", "split": "dev", "query": "我妈妈住在南京吗", "target_kind": "chunk", "expected_turn_ids": [6], "expected_fact": null, "tags": []}
 {"query_id": "d12_allergy_old", "dialogue_id": "D12", "split": "dev", "query": "我对花生过敏吗", "target_kind": "chunk", "expected_turn_ids": [1], "expected_fact": null, "tags": ["soft_delete_chunk_annotation"]}
 {"query_id": "d12_tea", "dialogue_id": "D12", "split": "dev", "query": "我现在喜欢喝什么茶", "target_kind": "fact", "expected_turn_ids": [6], "expected_fact": {"subject": "user", "predicate": "likes", "object": "红茶"}, "tags": []}

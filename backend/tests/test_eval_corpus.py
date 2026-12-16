@@ -184,6 +184,16 @@ def test_load_errors(tmp_path):
     with pytest.raises(metrics.DatasetError):
         metrics.load_corpus(missing_field)
 
+    query_with_offsets = tmp_path / "queries.jsonl"
+    query_with_offsets.write_text(
+        '{"query_id": "q1", "dialogue_id": "D01", "split": "dev", "query": "x", '
+        '"target_kind": "chunk", "expected_turn_ids": [1], "expected_fact": null, '
+        '"tags": [], "turn_day_offsets": [0]}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(metrics.DatasetError):
+        metrics.load_query_labels(query_with_offsets)
+
 
 def test_cli_validate_ok_and_requires_flag():
     assert metrics.main(["--validate"]) == 0
@@ -219,7 +229,7 @@ def _replace_dialogue(corpus, dialogue_id, **changes):
 
 def test_time_expr_tags_match_parser_and_offsets(dataset):
     corpus, fact_labels, query_labels = dataset
-    llm_query = next(q for q in query_labels if q.query_id == "d11_time_complex")
+    llm_query = next(q for q in query_labels if q.query_id == "d09_time_complex")
     mutated = [replace(llm_query, tags=("time_expr", "time_expr_rule"))] + [
         q for q in query_labels if q.query_id != llm_query.query_id
     ]
@@ -233,6 +243,20 @@ def test_time_expr_tags_match_parser_and_offsets(dataset):
     missing_offsets = _replace_dialogue(corpus, "D05", turn_day_offsets=None)
     errors = metrics.validate_dataset(missing_offsets, fact_labels, query_labels)
     assert any("缺少 turn_day_offsets" in error for error in errors)
+
+    non_monotonic = _replace_dialogue(
+        corpus, "D11", turn_day_offsets=(0, 0, 0, 0, 0, -7, 0, 0, 0, 0)
+    )
+    errors = metrics.validate_dataset(non_monotonic, fact_labels, query_labels)
+    assert any("单调不减" in error for error in errors)
+
+    bad_length = _replace_dialogue(corpus, "D05", turn_day_offsets=(-1,) * 3)
+    errors = metrics.validate_dataset(bad_length, fact_labels, query_labels)
+    assert any("与对话轮数" in error for error in errors)
+
+    zero_offset_llm = _replace_dialogue(corpus, "D09", turn_day_offsets=(0,) * 8)
+    errors = metrics.validate_dataset(zero_offset_llm, fact_labels, query_labels)
+    assert any("time_expr_llm 目标轮" in error for error in errors)
 
     movie = next(q for q in query_labels if q.query_id == "d05_movie")
     rule_as_llm = replace(movie, tags=("time_expr", "time_expr_llm"))

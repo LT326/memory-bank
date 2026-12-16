@@ -8,10 +8,11 @@
 - `eval/corpus/dialogues.jsonl`：每行
   `{dialogue_id, split: "dev"|"heldout", tags, turns: [{turn_index, user, assistant}], turn_day_offsets?: [...]}`
   可选 `turn_day_offsets` 与对话轮数等长：第 i 轮相对评测当天（now）的创建时间偏移天数
-  （0 = 当天、-1 = 昨天、-2 = 前天、-7 = 上周同一天），一段对话只有一条统一时间线；
-  引用该对话的 `time_expr_rule` 查询要求对话提供该字段、且 `expected_turn_ids` 对应轮次落入
+  （0 = 当天、-1 = 昨天、-2 = 前天、-7 = 上周同一天），一段对话只有一条统一时间线，
+  且必须按轮次单调不减（后轮不能早于前轮）；所有 `time_expr_rule`/`time_expr_llm` 查询
+  引用的对话必须提供该字段：rule 查询要求 `expected_turn_ids` 对应轮次落入
   `parse_time_window(query)` 窗口内（`time_chat_regression` 要求全部轮次在窗口内）；
-  `time_expr_llm` 查询必须被判为规则解析器返回 None。
+  llm 查询必须被规则解析器判为 None 且目标轮偏移不为 0（当天）。
 - `eval/labels/facts.jsonl`：每行
   `{dialogue_id, turn_index, expected_facts: [{subject, predicate, object, action}], forbidden_facts: [{subject, predicate, object}]}`
   `action ∈ {add, update, confirm, retract}`；每段对话每一轮都必须有一条标注。
@@ -575,6 +576,13 @@ def validate_dataset(
                 f"{dialogue.dialogue_id} turn_day_offsets 长度 "
                 f"{len(dialogue.turn_day_offsets)} 与对话轮数 {turn_count} 不一致"
             )
+        elif dialogue.turn_day_offsets is not None and any(
+            dialogue.turn_day_offsets[i] > dialogue.turn_day_offsets[i + 1]
+            for i in range(turn_count - 1)
+        ):
+            errors.append(
+                f"{dialogue.dialogue_id} turn_day_offsets 必须按轮次单调不减（后轮不能更早）"
+            )
         for turn in dialogue.turns:
             for field_name, text in (
                 ("user", turn.user),
@@ -712,43 +720,53 @@ def validate_dataset(
                         f"的原文不含 expected_fact.object：{query.expected_fact.object}"
                     )
         offsets = dialogue.turn_day_offsets if dialogue is not None else None
+        valid_offsets = (
+            dialogue is not None
+            and offsets is not None
+            and len(offsets) == len(dialogue.turns)
+        )
         if "time_expr_rule" in query.tags or "time_expr_llm" in query.tags:
             window = parse_time_window(query.query, _VALIDATION_NOW)
+            if offsets is None:
+                errors.append(f"{where} 引用对话缺少 turn_day_offsets（时间查询必备）")
             if "time_expr_rule" in query.tags:
                 if window is None:
                     errors.append(
                         f"{where} 标为 time_expr_rule 但确定性解析器返回 None"
                     )
-                if offsets is None:
-                    errors.append(
-                        f"{where} 引用对话缺少 turn_day_offsets（time_expr_rule 查询必备）"
-                    )
-                elif dialogue is not None and len(offsets) == len(dialogue.turns):
-                    indexed_offsets = list(enumerate(offsets, start=1))
+                if valid_offsets and window is not None and offsets is not None:
 
                     def _in_window(offset: int, bounds: tuple[int, int]) -> bool:
                         day = (_VALIDATION_NOW + timedelta(days=offset)).date()
                         moment = int(datetime.combine(day, time(12, 0)).timestamp())
                         return bounds[0] <= moment <= bounds[1]
 
-                    if window is not None:
-                        for turn_id in query.expected_turn_ids:
-                            if 1 <= turn_id <= len(offsets) and not _in_window(
-                                offsets[turn_id - 1], window
-                            ):
+                    for turn_id in query.expected_turn_ids:
+                        if 1 <= turn_id <= len(offsets) and not _in_window(
+                            offsets[turn_id - 1], window
+                        ):
+                            errors.append(
+                                f"{where} expected_turn_ids={turn_id} 偏移 "
+                                f"{offsets[turn_id - 1]} 天不在时间窗内"
+                            )
+                    if "time_chat_regression" in query.tags:
+                        for turn_id, offset in enumerate(offsets, start=1):
+                            if not _in_window(offset, window):
                                 errors.append(
-                                    f"{where} expected_turn_ids={turn_id} 偏移 "
-                                    f"{offsets[turn_id - 1]} 天不在时间窗内"
+                                    f"{where} time_chat_regression 第 {turn_id} 轮"
+                                    f"（偏移 {offset} 天）不在时间窗内"
                                 )
-                        if "time_chat_regression" in query.tags:
-                            for turn_id, offset in indexed_offsets:
-                                if not _in_window(offset, window):
-                                    errors.append(
-                                        f"{where} time_chat_regression 第 {turn_id} 轮"
-                                        f"（偏移 {offset} 天）不在时间窗内"
-                                    )
-            if "time_expr_llm" in query.tags and window is not None:
-                errors.append(f"{where} 标为 time_expr_llm 但确定性解析器能解析出窗口")
+            if "time_expr_llm" in query.tags:
+                if window is not None:
+                    errors.append(
+                        f"{where} 标为 time_expr_llm 但确定性解析器能解析出窗口"
+                    )
+                elif valid_offsets and offsets is not None:
+                    for turn_id in query.expected_turn_ids:
+                        if 1 <= turn_id <= len(offsets) and offsets[turn_id - 1] == 0:
+                            errors.append(
+                                f"{where} time_expr_llm 目标轮 {turn_id} 偏移为 0（当天），未体现时间窗"
+                            )
         if query.split in query_texts_by_split:
             query_texts_by_split[query.split].add(query.query.strip().lower())
     overlap = query_texts_by_split["dev"] & query_texts_by_split["heldout"]
