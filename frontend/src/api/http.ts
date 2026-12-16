@@ -51,6 +51,11 @@ async function readErrorDetail(response: Response): Promise<string> {
   return response.statusText || `请求失败（HTTP ${response.status}）`;
 }
 
+export async function responseToApiError(response: Response): Promise<ApiError> {
+  const detail = await readErrorDetail(response);
+  return new ApiError(response.status, detail);
+}
+
 export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers);
   if (!headers.has("Accept")) {
@@ -71,8 +76,7 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
   }
 
   if (!response.ok) {
-    const detail = await readErrorDetail(response);
-    throw new ApiError(response.status, detail);
+    throw await responseToApiError(response);
   }
 
   if (response.status === 204) {

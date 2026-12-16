@@ -1,0 +1,35 @@
+export function formatScore(value: number | null | undefined, digits: number): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) {
+    return "—";
+  }
+  return value.toFixed(digits);
+}
+
+export function formatDuration(ms: number): string {
+  const safe = Number.isFinite(ms) && ms > 0 ? ms : 0;
+  return `${(safe / 1000).toFixed(1)} 秒`;
+}
+
+function pad2(value: number): string {
+  return String(value).padStart(2, "0");
+}
+
+export function formatLocalDateTime(value: string | number | null | undefined): string {
+  if (value === null || value === undefined || value === "") {
+    return "—";
+  }
+  const date = typeof value === "number" ? new Date(value * 1000) : new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    return "—";
+  }
+  const datePart = `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+  const timePart = `${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`;
+  return `${datePart} ${timePart}`;
+}
+
+export function formatTimeRange(range: [number, number] | null): string {
+  if (!range) {
+    return "无时间窗";
+  }
+  return `${formatLocalDateTime(range[0])} ~ ${formatLocalDateTime(range[1])}`;
+}

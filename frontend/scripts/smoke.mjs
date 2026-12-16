@@ -179,6 +179,354 @@ function makeChecker() {
   };
 }
 
+async function waitForPage(page, predicate, timeoutMs, label, arg = null, intervalMs = 100) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const ok = await page.evaluate(predicate, arg).catch(() => false);
+    if (ok) {
+      return;
+    }
+    await sleep(intervalMs);
+  }
+  throw new Error(`等待超时：${label}`);
+}
+
+function cleanupSessions(sessionIds) {
+  if (sessionIds.length === 0) {
+    return { sessions: 0, turns: 0, chunks: 0, facts: 0, jobs: 0 };
+  }
+  const script = [
+    "import asyncio, json, sys",
+    'sys.path.insert(0, "scripts")',
+    "from app.event_loop import use_selector_event_loop",
+    "use_selector_event_loop()",
+    "from app.config import get_settings",
+    "from app.db import close_pool",
+    "import smoke_test",
+    "async def main():",
+    "    residue = await smoke_test._chat_probe_cleanup(get_settings(), json.loads(sys.argv[1]))",
+    "    await close_pool()",
+    "    print(json.dumps(residue))",
+    "asyncio.run(main())",
+  ].join("\n");
+  const result = spawnSync("uv", ["run", "python", "-c", script, JSON.stringify(sessionIds)], {
+    cwd: BACKEND_DIR,
+    env: { ...process.env, PYTHONIOENCODING: "utf-8" },
+    encoding: "utf-8",
+  });
+  if (result.status !== 0) {
+    throw new Error(`清理临时会话失败：${result.stderr || result.stdout}`);
+  }
+  const lines = (result.stdout ?? "").trim().split(/\r?\n/);
+  return JSON.parse(lines[lines.length - 1]);
+}
+
+async function waitForTurnJobsDone(sessionId, timeoutMs = 120000) {
+  const deadline = Date.now() + timeoutMs;
+  let last = [];
+  while (Date.now() < deadline) {
+    try {
+      const response = await fetch(`${BACKEND_TARGET}/api/memory/jobs?session_id=${sessionId}`, {
+        signal: AbortSignal.timeout(5000),
+      });
+      if (response.ok) {
+        const body = await response.json();
+        last = (body.items ?? []).filter((item) => item.task_type === "turn");
+        if (
+          last.length > 0 &&
+          last.every((item) => ["done", "failed", "partial"].includes(item.status))
+        ) {
+          return last;
+        }
+      }
+    } catch {
+      // 继续轮询
+    }
+    await sleep(1000);
+  }
+  const detail = last.map((item) => `${item.stage}:${item.status}`).join(", ");
+  throw new Error(`等待 turn 记忆任务终态超时（${detail}）`);
+}
+
+async function installChatRecorder(page) {
+  await page.evaluate(() => {
+    const log = { assistantTexts: [], sawInputDisabled: false, sawThinking: false };
+    window.__chatProbe = log;
+    if (window.__chatProbeObserver) {
+      window.__chatProbeObserver.disconnect();
+    }
+    const sample = () => {
+      const turns = document.querySelectorAll('[data-testid="chat-turn"]');
+      const last = turns[turns.length - 1];
+      if (!last) {
+        return;
+      }
+      const bubble = last.querySelector('[data-testid="assistant-bubble"]');
+      const text = bubble ? (bubble.textContent || "").replace(/▍/g, "").trim() : "";
+      if (text && log.assistantTexts[log.assistantTexts.length - 1] !== text) {
+        log.assistantTexts.push(text);
+      }
+      const input = document.querySelector('[data-testid="chat-input"]');
+      if (input && input.disabled) {
+        log.sawInputDisabled = true;
+      }
+      const header = last.querySelector('[data-testid="reasoning-header"]');
+      if (header && (header.textContent || "").includes("思考中…")) {
+        log.sawThinking = true;
+      }
+    };
+    const observer = new MutationObserver(sample);
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+    });
+    window.__chatProbeObserver = observer;
+    sample();
+  });
+}
+
+async function readChatRecorder(page) {
+  return page.evaluate(() => ({
+    assistantTexts: window.__chatProbe.assistantTexts,
+    sawInputDisabled: window.__chatProbe.sawInputDisabled,
+    sawThinking: window.__chatProbe.sawThinking,
+  }));
+}
+
+async function probeChat({ browser }) {
+  const checker = makeChecker();
+  const { check } = checker;
+  const { page, consoleErrors } = await openPage(browser);
+  let sessionId = null;
+
+  try {
+    await page.goto(FRONTEND_URL, { waitUntil: "load" });
+    await page.waitForSelector('[data-testid="chat-input"]', { timeout: 15000 });
+    await waitForPage(
+      page,
+      () => {
+        const layout = document.querySelector(".chat-layout");
+        const sidebar = document.querySelector('[data-testid="session-sidebar"]');
+        return (
+          layout?.getAttribute("data-persona-loaded") === "true" &&
+          sidebar?.getAttribute("data-loading") === "false"
+        );
+      },
+      15000,
+      "会话列表与 persona 初始加载完成",
+    );
+    const baselineSessions = await page.locator('[data-testid="session-item"]').count();
+
+    const toggle = page.locator('[data-testid="thinking-toggle"]');
+    if (await toggle.isChecked()) {
+      await toggle.uncheck();
+    }
+    await installChatRecorder(page);
+    await page.fill('[data-testid="chat-input"]', "你好，请用一句话回复我。");
+    await page.press('[data-testid="chat-input"]', "Enter");
+
+    await waitForPage(
+      page,
+      () => {
+        const turns = [...document.querySelectorAll('[data-testid="chat-turn"]')];
+        const last = turns[turns.length - 1];
+        const input = document.querySelector('[data-testid="chat-input"]');
+        return !!last && !!last.querySelector('[data-testid="elapsed"]') && !!input && !input.disabled;
+      },
+      180000,
+      "turn1 流式完成",
+    );
+    await sleep(150);
+
+    const rec1 = await readChatRecorder(page);
+    const lastTurn1 = page.locator('[data-testid="chat-turn"]').last();
+    const assistantText1 = (await lastTurn1.locator('[data-testid="assistant-bubble"]').innerText()).trim();
+    const elapsedText1 = (await lastTurn1.locator('[data-testid="elapsed"]').innerText()).trim();
+    const thinkingBlocks1 = await lastTurn1.locator('[data-testid="reasoning-block"]').count();
+    console.log(
+      `turn1 采样：assistant 文本快照 ${rec1.assistantTexts.length} 次，输入锁定=${rec1.sawInputDisabled}`,
+    );
+    console.log(`turn1 回复：${assistantText1.slice(0, 60)}`);
+    console.log(`turn1 耗时：${elapsedText1}`);
+    check(rec1.sawInputDisabled, "turn1 流式期间输入框处于锁定状态");
+    check(
+      rec1.assistantTexts.length >= 2,
+      `turn1 assistant 气泡逐字出现（文本快照 ${rec1.assistantTexts.length} 次）`,
+    );
+    check(assistantText1.length > 0, "turn1 assistant 正文非空");
+    check(thinkingBlocks1 === 0, "turn1 关闭深度思考时无思考块");
+    check(/用时 \d+\.\d+ 秒/.test(elapsedText1), `turn1 显示耗时文本（${elapsedText1}）`);
+
+    await waitForPage(
+      page,
+      (baseline) =>
+        document.querySelectorAll('[data-testid="session-item"]').length === Number(baseline) + 1,
+      15000,
+      "侧栏新增会话",
+      baselineSessions,
+    );
+    const sessionCount = await page.locator('[data-testid="session-item"]').count();
+    const activeSession = page.locator('[data-testid="session-item"].session-item-active');
+    const idAttr = await activeSession.getAttribute("data-session-id");
+    sessionId = idAttr ? Number(idAttr) : null;
+    console.log(`侧栏会话数：${sessionCount}（基线 ${baselineSessions}，本次新增 1，id=${sessionId}）`);
+    check(
+      sessionCount === baselineSessions + 1 && sessionId !== null && Number.isFinite(sessionId),
+      `发送后侧栏新增 1 个会话并高亮当前会话（id=${sessionId}）`,
+    );
+
+    await installChatRecorder(page);
+    if (!(await toggle.isChecked())) {
+      await toggle.check();
+    }
+    await page.fill('[data-testid="chat-input"]', "我刚才那句话说了什么？请简短回答。");
+    await page.press('[data-testid="chat-input"]', "Enter");
+
+    await waitForPage(
+      page,
+      () => {
+        const turns = [...document.querySelectorAll('[data-testid="chat-turn"]')];
+        const last = turns[turns.length - 1];
+        const header = last?.querySelector('[data-testid="reasoning-header"]');
+        return !!header && (header.textContent || "").includes("思考中…");
+      },
+      180000,
+      "turn2 出现思考中折叠头",
+    );
+    const thinkingHeaderDuring = (
+      await page.locator('[data-testid="reasoning-header"]').last().innerText()
+    ).trim();
+    console.log(`turn2 流中折叠头：${thinkingHeaderDuring}`);
+    check(thinkingHeaderDuring.includes("思考中…"), `turn2 流式期间显示「${thinkingHeaderDuring}」`);
+
+    await waitForPage(
+      page,
+      () => {
+        const turns = [...document.querySelectorAll('[data-testid="chat-turn"]')];
+        const last = turns[turns.length - 1];
+        const input = document.querySelector('[data-testid="chat-input"]');
+        return (
+          turns.length >= 2 &&
+          !!last?.querySelector('[data-testid="elapsed"]') &&
+          !!input &&
+          !input.disabled
+        );
+      },
+      180000,
+      "turn2 流式完成",
+    );
+    await sleep(150);
+
+    const rec2 = await readChatRecorder(page);
+    const lastTurn2 = page.locator('[data-testid="chat-turn"]').last();
+    const headerAfter = (
+      await lastTurn2.locator('[data-testid="reasoning-header"]').innerText()
+    ).trim();
+    console.log(`turn2 完成后折叠头：${headerAfter}`);
+    check(rec2.sawThinking, "turn2 流式期间观察到「思考中…」状态");
+    check(/^已思考 \d+\.\d+ 秒$/.test(headerAfter), `turn2 完成后折叠头收成「已思考 X.X 秒」（${headerAfter}）`);
+    const bodyBeforeClick = await lastTurn2.locator('[data-testid="reasoning-body"]').count();
+    check(bodyBeforeClick === 0, "turn2 思考内容默认折叠");
+    await lastTurn2.locator('[data-testid="reasoning-header"]').click();
+    await lastTurn2
+      .locator('[data-testid="reasoning-body"]')
+      .waitFor({ state: "visible", timeout: 5000 });
+    const reasoningText = (
+      await lastTurn2.locator('[data-testid="reasoning-body"]').innerText()
+    ).trim();
+    console.log(
+      `turn2 展开思维链：${reasoningText.slice(0, 60)}${reasoningText.length > 60 ? "…" : ""}`,
+    );
+    check(reasoningText.length > 0, `turn2 点击展开可见思维链文本（长度 ${reasoningText.length}）`);
+
+    await page.reload({ waitUntil: "load" });
+    await page.waitForSelector('[data-testid="chat-input"]', { timeout: 15000 });
+    const sessionLocator = page.locator(
+      `[data-testid="session-item"][data-session-id="${sessionId}"]`,
+    );
+    await sessionLocator.waitFor({ state: "visible", timeout: 15000 });
+    await sessionLocator.click();
+    await waitForPage(
+      page,
+      () => document.querySelectorAll('[data-testid="chat-turn"]').length === 2,
+      15000,
+      "刷新后历史 2 轮渲染",
+    );
+    const historyStats = await page.evaluate(() => ({
+      userBubbles: document.querySelectorAll('[data-testid="user-bubble"]').length,
+      assistantBubbles: document.querySelectorAll('[data-testid="assistant-bubble"]').length,
+      reasoningHeaders: [...document.querySelectorAll('[data-testid="reasoning-header"]')].map(
+        (el) => (el.textContent || "").trim(),
+      ),
+      reasoningBodies: document.querySelectorAll('[data-testid="reasoning-body"]').length,
+      elapsed: document.querySelectorAll('[data-testid="elapsed"]').length,
+    }));
+    console.log(
+      `刷新后历史：user=${historyStats.userBubbles} assistant=${historyStats.assistantBubbles} 思考头=${JSON.stringify(historyStats.reasoningHeaders)}`,
+    );
+    check(
+      historyStats.userBubbles === 2 && historyStats.assistantBubbles === 2,
+      "刷新页面后历史恢复 2 轮 4 条消息",
+    );
+    check(
+      historyStats.reasoningHeaders.includes("思考内容（点击展开）") &&
+        historyStats.reasoningBodies === 0,
+      "历史思考块默认折叠且标题为「思考内容（点击展开）」",
+    );
+    check(historyStats.elapsed === 0, "历史消息不显示耗时");
+    await page.locator('[data-testid="reasoning-header"]').first().click();
+    await page
+      .locator('[data-testid="reasoning-body"]')
+      .first()
+      .waitFor({ state: "visible", timeout: 5000 });
+    const histReasoning = (
+      await page.locator('[data-testid="reasoning-body"]').first().innerText()
+    ).trim();
+    check(histReasoning.length > 0, `历史思考块点击可展开（长度 ${histReasoning.length}）`);
+
+    await page.click('[data-testid="new-session"]');
+    await waitForPage(
+      page,
+      () =>
+        document.querySelectorAll('[data-testid="chat-turn"]').length === 0 &&
+        document.querySelectorAll('[data-testid="session-item"].session-item-active').length === 0,
+      5000,
+      "新会话清空消息",
+    );
+    check(true, "点击新会话清空消息并取消当前会话高亮");
+    await sessionLocator.click();
+    await waitForPage(
+      page,
+      () => document.querySelectorAll('[data-testid="chat-turn"]').length === 2,
+      15000,
+      "切换回历史会话",
+    );
+    check(true, "切换回历史会话恢复 2 轮消息");
+
+    if (sessionId !== null) {
+      const jobs = await waitForTurnJobsDone(sessionId, 120000);
+      console.log(`turn 记忆任务终态：${jobs.map((job) => `${job.stage}:${job.status}`).join(", ")}`);
+    }
+  } finally {
+    if (sessionId !== null) {
+      try {
+        const residue = cleanupSessions([sessionId]);
+        const clean = Object.values(residue).every((value) => value === 0);
+        check(clean, `清理后 sessions/turns/chunks/facts/jobs 残留均为 0：${JSON.stringify(residue)}`);
+      } catch (error) {
+        check(false, `清理临时会话失败：${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    check(consoleErrors.length === 0, `console error 数为 0（实际：${consoleErrors.length}）`);
+    if (consoleErrors.length > 0) {
+      console.log(consoleErrors.join("\n"));
+    }
+  }
+  return checker;
+}
+
 async function openPage(browser) {
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const page = await context.newPage();
@@ -250,7 +598,7 @@ async function main() {
   const args = process.argv.slice(2);
   const probeIndex = args.indexOf("--probe");
   const probeName = probeIndex >= 0 ? args[probeIndex + 1] : "";
-  const probes = { skeleton: probeSkeleton };
+  const probes = { skeleton: probeSkeleton, chat: probeChat };
   if (!probeName || !Object.hasOwn(probes, probeName)) {
     console.error(`用法：node scripts/smoke.mjs --probe <${Object.keys(probes).join("|")}>`);
     process.exitCode = 1;

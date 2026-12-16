@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref } from "vue";
 
+import ChatPanel from "./components/ChatPanel.vue";
 import { TABS, TAB_LABELS, type TabKey } from "./tabs";
 
 const activeTab = ref<TabKey>("profile");
@@ -38,8 +39,7 @@ function onTabKeydown(event: KeyboardEvent, index: number): void {
 
     <main class="workspace">
       <section class="chat-pane" data-testid="chat-pane" aria-label="聊天区">
-        <div class="pane-heading">聊天</div>
-        <div class="placeholder">聊天区占位，将在 T5.2 接入流式对话。</div>
+        <ChatPanel />
       </section>
 
       <aside class="memory-pane" data-testid="memory-pane" aria-label="记忆面板">
