@@ -5,6 +5,7 @@ import type {
   HistoryResponse,
   Persona,
   ProfileResponse,
+  SearchResponse,
   SessionsResponse,
 } from "./types";
 
@@ -27,4 +28,8 @@ export function fetchProfile(status?: FactStatus): Promise<ProfileResponse> {
 
 export function deleteFact(id: number): Promise<FactItem> {
   return apiFetch<FactItem>(`/api/memory/profile/${id}`, { method: "DELETE" });
+}
+
+export function searchMemory(q: string): Promise<SearchResponse> {
+  return apiFetch<SearchResponse>(`/api/memory/search?q=${encodeURIComponent(q)}`);
 }

@@ -1,3 +1,5 @@
+import type { RecallItem } from "../api/types";
+
 export function formatScore(value: number | null | undefined, digits: number): string {
   if (value === null || value === undefined || !Number.isFinite(value)) {
     return "—";
@@ -45,4 +47,14 @@ export function statusLabel(status: string): string {
     return "已撤回";
   }
   return status;
+}
+
+export function recallScores(item: RecallItem): Array<{ label: string; value: string }> {
+  return [
+    { label: "dense", value: formatScore(item.dense_cosine, 4) },
+    { label: "bm25", value: formatScore(item.bm25, 4) },
+    { label: "bm25_raw", value: formatScore(item.bm25_raw, 4) },
+    { label: "rrf", value: formatScore(item.rrf, 6) },
+    { label: "final", value: formatScore(item.final, 6) },
+  ];
 }

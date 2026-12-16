@@ -2,7 +2,7 @@
 import { ref } from "vue";
 
 import type { RecallEventPayload, RecallItem } from "../api/types";
-import { formatScore, formatTimeRange } from "../utils/format";
+import { formatTimeRange, recallScores } from "../utils/format";
 
 const props = defineProps<{ recall: RecallEventPayload }>();
 const open = ref(false);
@@ -18,13 +18,9 @@ function kindLabel(kind: string): string {
 }
 
 function scoreLine(item: RecallItem): string {
-  return [
-    `dense=${formatScore(item.dense_cosine, 4)}`,
-    `bm25=${formatScore(item.bm25, 4)}`,
-    `bm25_raw=${formatScore(item.bm25_raw, 4)}`,
-    `rrf=${formatScore(item.rrf, 6)}`,
-    `final=${formatScore(item.final, 6)}`,
-  ].join(" ");
+  return recallScores(item)
+    .map((score) => `${score.label}=${score.value}`)
+    .join(" ");
 }
 </script>
 

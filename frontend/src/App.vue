@@ -3,6 +3,7 @@ import { ref } from "vue";
 
 import ChatPanel from "./components/ChatPanel.vue";
 import ProfileTab from "./components/tabs/ProfileTab.vue";
+import SearchTab from "./components/tabs/SearchTab.vue";
 import { TABS, TAB_LABELS, type TabKey } from "./tabs";
 
 const activeTab = ref<TabKey>("profile");
@@ -72,6 +73,7 @@ function onTabKeydown(event: KeyboardEvent, index: number): void {
           :aria-labelledby="`tab-${activeTab}`"
         >
           <ProfileTab v-if="activeTab === 'profile'" />
+          <SearchTab v-else-if="activeTab === 'search'" />
           <div v-else class="placeholder">{{ TAB_LABELS[activeTab] }}面板占位</div>
         </div>
       </aside>

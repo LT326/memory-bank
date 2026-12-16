@@ -752,3 +752,172 @@ body {
   opacity: 0.55;
   cursor: not-allowed;
 }
+
+/* ---------- 检索 Tab（T5.4） ---------- */
+
+.hint-text {
+  margin: 0 0 10px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.search-form {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.search-input {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 14px;
+}
+
+.search-input:focus {
+  outline: 2px solid #c7d9fb;
+  border-color: var(--accent);
+}
+
+.search-input:disabled {
+  background: var(--bg);
+  color: var(--text-muted);
+}
+
+.search-submit {
+  height: 36px;
+}
+
+.search-tab .inline-error {
+  margin-bottom: 8px;
+}
+
+.search-summary {
+  margin-bottom: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #fafbfe;
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.search-summary-row {
+  display: flex;
+  gap: 8px;
+  word-break: break-word;
+}
+
+.summary-label {
+  flex-shrink: 0;
+  color: var(--text-muted);
+  font-family: Consolas, "Cascadia Mono", Menlo, monospace;
+}
+
+.search-counts {
+  margin-top: 2px;
+  color: var(--text-muted);
+}
+
+.recall-card-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.recall-card {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.recall-card-rejected {
+  background: #f5f6f8;
+  border-color: #e5e7eb;
+  color: var(--text-muted);
+  opacity: 0.85;
+}
+
+.recall-card-selected {
+  border-color: #9dbcf5;
+  box-shadow: 0 0 0 1px #dbe7fc inset;
+}
+
+.recall-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.recall-card-id {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.recall-card-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.tag-selected {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.recall-card-text {
+  font-size: 13px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  margin-bottom: 4px;
+}
+
+.recall-card .link-button {
+  font-size: 12px;
+}
+
+.recall-score-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin: 8px 0 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: #f8fafc;
+  font-family: Consolas, "Cascadia Mono", Menlo, monospace;
+  font-size: 12px;
+}
+
+.recall-score-item {
+  display: flex;
+  gap: 4px;
+}
+
+.recall-score-item dt {
+  color: var(--text-muted);
+}
+
+.recall-score-item dd {
+  margin: 0;
+  color: var(--text);
+}
+
+.recall-card-extra {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-family: Consolas, "Cascadia Mono", Menlo, monospace;
+}

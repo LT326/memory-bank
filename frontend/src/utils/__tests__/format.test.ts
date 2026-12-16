@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
 
+import type { RecallItem } from "../../api/types";
 import {
   formatDuration,
   formatLocalDateTime,
   formatScore,
   formatTimeRange,
+  recallScores,
   statusLabel,
 } from "../format";
 
@@ -50,5 +52,33 @@ describe("format utils", () => {
     expect(statusLabel("superseded")).toBe("已替代");
     expect(statusLabel("retracted")).toBe("已撤回");
     expect(statusLabel("paused")).toBe("paused");
+  });
+
+  it("recallScores 固定五路分数顺序与精度，null 显示破折号", () => {
+    const item: RecallItem = {
+      pk: 1,
+      kind: "chunk",
+      text: "文本",
+      session_id: 1,
+      turn_id: 1,
+      created_at: 1700000000,
+      dense_cosine: 0.81234,
+      bm25: 3.14159,
+      bm25_raw: null,
+      paths: ["dense"],
+      best_rank: 1,
+      rrf: 0.032787,
+      final: 0.04918,
+      in_time_range: false,
+      kept_by_floor: true,
+      annotation: null,
+    };
+    expect(recallScores(item)).toEqual([
+      { label: "dense", value: "0.8123" },
+      { label: "bm25", value: "3.1416" },
+      { label: "bm25_raw", value: "—" },
+      { label: "rrf", value: "0.032787" },
+      { label: "final", value: "0.049180" },
+    ]);
   });
 });

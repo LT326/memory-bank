@@ -1,8 +1,8 @@
 import { reactive } from "vue";
 
-import { deleteFact, fetchProfile } from "../api/endpoints";
+import { deleteFact, fetchProfile, searchMemory } from "../api/endpoints";
 import { ApiError } from "../api/http";
-import type { FactItem, FactStatus } from "../api/types";
+import type { FactItem, FactStatus, SearchResponse } from "../api/types";
 
 export type ProfileFilter = "all" | FactStatus;
 
@@ -11,6 +11,10 @@ export interface MemoryState {
   profileFilter: ProfileFilter;
   profileLoading: boolean;
   profileError: string | null;
+  searchResult: SearchResponse | null;
+  searchLoading: boolean;
+  searchError: string | null;
+  searchLastQuery: string;
 }
 
 function createInitialState(): MemoryState {
@@ -19,12 +23,17 @@ function createInitialState(): MemoryState {
     profileFilter: "all",
     profileLoading: false,
     profileError: null,
+    searchResult: null,
+    searchLoading: false,
+    searchError: null,
+    searchLastQuery: "",
   };
 }
 
 export const memoryState = reactive<MemoryState>(createInitialState());
 
 let profileRequestSeq = 0;
+let searchRequestSeq = 0;
 
 function errorText(error: unknown): string {
   if (error instanceof ApiError) {
@@ -108,7 +117,47 @@ export async function withdrawFact(factId: number): Promise<WithdrawResult> {
   }
 }
 
+export async function runSearch(rawQuery: string): Promise<void> {
+  const query = rawQuery.trim();
+  const seq = ++searchRequestSeq;
+  if (!query) {
+    memoryState.searchLastQuery = "";
+    memoryState.searchResult = null;
+    memoryState.searchError = "请输入检索词";
+    memoryState.searchLoading = false;
+    return;
+  }
+  memoryState.searchLastQuery = query;
+  memoryState.searchLoading = true;
+  memoryState.searchError = null;
+  memoryState.searchResult = null;
+  try {
+    const response = await searchMemory(query);
+    if (seq !== searchRequestSeq) {
+      return;
+    }
+    memoryState.searchResult = response;
+  } catch (error) {
+    if (seq !== searchRequestSeq) {
+      return;
+    }
+    memoryState.searchResult = null;
+    if (error instanceof ApiError) {
+      memoryState.searchError = error.status === 503 ? "检索服务暂不可用" : error.detail;
+    } else if (error instanceof Error && error.message) {
+      memoryState.searchError = error.message;
+    } else {
+      memoryState.searchError = "检索失败，请稍后重试";
+    }
+  } finally {
+    if (seq === searchRequestSeq) {
+      memoryState.searchLoading = false;
+    }
+  }
+}
+
 export function resetMemoryStore(): void {
   profileRequestSeq += 1;
+  searchRequestSeq += 1;
   Object.assign(memoryState, createInitialState());
 }

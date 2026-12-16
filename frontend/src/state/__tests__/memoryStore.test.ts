@@ -6,6 +6,7 @@ import {
   memoryState,
   refreshProfile,
   resetMemoryStore,
+  runSearch,
   setProfileFilter,
   withdrawFact,
 } from "../memoryStore";
@@ -233,5 +234,88 @@ describe("memoryStore profile", () => {
     expect(statusLabel("superseded")).toBe("已替代");
     expect(statusLabel("retracted")).toBe("已撤回");
     expect(statusLabel("paused")).toBe("paused");
+  });
+});
+
+describe("memoryStore search", () => {
+  beforeEach(() => {
+    resetMemoryStore();
+    vi.restoreAllMocks();
+  });
+
+  afterEach(() => {
+    resetMemoryStore();
+    vi.unstubAllGlobals();
+  });
+
+  it("空查询不发请求并设置请输入检索词", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    await runSearch("   ");
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(memoryState.searchError).toBe("请输入检索词");
+    expect(memoryState.searchLastQuery).toBe("");
+    expect(memoryState.searchResult).toBeNull();
+  });
+
+  it("runSearch 成功保存结果，503/422/网络错误映射不同文案", async () => {
+    const result = { query: "爬山", queries: ["爬山"], time_range: null, items: [] };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(mockResponse(result))
+      .mockResolvedValueOnce(mockResponse({ detail: "search unavailable" }, 503, "Service Unavailable"))
+      .mockResolvedValueOnce(mockResponse({ detail: "q 不能为空" }, 422, "Unprocessable Entity"))
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await runSearch("  爬山 ");
+    expect(memoryState.searchLastQuery).toBe("爬山");
+    expect(String(fetchMock.mock.calls[0][0])).toBe(
+      `/api/memory/search?q=${encodeURIComponent("爬山")}`,
+    );
+    expect(memoryState.searchResult).toEqual(result);
+    expect(memoryState.searchError).toBeNull();
+
+    await runSearch("爬山");
+    expect(memoryState.searchError).toBe("检索服务暂不可用");
+    expect(memoryState.searchResult).toBeNull();
+
+    await runSearch("爬山");
+    expect(memoryState.searchError).toBe("q 不能为空");
+
+    await runSearch("爬山");
+    expect(memoryState.searchError).toBe("无法连接后端服务，请检查网络或后端是否启动");
+    expect(memoryState.searchLoading).toBe(false);
+  });
+
+  it("迟到的旧搜索响应不会覆盖新搜索", async () => {
+    let resolveFirst!: (response: Response) => void;
+    let resolveSecond!: (response: Response) => void;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string) => {
+        if (url.includes(encodeURIComponent("旧词"))) {
+          return new Promise<Response>((resolve) => {
+            resolveFirst = resolve;
+          });
+        }
+        return new Promise<Response>((resolve) => {
+          resolveSecond = resolve;
+        });
+      }),
+    );
+
+    const first = runSearch("旧词");
+    const second = runSearch("新词");
+    resolveSecond(mockResponse({ query: "新词", queries: ["新词"], time_range: null, items: [] }));
+    await second;
+    expect(memoryState.searchResult?.query).toBe("新词");
+
+    resolveFirst(mockResponse({ query: "旧词", queries: ["旧词"], time_range: null, items: [] }));
+    await first;
+    expect(memoryState.searchResult?.query).toBe("新词");
+    expect(memoryState.searchLoading).toBe(false);
   });
 });

@@ -872,11 +872,225 @@ async function probeProfile({ browser }) {
   return checker;
 }
 
+async function createProbeSession(title) {
+  const response = await fetch(`${BACKEND_TARGET}/api/sessions`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ title }),
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!response.ok) {
+    throw new Error(`创建探针会话失败：HTTP ${response.status} ${await response.text()}`);
+  }
+  const body = await response.json();
+  return Number(body.id);
+}
+
+async function postChatDone(sessionId, message) {
+  const response = await fetch(`${BACKEND_TARGET}/api/chat`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+    body: JSON.stringify({ session_id: sessionId, message, deep_thinking: false }),
+    signal: AbortSignal.timeout(120000),
+  });
+  if (!response.ok) {
+    throw new Error(`/api/chat 失败：HTTP ${response.status} ${await response.text()}`);
+  }
+  const text = await response.text();
+  const events = [];
+  for (const frame of text.split(/\r?\n\r?\n/)) {
+    const lines = frame.split(/\r?\n/);
+    let eventName = "";
+    const dataLines = [];
+    for (const line of lines) {
+      if (line.startsWith("event:")) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (eventName && dataLines.length > 0) {
+      events.push({ event: eventName, data: JSON.parse(dataLines.join("\n")) });
+    }
+  }
+  const done = events.find((item) => item.event === "done");
+  if (!done) {
+    const errorEvent = events.find((item) => item.event === "error");
+    throw new Error(`/api/chat 未收到 done：${JSON.stringify(errorEvent?.data ?? events)}`);
+  }
+  return { events, done: done.data };
+}
+
+async function probeSearch({ browser }) {
+  const checker = makeChecker();
+  const { check } = checker;
+  let sessionId = null;
+  let page = null;
+  let consoleErrors = [];
+
+  try {
+    sessionId = await createProbeSession("web search probe");
+    const chatResult = await postChatDone(sessionId, "我最近在玩 Balatro，周末喜欢去爬山。");
+    check(
+      chatResult.done.finish_reason === "stop",
+      `/api/chat 完成 finish_reason=${chatResult.done.finish_reason}`,
+    );
+
+    const jobs = await waitForTurnJobsDone(sessionId, 90000);
+    const jobSummary = jobs.map((job) => `${job.stage}:${job.status}`).join(", ");
+    console.log(`job 等待结果：${jobSummary}`);
+    check(
+      jobs.length === 4 && jobs.every((job) => job.status === "done"),
+      "该轮 4 个 turn stage 全部 done",
+    );
+
+    const opened = await openPage(browser);
+    page = opened.page;
+    consoleErrors = opened.consoleErrors;
+    await page.goto(FRONTEND_URL, { waitUntil: "load" });
+    await page.waitForSelector('[data-testid="tab-search"]', { timeout: 15000 });
+    await page.click('[data-testid="tab-search"]');
+    await page.waitForSelector('[data-testid="search-input"]', { timeout: 15000 });
+
+    await page.fill('[data-testid="search-input"]', "Balatro");
+    await page.press('[data-testid="search-input"]', "Enter");
+    await waitForPage(
+      page,
+      () => {
+        const query = document.querySelector('[data-testid="search-query"]');
+        const cards = document.querySelectorAll('[data-testid="search-recall-card"]');
+        return (
+          !!query &&
+          (query.textContent || "").trim() === "Balatro" &&
+          cards.length >= 1 &&
+          !document.querySelector('[data-testid="search-loading"]')
+        );
+      },
+      60000,
+      "Balatro 搜索结果渲染",
+    );
+
+    const summary = await page.evaluate(() => ({
+      query: (document.querySelector('[data-testid="search-query"]')?.textContent || "").trim(),
+      queries: (document.querySelector('[data-testid="search-queries"]')?.textContent || "").trim(),
+      timeRange: (
+        document.querySelector('[data-testid="search-time-range"]')?.textContent || ""
+      ).trim(),
+      counts: (document.querySelector('[data-testid="search-counts"]')?.textContent || "").trim(),
+    }));
+    const cards = await page.evaluate(() =>
+      [...document.querySelectorAll('[data-testid="search-recall-card"]')].map((card) => ({
+        kind: card.getAttribute("data-kind"),
+        selected: card.getAttribute("data-selected"),
+        kept: card.getAttribute("data-kept-by-floor"),
+        text: (card.querySelector('[data-testid="recall-card-text"]')?.textContent || "").trim(),
+        meta: (
+          card.querySelector('[data-testid="recall-card-meta"]')?.textContent || ""
+        ).trim(),
+        tags: [...card.querySelectorAll(".tag")].map((tag) => (tag.textContent || "").trim()),
+        scores: Object.fromEntries(
+          ["dense", "bm25", "bm25_raw", "rrf", "final"].map((label) => [
+            label,
+            (card.querySelector(`[data-score="${label}"]`)?.textContent || "").trim(),
+          ]),
+        ),
+      })),
+    );
+    const selectedCount = cards.filter((card) => card.selected === "true").length;
+    const rejectedCount = cards.filter((card) => card.kept === "false").length;
+    console.log(`Balatro 搜索：query=${summary.query} 候选 ${cards.length} 条（top-k 入选 ${selectedCount}）`);
+    console.log(`结果头部：检索式=${summary.queries} 时间窗=${summary.timeRange} 计数=${summary.counts}`);
+    const firstScores = cards[0].scores;
+    console.log(
+      `首条候选分数行：dense=${firstScores.dense} bm25=${firstScores.bm25} bm25_raw=${firstScores.bm25_raw} rrf=${firstScores.rrf} final=${firstScores.final}`,
+    );
+    console.log(`首条候选原文摘录：${cards[0].text.slice(0, 60)}`);
+    console.log(
+      `门槛状态：未过门槛候选 ${rejectedCount} 条（本机 RETRIEVE_COSINE_FLOOR 留空时预期 0，该分支由单测覆盖）`,
+    );
+
+    check(summary.query === "Balatro" && summary.queries.includes("Balatro"), "结果头部显示 query 与检索式");
+    check(
+      summary.counts.includes(`候选 ${cards.length} 条`) && summary.counts.includes("top-k 入选"),
+      `结果头部显示候选总数 / top-k 入选数 / 未过门槛数：${summary.counts}`,
+    );
+    check(cards.length >= 1, `Balatro 搜索返回候选 ≥ 1（实际 ${cards.length}）`);
+    check(
+      selectedCount >= 1 && cards.some((card) => card.tags.includes("top-k 入选")),
+      `至少一条候选带「top-k 入选」标记（selected=${selectedCount}）`,
+    );
+    check(
+      cards.every(
+        (card) =>
+          typeof card.scores.dense === "string" &&
+          card.scores.dense.length > 0 &&
+          card.scores.bm25.length > 0 &&
+          card.scores.bm25_raw.length > 0 &&
+          card.scores.rrf.length > 0 &&
+          card.scores.final.length > 0,
+      ),
+      "候选卡片均可见 dense/bm25/bm25_raw/rrf/final 五个分值位",
+    );
+    check(
+      /turn #\d+/.test(cards[0].meta) && /session #\d+/.test(cards[0].meta),
+      `候选卡片可见 turn/session 信息：${cards[0].meta}`,
+    );
+    check(
+      cards.some((card) => card.text.includes("Balatro") || card.text.includes("爬山")),
+      "至少一条候选原文含 Balatro 或 爬山",
+    );
+
+    await page.fill('[data-testid="search-input"]', "昨天 Balatro");
+    await page.press('[data-testid="search-input"]', "Enter");
+    await waitForPage(
+      page,
+      () => {
+        const query = document.querySelector('[data-testid="search-query"]');
+        return (
+          !!query &&
+          (query.textContent || "").trim() === "昨天 Balatro" &&
+          !document.querySelector('[data-testid="search-loading"]')
+        );
+      },
+      60000,
+      "昨天 Balatro 搜索结果渲染",
+    );
+    const yesterdayRange = (
+      await page.locator('[data-testid="search-time-range"]').innerText()
+    ).trim();
+    console.log(`昨天 Balatro 时间窗：${yesterdayRange}`);
+    check(
+      yesterdayRange !== "无时间窗" && yesterdayRange.includes("~"),
+      `「昨天 Balatro」显示具体起止时间区间：${yesterdayRange}`,
+    );
+  } finally {
+    if (sessionId !== null) {
+      try {
+        const residue = cleanupSessions([sessionId]);
+        const clean = Object.values(residue).every((value) => value === 0);
+        check(clean, `清理后 sessions/turns/chunks/facts/jobs 残留均为 0：${JSON.stringify(residue)}`);
+      } catch (error) {
+        check(false, `清理检索探针数据失败：${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    check(consoleErrors.length === 0, `console error 数为 0（实际：${consoleErrors.length}）`);
+    if (consoleErrors.length > 0) {
+      console.log(consoleErrors.join("\n"));
+    }
+  }
+  return checker;
+}
+
 async function main() {
   const args = process.argv.slice(2);
   const probeIndex = args.indexOf("--probe");
   const probeName = probeIndex >= 0 ? args[probeIndex + 1] : "";
-  const probes = { skeleton: probeSkeleton, chat: probeChat, profile: probeProfile };
+  const probes = {
+    skeleton: probeSkeleton,
+    chat: probeChat,
+    profile: probeProfile,
+    search: probeSearch,
+  };
   if (!probeName || !Object.hasOwn(probes, probeName)) {
     console.error(`用法：node scripts/smoke.mjs --probe <${Object.keys(probes).join("|")}>`);
     process.exitCode = 1;
