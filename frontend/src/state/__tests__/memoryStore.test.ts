@@ -5,6 +5,8 @@ import { statusLabel } from "../../utils/format";
 import {
   memoryState,
   refreshProfile,
+  refreshReflection,
+  refreshShortTerm,
   resetMemoryStore,
   runSearch,
   setProfileFilter,
@@ -317,5 +319,95 @@ describe("memoryStore search", () => {
     await first;
     expect(memoryState.searchResult?.query).toBe("新词");
     expect(memoryState.searchLoading).toBe(false);
+  });
+});
+
+describe("memoryStore shortTerm/reflection", () => {
+  beforeEach(() => {
+    resetMemoryStore();
+    vi.restoreAllMocks();
+  });
+
+  afterEach(() => {
+    resetMemoryStore();
+    vi.unstubAllGlobals();
+  });
+
+  it("refreshShortTerm 成功/404/stale 会话响应处理", async () => {
+    let resolveFirst!: (response: Response) => void;
+    let resolveSecond!: (response: Response) => void;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string) => {
+        if (url.includes("session_id=1")) {
+          return new Promise<Response>((resolve) => {
+            resolveFirst = resolve;
+          });
+        }
+        if (url.includes("session_id=2")) {
+          return new Promise<Response>((resolve) => {
+            resolveSecond = resolve;
+          });
+        }
+        return Promise.resolve(mockResponse({ detail: "session not found" }, 404, "Not Found"));
+      }),
+    );
+
+    const first = refreshShortTerm(1);
+    const second = refreshShortTerm(2);
+    resolveSecond(
+      mockResponse({ session_id: 2, window: [], summary: null, summary_version: null }),
+    );
+    await second;
+    expect(memoryState.shortTermSessionId).toBe(2);
+    expect(memoryState.shortTermData?.session_id).toBe(2);
+
+    resolveFirst(mockResponse({ session_id: 1, window: [], summary: null, summary_version: 9 }));
+    await first;
+    expect(memoryState.shortTermSessionId).toBe(2);
+    expect(memoryState.shortTermData?.session_id).toBe(2);
+    expect(memoryState.shortTermLoading).toBe(false);
+
+    await refreshShortTerm(9);
+    expect(memoryState.shortTermError).toBe("会话不存在");
+    expect(memoryState.shortTermData).toBeNull();
+  });
+
+  it("refreshReflection 成功/404/stale 会话响应处理", async () => {
+    let resolveFirst!: (response: Response) => void;
+    let resolveSecond!: (response: Response) => void;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string) => {
+        if (url.includes("session_id=1")) {
+          return new Promise<Response>((resolve) => {
+            resolveFirst = resolve;
+          });
+        }
+        if (url.includes("session_id=2")) {
+          return new Promise<Response>((resolve) => {
+            resolveSecond = resolve;
+          });
+        }
+        return Promise.resolve(mockResponse({ detail: "session not found" }, 404, "Not Found"));
+      }),
+    );
+
+    const first = refreshReflection(1);
+    const second = refreshReflection(2);
+    resolveSecond(mockResponse({ session_id: 2, latest: null, versions: [] }));
+    await second;
+    expect(memoryState.reflectionSessionId).toBe(2);
+    expect(memoryState.reflectionData?.session_id).toBe(2);
+
+    resolveFirst(mockResponse({ session_id: 1, latest: null, versions: [] }));
+    await first;
+    expect(memoryState.reflectionSessionId).toBe(2);
+    expect(memoryState.reflectionData?.session_id).toBe(2);
+    expect(memoryState.reflectionLoading).toBe(false);
+
+    await refreshReflection(9);
+    expect(memoryState.reflectionError).toBe("会话不存在");
+    expect(memoryState.reflectionData).toBeNull();
   });
 });

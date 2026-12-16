@@ -5,8 +5,10 @@ import type {
   HistoryResponse,
   Persona,
   ProfileResponse,
+  ReflectionResponse,
   SearchResponse,
   SessionsResponse,
+  ShortTermResponse,
 } from "./types";
 
 export function fetchSessions(): Promise<SessionsResponse> {
@@ -32,4 +34,12 @@ export function deleteFact(id: number): Promise<FactItem> {
 
 export function searchMemory(q: string): Promise<SearchResponse> {
   return apiFetch<SearchResponse>(`/api/memory/search?q=${encodeURIComponent(q)}`);
+}
+
+export function fetchShortTerm(sessionId: number): Promise<ShortTermResponse> {
+  return apiFetch<ShortTermResponse>(`/api/memory/short-term?session_id=${sessionId}`);
+}
+
+export function fetchReflection(sessionId: number): Promise<ReflectionResponse> {
+  return apiFetch<ReflectionResponse>(`/api/memory/reflection?session_id=${sessionId}`);
 }

@@ -58,3 +58,10 @@ export function recallScores(item: RecallItem): Array<{ label: string; value: st
     { label: "final", value: formatScore(item.final, 6) },
   ];
 }
+
+export function staleWarning(staleReason: number | null): string {
+  if (staleReason === null) {
+    return "摘要已失效，等待重算";
+  }
+  return `摘要已失效，等待重算（原因 fact #${staleReason}）`;
+}

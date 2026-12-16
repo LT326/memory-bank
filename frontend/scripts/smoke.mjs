@@ -1085,6 +1085,259 @@ async function probeSearch({ browser }) {
   return checker;
 }
 
+function seedMemoryProbe() {
+  const script = [
+    "import asyncio, json",
+    "from app.event_loop import use_selector_event_loop",
+    "use_selector_event_loop()",
+    "from app.db import close_pool, connection, transaction",
+    "async def main():",
+    "    async with connection() as conn, transaction(conn), conn.cursor() as cur:",
+    '        await cur.execute("INSERT INTO sessions (title) VALUES (%s) RETURNING id", ("web memory probe",))',
+    "        session_id = int((await cur.fetchone())[0])",
+    "        first_turn_id = None",
+    "        for turn_index in range(1, 11):",
+    '            await cur.execute("INSERT INTO turns (session_id, turn_index) VALUES (%s, %s) RETURNING id", (session_id, turn_index))',
+    "            turn_id = int((await cur.fetchone())[0])",
+    "            if first_turn_id is None:",
+    "                first_turn_id = turn_id",
+    "            await cur.execute(",
+    '                "INSERT INTO messages (turn_id, role, content) VALUES (%s, %s, %s), (%s, %s, %s)",',
+    '                (turn_id, "user", "第%d轮用户消息" % turn_index, turn_id, "assistant", "第%d轮助手回复" % turn_index),',
+    "            )",
+    "        await cur.execute(",
+    '            "INSERT INTO facts (subject, predicate, object, status, evidence_turn_id, evidence_quote) VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",',
+    '            ("user", "name", "探针小明", "superseded", first_turn_id, "探针事实证据"),',
+    "        )",
+    "        fact_id = int((await cur.fetchone())[0])",
+    "        await cur.execute(",
+    '            "INSERT INTO summaries (session_id, version, range_start, range_end, topic, open_items, tone, stale, stale_reason) "',
+    '            "VALUES (%s, 1, 1, 4, %s, %s, %s, false, NULL)",',
+    '            (session_id, "旧话题", "旧未决事项", "平静"),',
+    "        )",
+    "        await cur.execute(",
+    '            "INSERT INTO summaries (session_id, version, range_start, range_end, topic, open_items, tone, stale, stale_reason) "',
+    '            "VALUES (%s, 2, 5, 8, %s, %s, %s, true, %s)",',
+    '            (session_id, "新话题：周末爬山", "周末爬山计划", "轻松", fact_id),',
+    "        )",
+    "        await cur.execute(",
+    '            "INSERT INTO reflections (session_id, version, range_start, range_end, content, stale, stale_reason) "',
+    '            "VALUES (%s, 1, 1, 5, %s, false, NULL)",',
+    '            (session_id, "第一版画像内容\\n第一版第二行"),',
+    "        )",
+    "        await cur.execute(",
+    '            "INSERT INTO reflections (session_id, version, range_start, range_end, content, stale, stale_reason) "',
+    '            "VALUES (%s, 2, 1, 10, %s, true, %s)",',
+    '            (session_id, "最新画像内容\\n包含新偏好", fact_id),',
+    "        )",
+    "    await close_pool()",
+    '    print(json.dumps({"session_id": session_id, "fact_id": fact_id}))',
+    "asyncio.run(main())",
+  ].join("\n");
+  const result = spawnSync("uv", ["run", "python", "-c", script], {
+    cwd: BACKEND_DIR,
+    env: { ...process.env, PYTHONIOENCODING: "utf-8" },
+    encoding: "utf-8",
+  });
+  if (result.status !== 0) {
+    throw new Error(`预置记忆视图探针数据失败：${result.stderr || result.stdout}`);
+  }
+  const lines = (result.stdout ?? "").trim().split(/\r?\n/);
+  return JSON.parse(lines[lines.length - 1]);
+}
+
+async function probeMemory({ browser }) {
+  const checker = makeChecker();
+  const { check } = checker;
+  let seed = null;
+  let page = null;
+  let consoleErrors = [];
+
+  try {
+    seed = seedMemoryProbe();
+    const opened = await openPage(browser);
+    page = opened.page;
+    consoleErrors = opened.consoleErrors;
+    await page.goto(FRONTEND_URL, { waitUntil: "load" });
+    await page.waitForSelector('[data-testid="chat-input"]', { timeout: 15000 });
+    await waitForPage(
+      page,
+      (id) => !!document.querySelector(`[data-testid="session-item"][data-session-id="${id}"]`),
+      15000,
+      "侧栏出现探针会话",
+      seed.session_id,
+    );
+    const sessionItem = page.locator(
+      `[data-testid="session-item"][data-session-id="${seed.session_id}"]`,
+    );
+    await sessionItem.click();
+    await waitForPage(
+      page,
+      (id) =>
+        document
+          .querySelector(`[data-testid="session-item"][data-session-id="${id}"]`)
+          ?.classList.contains("session-item-active") === true,
+      5000,
+      "选中探针会话",
+      seed.session_id,
+    );
+
+    await page.click('[data-testid="tab-short_term"]');
+    await page.waitForSelector('[data-testid="short-term-version"]', { timeout: 15000 });
+    await waitForPage(
+      page,
+      () =>
+        (document.querySelector('[data-testid="short-term-version"]')?.textContent || "").includes(
+          "v2",
+        ),
+      15000,
+      "短期记忆 v2 加载",
+    );
+    const versionText = (await page.locator('[data-testid="short-term-version"]').innerText()).trim();
+    console.log(`短期记忆版本：${versionText}`);
+    check(versionText === "当前摘要版本 v2", "短期记忆头部显示「当前摘要版本 v2」");
+
+    const windowInfo = await page.evaluate(() => {
+      const items = [...document.querySelectorAll('[data-testid="window-message"]')];
+      const turns = items.map((el) => Number(el.getAttribute("data-turn-index")));
+      return {
+        count: items.length,
+        turns,
+        firstText: (items[0]?.textContent || "").trim(),
+        lastText: (items[items.length - 1]?.textContent || "").trim(),
+      };
+    });
+    const uniqueTurns = [...new Set(windowInfo.turns)];
+    console.log(
+      `短期窗口：${windowInfo.count} 条，首尾轮次 ${windowInfo.turns[0]}..${windowInfo.turns[windowInfo.turns.length - 1]}（轮次 ${uniqueTurns.join(",")}）`,
+    );
+    check(windowInfo.count === 16, "短期窗口恰为 16 条消息");
+    check(
+      windowInfo.turns[0] === 3 &&
+        windowInfo.turns[windowInfo.turns.length - 1] === 10 &&
+        !windowInfo.turns.includes(1) &&
+        !windowInfo.turns.includes(2) &&
+        uniqueTurns.join(",") === "3,4,5,6,7,8,9,10",
+      "窗口覆盖第 3–10 轮且不含第 1–2 轮",
+    );
+    check(
+      windowInfo.firstText.includes("第 3 轮 · 用户") &&
+        windowInfo.lastText.includes("第 10 轮 · 助手"),
+      "窗口项显示轮次与角色标签",
+    );
+
+    const summaryInfo = await page.evaluate(() => ({
+      version: (document.querySelector('[data-testid="summary-version"]')?.textContent || "").trim(),
+      range: (document.querySelector('[data-testid="summary-range"]')?.textContent || "").trim(),
+      topic: (document.querySelector('[data-field="topic"]')?.textContent || "").trim(),
+      openItems: (document.querySelector('[data-field="open_items"]')?.textContent || "").trim(),
+      tone: (document.querySelector('[data-field="tone"]')?.textContent || "").trim(),
+      stale: (document.querySelector('[data-testid="summary-stale"]')?.textContent || "").trim(),
+    }));
+    console.log(
+      `摘要：${summaryInfo.version} ${summaryInfo.range} topic=${summaryInfo.topic} open_items=${summaryInfo.openItems} tone=${summaryInfo.tone}`,
+    );
+    console.log(`stale 警示：${summaryInfo.stale}`);
+    check(
+      summaryInfo.version === "v2" && summaryInfo.range.includes("5–8"),
+      "摘要卡显示版本 v2 与覆盖区间 5–8",
+    );
+    check(
+      summaryInfo.topic.includes("周末爬山") &&
+        summaryInfo.openItems.includes("周末爬山计划") &&
+        summaryInfo.tone === "轻松",
+      "摘要卡显示 topic / open_items / tone 字段",
+    );
+    check(
+      summaryInfo.stale === `摘要已失效，等待重算（原因 fact #${seed.fact_id}）`,
+      "摘要 stale 警示包含 fact id",
+    );
+
+    await page.click('[data-testid="tab-reflection"]');
+    await page.waitForSelector('[data-testid="reflection-latest-content"]', { timeout: 15000 });
+    const reflectionInfo = await page.evaluate(() => {
+      const contentEl = document.querySelector('[data-testid="reflection-latest-content"]');
+      const historyItems = [...document.querySelectorAll('[data-testid="reflection-history-item"]')];
+      return {
+        latest: {
+          version: (
+            document.querySelector('[data-testid="reflection-latest-version"]')?.textContent || ""
+          ).trim(),
+          range: (
+            document.querySelector('[data-testid="reflection-latest-range"]')?.textContent || ""
+          ).trim(),
+          content: contentEl?.textContent || "",
+          stale: (
+            document.querySelector('[data-testid="reflection-latest-stale"]')?.textContent || ""
+          ).trim(),
+        },
+        historyCount: historyItems.length,
+        historyVersions: historyItems.map((el) => el.getAttribute("data-version")),
+        historyText: (historyItems[0]?.textContent || "").trim(),
+        bodies: document.querySelectorAll('[data-testid="reflection-history-body"]').length,
+      };
+    });
+    console.log(
+      `反思最新版：${reflectionInfo.latest.version} ${reflectionInfo.latest.range} 历史版本 ${reflectionInfo.historyCount} 个（${reflectionInfo.historyVersions.join(",")}）`,
+    );
+    console.log(`反思最新版 stale 警示：${reflectionInfo.latest.stale}`);
+    check(
+      reflectionInfo.latest.version === "v2" && reflectionInfo.latest.range.includes("1–10"),
+      "反思最新版显示 v2 与覆盖区间 1–10",
+    );
+    check(
+      reflectionInfo.latest.content.includes("最新画像内容") &&
+        reflectionInfo.latest.content.includes("包含新偏好") &&
+        reflectionInfo.latest.content.includes("\n"),
+      "反思最新版内容默认展开可见且保留换行",
+    );
+    check(
+      reflectionInfo.latest.stale === `摘要已失效，等待重算（原因 fact #${seed.fact_id}）`,
+      "反思最新版 stale 警示包含 fact id",
+    );
+    check(
+      reflectionInfo.historyCount === 1 &&
+        reflectionInfo.historyVersions[0] === "1" &&
+        reflectionInfo.bodies === 0,
+      "历史版本含 v1 折叠项且默认折叠",
+    );
+    check(
+      reflectionInfo.historyText.includes("版本 v1") &&
+        reflectionInfo.historyText.includes("覆盖区间 1–5"),
+      "历史行摘要含版本与覆盖区间",
+    );
+    await page.locator('[data-testid="reflection-history-toggle"]').first().click();
+    await page.waitForSelector('[data-testid="reflection-history-body"]', { timeout: 5000 });
+    const historyBodyText = (
+      await page.locator('[data-testid="reflection-history-body"]').innerText()
+    ).trim();
+    console.log(`展开历史 v1：${historyBodyText.replace(/\s+/g, " ").slice(0, 90)}`);
+    check(
+      historyBodyText.includes("第一版画像内容") &&
+        historyBodyText.includes("第一版第二行") &&
+        historyBodyText.includes("stale_reason：—"),
+      "展开历史 v1 可见完整 content 与 stale_reason",
+    );
+  } finally {
+    if (seed !== null) {
+      try {
+        const residue = cleanupSessions([seed.session_id]);
+        const clean = Object.values(residue).every((value) => value === 0);
+        check(clean, `清理后 sessions/turns/chunks/facts/jobs 残留均为 0：${JSON.stringify(residue)}`);
+      } catch (error) {
+        check(false, `清理记忆视图探针数据失败：${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    if (page !== null) {
+      check(consoleErrors.length === 0, `console error 数为 0（实际：${consoleErrors.length}）`);
+      if (consoleErrors.length > 0) {
+        console.log(consoleErrors.join("\n"));
+      }
+    }
+  }
+  return checker;
+}
+
 async function main() {
   const args = process.argv.slice(2);
   const probeIndex = args.indexOf("--probe");
@@ -1094,6 +1347,7 @@ async function main() {
     chat: probeChat,
     profile: probeProfile,
     search: probeSearch,
+    memory: probeMemory,
   };
   if (!probeName || !Object.hasOwn(probes, probeName)) {
     console.error(`用法：node scripts/smoke.mjs --probe <${Object.keys(probes).join("|")}>`);

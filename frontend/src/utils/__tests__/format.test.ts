@@ -7,6 +7,7 @@ import {
   formatScore,
   formatTimeRange,
   recallScores,
+  staleWarning,
   statusLabel,
 } from "../format";
 
@@ -80,5 +81,10 @@ describe("format utils", () => {
       { label: "rrf", value: "0.032787" },
       { label: "final", value: "0.049180" },
     ]);
+  });
+
+  it("staleWarning 有原因时拼 fact id，无原因时不拼", () => {
+    expect(staleWarning(99)).toBe("摘要已失效，等待重算（原因 fact #99）");
+    expect(staleWarning(null)).toBe("摘要已失效，等待重算");
   });
 });

@@ -1,8 +1,20 @@
 import { reactive } from "vue";
 
-import { deleteFact, fetchProfile, searchMemory } from "../api/endpoints";
+import {
+  deleteFact,
+  fetchProfile,
+  fetchReflection,
+  fetchShortTerm,
+  searchMemory,
+} from "../api/endpoints";
 import { ApiError } from "../api/http";
-import type { FactItem, FactStatus, SearchResponse } from "../api/types";
+import type {
+  FactItem,
+  FactStatus,
+  ReflectionResponse,
+  SearchResponse,
+  ShortTermResponse,
+} from "../api/types";
 
 export type ProfileFilter = "all" | FactStatus;
 
@@ -15,6 +27,14 @@ export interface MemoryState {
   searchLoading: boolean;
   searchError: string | null;
   searchLastQuery: string;
+  shortTermData: ShortTermResponse | null;
+  shortTermSessionId: number | null;
+  shortTermLoading: boolean;
+  shortTermError: string | null;
+  reflectionData: ReflectionResponse | null;
+  reflectionSessionId: number | null;
+  reflectionLoading: boolean;
+  reflectionError: string | null;
 }
 
 function createInitialState(): MemoryState {
@@ -27,6 +47,14 @@ function createInitialState(): MemoryState {
     searchLoading: false,
     searchError: null,
     searchLastQuery: "",
+    shortTermData: null,
+    shortTermSessionId: null,
+    shortTermLoading: false,
+    shortTermError: null,
+    reflectionData: null,
+    reflectionSessionId: null,
+    reflectionLoading: false,
+    reflectionError: null,
   };
 }
 
@@ -34,6 +62,8 @@ export const memoryState = reactive<MemoryState>(createInitialState());
 
 let profileRequestSeq = 0;
 let searchRequestSeq = 0;
+let shortTermRequestSeq = 0;
+let reflectionRequestSeq = 0;
 
 function errorText(error: unknown): string {
   if (error instanceof ApiError) {
@@ -156,8 +186,74 @@ export async function runSearch(rawQuery: string): Promise<void> {
   }
 }
 
+function sessionScopedError(error: unknown, fallback: string): string {
+  if (error instanceof ApiError) {
+    return error.status === 404 ? "会话不存在" : error.detail;
+  }
+  if (error instanceof Error && error.message) {
+    return error.message;
+  }
+  return fallback;
+}
+
+export async function refreshShortTerm(sessionId: number): Promise<void> {
+  const seq = ++shortTermRequestSeq;
+  if (memoryState.shortTermSessionId !== sessionId) {
+    memoryState.shortTermData = null;
+  }
+  memoryState.shortTermSessionId = sessionId;
+  memoryState.shortTermLoading = true;
+  memoryState.shortTermError = null;
+  try {
+    const response = await fetchShortTerm(sessionId);
+    if (seq !== shortTermRequestSeq) {
+      return;
+    }
+    memoryState.shortTermData = response;
+  } catch (error) {
+    if (seq !== shortTermRequestSeq) {
+      return;
+    }
+    memoryState.shortTermData = null;
+    memoryState.shortTermError = sessionScopedError(error, "加载短期记忆失败，请稍后重试");
+  } finally {
+    if (seq === shortTermRequestSeq) {
+      memoryState.shortTermLoading = false;
+    }
+  }
+}
+
+export async function refreshReflection(sessionId: number): Promise<void> {
+  const seq = ++reflectionRequestSeq;
+  if (memoryState.reflectionSessionId !== sessionId) {
+    memoryState.reflectionData = null;
+  }
+  memoryState.reflectionSessionId = sessionId;
+  memoryState.reflectionLoading = true;
+  memoryState.reflectionError = null;
+  try {
+    const response = await fetchReflection(sessionId);
+    if (seq !== reflectionRequestSeq) {
+      return;
+    }
+    memoryState.reflectionData = response;
+  } catch (error) {
+    if (seq !== reflectionRequestSeq) {
+      return;
+    }
+    memoryState.reflectionData = null;
+    memoryState.reflectionError = sessionScopedError(error, "加载反思画像失败，请稍后重试");
+  } finally {
+    if (seq === reflectionRequestSeq) {
+      memoryState.reflectionLoading = false;
+    }
+  }
+}
+
 export function resetMemoryStore(): void {
   profileRequestSeq += 1;
   searchRequestSeq += 1;
+  shortTermRequestSeq += 1;
+  reflectionRequestSeq += 1;
   Object.assign(memoryState, createInitialState());
 }
