@@ -11,8 +11,12 @@
   `{dialogue_id, turn_index, expected_facts: [{subject, predicate, object, action}], forbidden_facts: [{subject, predicate, object}]}`
   `action ∈ {add, update, confirm, retract}`；每段对话每一轮都必须有一条标注。
 - `eval/labels/queries.jsonl`：每行
-  `{query_id, dialogue_id, split, query, target_kind: "chunk"|"fact", expected_turn_ids: [...], expected_fact: {...}|null, tags: [...]}`
+  `{query_id, dialogue_id, split, query, target_kind: "chunk"|"fact", expected_turn_ids: [...], expected_fact: {...}|null, tags: [...], turn_day_offsets?: [...]}`
   `chunk` 查询要求 `expected_fact == null`；`fact` 查询要求 `expected_fact` 非空。
+  可选 `turn_day_offsets` 与对话轮数等长：第 i 轮相对评测当天（now）的创建时间偏移天数
+  （0 = 当天、-1 = 昨天、-2 = 前天、-7 = 上周同一天）；所有 `time_expr_rule` 查询必须提供，
+  且 `expected_turn_ids` 对应轮次落入 `parse_time_window(query)` 窗口内（`time_chat_regression`
+  要求全部轮次在窗口内）；`time_expr_llm` 查询必须被判为规则解析器返回 None。
 
 约束：语料全部合成，不得出现手机号 / 邮箱 / 身份证号等真实信息模式；`heldout` 查询恰好 10 条，
 不参与任何调参；回归 tag 与负例/冲突条数下限见 `validate_dataset`。本文件在 T6.1 只提供
@@ -27,6 +31,7 @@ import re
 import sys
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from datetime import datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +42,9 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from app import predicates
+from app.memory.episodic import parse_time_window
+
+_VALIDATION_NOW = datetime(2026, 12, 16, 12, 0)
 
 CORPUS_PATH = EVAL_DIR / "corpus" / "dialogues.jsonl"
 FACT_LABELS_PATH = EVAL_DIR / "labels" / "facts.jsonl"
@@ -126,6 +134,7 @@ class QueryLabel:
     expected_turn_ids: tuple[int, ...]
     expected_fact: FactTriple | None
     tags: tuple[str, ...]
+    turn_day_offsets: tuple[int, ...] | None = None
 
 
 def _load_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -140,7 +149,9 @@ def _load_jsonl(path: Path) -> list[dict[str, Any]]:
         try:
             payload = json.loads(raw)
         except json.JSONDecodeError as exc:
-            raise DatasetError(f"{path.name}:{lineno} JSON 解析失败：{exc.msg}") from exc
+            raise DatasetError(
+                f"{path.name}:{lineno} JSON 解析失败：{exc.msg}"
+            ) from exc
         if not isinstance(payload, dict):
             raise DatasetError(f"{path.name}:{lineno} 必须是 JSON 对象")
         rows.append(payload)
@@ -271,7 +282,15 @@ def load_query_labels(path: Path | None = None) -> list[QueryLabel]:
             raise DatasetError(f"{where} 缺少字段 expected_fact")
         raw_fact = row.get("expected_fact")
         expected_fact = (
-            None if raw_fact is None else _parse_triple(raw_fact, f"{where} expected_fact")
+            None
+            if raw_fact is None
+            else _parse_triple(raw_fact, f"{where} expected_fact")
+        )
+        raw_offsets = row.get("turn_day_offsets")
+        offsets = (
+            None
+            if raw_offsets is None
+            else tuple(_require_int_list(row, "turn_day_offsets", where))
         )
         labels.append(
             QueryLabel(
@@ -285,6 +304,7 @@ def load_query_labels(path: Path | None = None) -> list[QueryLabel]:
                 ),
                 expected_fact=expected_fact,
                 tags=tuple(_require_str_list(row, "tags", where)),
+                turn_day_offsets=offsets,
             )
         )
     return labels
@@ -325,8 +345,14 @@ def _validate_triple(triple: FactTriple, where: str) -> list[str]:
 
 def _simulate_facts(
     corpus: list[Dialogue], fact_labels: list[FactLabel]
-) -> tuple[dict[str, int], list[str], dict[str, int]]:
-    """按 expected_facts 推演各对话 active fact 数量轨迹与动作计数。"""
+) -> tuple[
+    dict[str, int],
+    list[str],
+    dict[str, int],
+    dict[str, list[tuple[int, int, str, str, str]]],
+    set[tuple[str, int]],
+]:
+    """按 expected_facts 推演 active fact 轨迹、动作计数与冲突涉及回合。"""
     labels_by_dialogue: dict[str, list[FactLabel]] = defaultdict(list)
     for label in fact_labels:
         labels_by_dialogue[label.dialogue_id].append(label)
@@ -338,10 +364,13 @@ def _simulate_facts(
         "retract": 0,
         "multi_append": 0,
     }
+    final_active: dict[str, list[tuple[int, int, str, str, str]]] = {}
+    conflict_turns: set[tuple[str, int]] = set()
     for dialogue in corpus:
-        active: dict[tuple[str, str, str], None] = {}
+        active: dict[tuple[str, str, str], int] = {}
         seen_subject_predicate: set[tuple[str, str]] = set()
         dialogue_max = 0
+        seq = 0
         labels = sorted(
             labels_by_dialogue.get(dialogue.dialogue_id, []),
             key=lambda label: label.turn_index,
@@ -353,13 +382,17 @@ def _simulate_facts(
                 predicate = predicates.PREDICATES.get(fact.predicate)
                 is_multi = predicate is not None and predicate.cardinality == "multi"
                 if fact.action == "add":
-                    if (
+                    appended = (
                         is_multi
                         and (fact.subject, fact.predicate) in seen_subject_predicate
                         and key not in active
-                    ):
+                    )
+                    if appended:
                         counts["multi_append"] += 1
-                    active[key] = None
+                        conflict_turns.add((label.dialogue_id, label.turn_index))
+                    if key not in active:
+                        seq += 1
+                        active[key] = seq
                     seen_subject_predicate.add((fact.subject, fact.predicate))
                 elif fact.action == "update":
                     for old_key in [
@@ -370,22 +403,67 @@ def _simulate_facts(
                         and existing != key
                     ]:
                         active.pop(old_key, None)
-                    active[key] = None
+                    if key not in active:
+                        seq += 1
+                        active[key] = seq
                     seen_subject_predicate.add((fact.subject, fact.predicate))
                     counts["update"] += 1
+                    conflict_turns.add((label.dialogue_id, label.turn_index))
                 elif fact.action == "confirm":
                     if key not in active:
                         issues.append(f"{where} confirm 目标不在 active 集合")
                     counts["confirm"] += 1
+                    conflict_turns.add((label.dialogue_id, label.turn_index))
                 elif fact.action == "retract":
                     if key not in active:
                         issues.append(f"{where} retract 目标不在 active 集合")
                     else:
                         active.pop(key, None)
                     counts["retract"] += 1
+                    conflict_turns.add((label.dialogue_id, label.turn_index))
                 dialogue_max = max(dialogue_max, len(active))
         max_active[dialogue.dialogue_id] = dialogue_max
-    return max_active, issues, counts
+        turn_by_key = {
+            (fact.subject, fact.predicate, fact.object): label.turn_index
+            for label in labels
+            for fact in label.expected_facts
+        }
+        final_active[dialogue.dialogue_id] = [
+            (
+                turn_by_key.get(key, 0),
+                order,
+                key[0],
+                key[1],
+                key[2],
+            )
+            for key, order in active.items()
+        ]
+    return max_active, issues, counts, final_active, conflict_turns
+
+
+def injection_rank_at_end(
+    dialogue_id: str,
+    final_active: dict[str, list[tuple[int, int, str, str, str]]],
+    target: FactTriple,
+) -> int | None:
+    """按注入排序近似（pinned → priority → 最近确认轮次 → 插入序）返回 1 基名次。"""
+    facts = final_active.get(dialogue_id, [])
+
+    def sort_key(item: tuple[int, int, str, str, str]) -> tuple[int, int, int, int]:
+        turn_index, order, _subject, predicate_name, _object = item
+        predicate = predicates.PREDICATES.get(predicate_name)
+        pinned = int(predicate.pinned) if predicate else 0
+        priority = predicate.priority if predicate else 0
+        return (-pinned, -priority, -turn_index, order)
+
+    for rank, item in enumerate(sorted(facts, key=sort_key), start=1):
+        if (item[2], item[3], item[4]) == (
+            target.subject,
+            target.predicate,
+            target.object,
+        ):
+            return rank
+    return None
 
 
 def dataset_stats(
@@ -393,26 +471,23 @@ def dataset_stats(
 ) -> dict[str, Any]:
     dev_dialogues = [d for d in corpus if d.split == "dev"]
     heldout_dialogues = [d for d in corpus if d.split == "heldout"]
+    dev_ids = {d.dialogue_id for d in dev_dialogues}
     dev_queries = [q for q in query_labels if q.split == "dev"]
     heldout_queries = [q for q in query_labels if q.split == "heldout"]
+    dev_fact_labels = [label for label in fact_labels if label.dialogue_id in dev_ids]
     tag_counts = Counter(tag for query in dev_queries for tag in query.tags)
 
-    max_active, issues, action_counts = _simulate_facts(corpus, fact_labels)
+    max_active, issues, action_counts, final_active, conflict_turns = _simulate_facts(
+        corpus, fact_labels
+    )
     max_dialogue = max(max_active, key=lambda key: max_active[key], default=None)
 
-    forbidden_total = sum(len(label.forbidden_facts) for label in fact_labels)
-    chitchat_turns = sum(1 for label in fact_labels if not label.expected_facts)
+    forbidden_total = sum(len(label.forbidden_facts) for label in dev_fact_labels)
+    chitchat_turns = sum(1 for label in dev_fact_labels if not label.expected_facts)
     time_expr_queries = sum(1 for q in dev_queries if "time_expr" in q.tags)
-    conflicts_total = (
-        action_counts["update"]
-        + action_counts["retract"]
-        + action_counts["confirm"]
-        + action_counts["multi_append"]
-        + time_expr_queries
-    )
-    identifier_queries = [
-        q for q in dev_queries if "identifier_sparse_raw" in q.tags
-    ]
+    conflict_action_turns = len([turn for turn in conflict_turns if turn[0] in dev_ids])
+    conflicts_total = conflict_action_turns + time_expr_queries
+    identifier_queries = [q for q in dev_queries if "identifier_sparse_raw" in q.tags]
     identifier_corpus_lower = " ".join(q.query.lower() for q in identifier_queries)
 
     return {
@@ -435,7 +510,9 @@ def dataset_stats(
             "retract": action_counts["retract"],
             "confirm": action_counts["confirm"],
             "multi_append": action_counts["multi_append"],
+            "fact_action_turns": conflict_action_turns,
             "time_expr_queries": time_expr_queries,
+            "time_expr_rule_queries": tag_counts.get("time_expr_rule", 0),
             "time_expr_llm_queries": tag_counts.get("time_expr_llm", 0),
             "total": conflicts_total,
         },
@@ -452,6 +529,7 @@ def dataset_stats(
             "count": max_active.get(max_dialogue, 0) if max_dialogue else 0,
         },
         "max_active_by_dialogue": max_active,
+        "final_active_by_dialogue": final_active,
         "simulation_issues": issues,
     }
 
@@ -477,11 +555,12 @@ def validate_dataset(
                     f"{dialogue.dialogue_id} stale 回归用例轮数 {turn_count} 不在 13–16 内"
                 )
         elif not 6 <= turn_count <= 12:
-            errors.append(
-                f"{dialogue.dialogue_id} 轮数 {turn_count} 不在 6–12 内"
-            )
+            errors.append(f"{dialogue.dialogue_id} 轮数 {turn_count} 不在 6–12 内")
         for turn in dialogue.turns:
-            for field_name, text in (("user", turn.user), ("assistant", turn.assistant)):
+            for field_name, text in (
+                ("user", turn.user),
+                ("assistant", turn.assistant),
+            ):
                 hits = find_sensitive_patterns(text)
                 if hits:
                     errors.append(
@@ -505,16 +584,39 @@ def validate_dataset(
         if key in seen_fact_turns:
             errors.append(f"重复 fact 标注回合：{label.dialogue_id}#{label.turn_index}")
         seen_fact_turns.add(key)
+        seen_expected: set[tuple[str, str, str, str]] = set()
         for expected in label.expected_facts:
+            entry = (
+                expected.subject,
+                expected.predicate,
+                expected.object,
+                expected.action,
+            )
+            if entry in seen_expected:
+                errors.append(f"{where} 重复 expected_fact：{entry}")
+            seen_expected.add(entry)
             if expected.action not in ACTIONS:
                 errors.append(f"{where} action 非法：{expected.action}")
+            for text in (expected.subject, expected.object):
+                hits = find_sensitive_patterns(text)
+                if hits:
+                    errors.append(f"{where} expected_fact 含真实信息模式：{hits}")
             errors.extend(
                 _validate_triple(
                     FactTriple(expected.subject, expected.predicate, expected.object),
                     where,
                 )
             )
+        seen_forbidden: set[tuple[str, str, str]] = set()
         for forbidden in label.forbidden_facts:
+            entry = (forbidden.subject, forbidden.predicate, forbidden.object)
+            if entry in seen_forbidden:
+                errors.append(f"{where} 重复 forbidden_fact：{entry}")
+            seen_forbidden.add(entry)
+            for text in (forbidden.subject, forbidden.object):
+                hits = find_sensitive_patterns(text)
+                if hits:
+                    errors.append(f"{where} forbidden_fact 含真实信息模式：{hits}")
             errors.extend(_validate_triple(forbidden, f"{where} forbidden"))
     for dialogue in corpus:
         for turn in dialogue.turns:
@@ -540,6 +642,11 @@ def validate_dataset(
         if hits:
             errors.append(f"{where} query 含真实信息模式：{hits}")
         dialogue = dialogue_by_id.get(query.dialogue_id)
+        turns_by_index = (
+            {turn.turn_index: turn for turn in dialogue.turns}
+            if dialogue is not None
+            else {}
+        )
         if dialogue is None:
             errors.append(f"{where} 引用不存在的 dialogue_id：{query.dialogue_id}")
         else:
@@ -547,9 +654,11 @@ def validate_dataset(
                 errors.append(
                     f"{where} split={query.split} 与对话 {dialogue.dialogue_id} split={dialogue.split} 不一致"
                 )
-            valid_turn_ids = {turn.turn_index for turn in dialogue.turns}
+            valid_turn_ids = set(turns_by_index)
             if not query.expected_turn_ids:
                 errors.append(f"{where} expected_turn_ids 不能为空")
+            if len(set(query.expected_turn_ids)) != len(query.expected_turn_ids):
+                errors.append(f"{where} expected_turn_ids 含重复项")
             missing_turns = [
                 turn_id
                 for turn_id in query.expected_turn_ids
@@ -569,6 +678,65 @@ def validate_dataset(
                 errors.extend(
                     _validate_triple(query.expected_fact, f"{where} expected_fact")
                 )
+                hits = find_sensitive_patterns(query.expected_fact.object)
+                if hits:
+                    errors.append(f"{where} expected_fact 含真实信息模式：{hits}")
+                object_key = query.expected_fact.object.casefold()
+                evidence_text = " ".join(
+                    turns_by_index[turn_id].user.casefold()
+                    for turn_id in query.expected_turn_ids
+                    if turn_id in turns_by_index
+                )
+                if query.expected_turn_ids and object_key not in evidence_text:
+                    errors.append(
+                        f"{where} expected_turn_ids={list(query.expected_turn_ids)} "
+                        f"的原文不含 expected_fact.object：{query.expected_fact.object}"
+                    )
+        offsets = query.turn_day_offsets
+        if offsets is not None:
+            if dialogue is not None and len(offsets) != len(dialogue.turns):
+                errors.append(
+                    f"{where} turn_day_offsets 长度 {len(offsets)} 与对话轮数 {len(dialogue.turns)} 不一致"
+                )
+            if "time_expr_rule" not in query.tags:
+                errors.append(
+                    f"{where} 只有 time_expr_rule 查询应提供 turn_day_offsets"
+                )
+        if "time_expr_rule" in query.tags or "time_expr_llm" in query.tags:
+            window = parse_time_window(query.query, _VALIDATION_NOW)
+            if "time_expr_rule" in query.tags:
+                if window is None:
+                    errors.append(
+                        f"{where} 标为 time_expr_rule 但确定性解析器返回 None"
+                    )
+                if offsets is None:
+                    errors.append(f"{where} time_expr_rule 查询缺少 turn_day_offsets")
+                elif dialogue is not None and len(offsets) == len(dialogue.turns):
+                    indexed_offsets = list(enumerate(offsets, start=1))
+
+                    def _in_window(offset: int, bounds: tuple[int, int]) -> bool:
+                        day = (_VALIDATION_NOW + timedelta(days=offset)).date()
+                        moment = int(datetime.combine(day, time(12, 0)).timestamp())
+                        return bounds[0] <= moment <= bounds[1]
+
+                    if window is not None:
+                        for turn_id in query.expected_turn_ids:
+                            if 1 <= turn_id <= len(offsets) and not _in_window(
+                                offsets[turn_id - 1], window
+                            ):
+                                errors.append(
+                                    f"{where} expected_turn_ids={turn_id} 偏移 "
+                                    f"{offsets[turn_id - 1]} 天不在时间窗内"
+                                )
+                        if "time_chat_regression" in query.tags:
+                            for turn_id, offset in indexed_offsets:
+                                if not _in_window(offset, window):
+                                    errors.append(
+                                        f"{where} time_chat_regression 第 {turn_id} 轮"
+                                        f"（偏移 {offset} 天）不在时间窗内"
+                                    )
+            if "time_expr_llm" in query.tags and window is not None:
+                errors.append(f"{where} 标为 time_expr_llm 但确定性解析器能解析出窗口")
         if query.split in query_texts_by_split:
             query_texts_by_split[query.split].add(query.query.strip().lower())
     overlap = query_texts_by_split["dev"] & query_texts_by_split["heldout"]
@@ -579,9 +747,7 @@ def validate_dataset(
     errors.extend(stats["simulation_issues"])
 
     if stats["dialogues_dev"] < REQUIRED_DEV_DIALOGUES:
-        errors.append(
-            f"dev 对话数 {stats['dialogues_dev']} < {REQUIRED_DEV_DIALOGUES}"
-        )
+        errors.append(f"dev 对话数 {stats['dialogues_dev']} < {REQUIRED_DEV_DIALOGUES}")
     if stats["dev_turns"] < REQUIRED_DEV_TURNS:
         errors.append(f"dev 总轮数 {stats['dev_turns']} < {REQUIRED_DEV_TURNS}")
     if stats["dev_queries"] < REQUIRED_DEV_QUERIES:
@@ -595,19 +761,21 @@ def validate_dataset(
         if tag_counts.get(tag, 0) < 1:
             errors.append(f"dev 查询缺少回归 tag：{tag}")
     if stats["negatives"]["total"] < REQUIRED_NEGATIVES:
-        errors.append(
-            f"负例总数 {stats['negatives']['total']} < {REQUIRED_NEGATIVES}"
-        )
+        errors.append(f"负例总数 {stats['negatives']['total']} < {REQUIRED_NEGATIVES}")
     conflicts = stats["conflicts"]
-    for category in ("update", "retract", "confirm", "multi_append", "time_expr_queries"):
+    for category in (
+        "update",
+        "retract",
+        "confirm",
+        "multi_append",
+        "time_expr_queries",
+        "time_expr_rule_queries",
+        "time_expr_llm_queries",
+    ):
         if conflicts[category] < 1:
             errors.append(f"更新/冲突用例缺少类别：{category}")
     if conflicts["total"] < REQUIRED_CONFLICTS:
-        errors.append(
-            f"更新/冲突用例总数 {conflicts['total']} < {REQUIRED_CONFLICTS}"
-        )
-    if not (conflicts.get("time_expr_llm_queries", 0) >= 1):
-        errors.append("缺少 time_expr_llm 复杂时间表达查询")
+        errors.append(f"更新/冲突用例总数 {conflicts['total']} < {REQUIRED_CONFLICTS}")
     for pattern, covered in stats["identifier_coverage"].items():
         if not covered:
             errors.append(f"identifier_sparse_raw 查询未覆盖：{pattern}")
@@ -629,6 +797,18 @@ def validate_dataset(
                 errors.append(
                     f"{query.query_id} 的对话 {query.dialogue_id} active fact 仅 {count} 条（需 ≥81）"
                 )
+            if query.expected_fact is not None:
+                rank = injection_rank_at_end(
+                    query.dialogue_id,
+                    stats["final_active_by_dialogue"],
+                    query.expected_fact,
+                )
+                if rank is None:
+                    errors.append(f"{query.query_id} 目标事实不在最终 active 集合")
+                elif rank <= 80:
+                    errors.append(
+                        f"{query.query_id} 目标事实注入名次为 {rank}（需 > 80 才不在 top-80 注入内）"
+                    )
     if max_fact_dialogue is None:
         errors.append("语料为空")
 
@@ -666,18 +846,20 @@ def format_report(stats: dict[str, Any], errors: list[str]) -> str:
         f"查询：dev={stats['dev_queries']}，held-out={stats['heldout_queries']}",
         f"fact 标注行={stats['fact_label_rows']}，expected_facts={stats['expected_facts']}",
         (
-            f"负例：闲聊/空预期轮={stats['negatives']['chitchat_turns']}，"
-            f"被否定旧事实={stats['negatives']['forbidden_old_facts']}，"
+            f"负例（dev）：闲聊/空预期轮={stats['negatives']['chitchat_turns']}，"
+            f"被否定/被替代旧事实={stats['negatives']['forbidden_old_facts']}，"
             f"合计={stats['negatives']['total']}"
         ),
         (
-            "更新/冲突："
+            "更新/冲突（dev，不同条目）："
             f"update={stats['conflicts']['update']}，"
             f"retract={stats['conflicts']['retract']}，"
             f"confirm={stats['conflicts']['confirm']}，"
             f"multi_append={stats['conflicts']['multi_append']}，"
-            f"time_expr={stats['conflicts']['time_expr_queries']}"
-            f"（llm={stats['conflicts']['time_expr_llm_queries']}），"
+            f"冲突动作回合={stats['conflicts']['fact_action_turns']}，"
+            f"time_expr 查询={stats['conflicts']['time_expr_queries']}"
+            f"（rule={stats['conflicts']['time_expr_rule_queries']}，"
+            f"llm={stats['conflicts']['time_expr_llm_queries']}），"
             f"合计={stats['conflicts']['total']}"
         ),
         "回归 tag 覆盖（dev 查询）："

@@ -58,6 +58,7 @@ def test_conflicts_and_negatives_have_required_breakdown(dataset):
         "confirm",
         "multi_append",
         "time_expr_queries",
+        "time_expr_rule_queries",
         "time_expr_llm_queries",
     ):
         assert conflicts[key] >= 1
@@ -116,7 +117,11 @@ def test_fact_label_coverage_and_active_tracking(dataset):
     errors = metrics.validate_dataset(corpus, broken, query_labels)
     assert any("retract 目标不在 active 集合" in error for error in errors)
 
-    missing = [label for label in fact_labels if label.dialogue_id != "D01" or label.turn_index != 4]
+    missing = [
+        label
+        for label in fact_labels
+        if label.dialogue_id != "D01" or label.turn_index != 4
+    ]
     errors = metrics.validate_dataset(corpus, missing, query_labels)
     assert any("缺少 fact 标注行" in error for error in errors)
 
@@ -132,14 +137,18 @@ def test_sensitive_patterns_rejected(dataset):
             *corpus[0].turns[1:],
         ),
     )
-    errors = metrics.validate_dataset([dirty_dialogue, *corpus[1:]], fact_labels, query_labels)
+    errors = metrics.validate_dataset(
+        [dirty_dialogue, *corpus[1:]], fact_labels, query_labels
+    )
     assert any("含真实信息模式" in error for error in errors)
 
 
 def test_turn_count_rule(dataset):
     corpus, fact_labels, query_labels = dataset
     short_dialogue = replace(corpus[0], turns=corpus[0].turns[:5])
-    errors = metrics.validate_dataset([short_dialogue, *corpus[1:]], fact_labels, query_labels)
+    errors = metrics.validate_dataset(
+        [short_dialogue, *corpus[1:]], fact_labels, query_labels
+    )
     assert any("不在 6–12 内" in error for error in errors)
 
 
@@ -176,7 +185,7 @@ def test_load_errors(tmp_path):
         metrics.load_corpus(missing_field)
 
 
-def test_cli_validate_ok_and_requires_flag(monkeypatch):
+def test_cli_validate_ok_and_requires_flag():
     assert metrics.main(["--validate"]) == 0
     assert metrics.main([]) == 2
 
@@ -187,3 +196,86 @@ def test_cli_validate_bad_corpus_nonzero(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(metrics, "CORPUS_PATH", bad)
     assert metrics.main(["--validate"]) == 1
     assert "加载失败" in capsys.readouterr().out
+
+
+def test_fact_query_turn_must_contain_object(dataset):
+    corpus, fact_labels, query_labels = dataset
+    target = next(q for q in query_labels if q.query_id == "d01_name")
+    mutated = [replace(target, expected_turn_ids=(8,))] + [
+        q for q in query_labels if q.query_id != target.query_id
+    ]
+    errors = metrics.validate_dataset(corpus, fact_labels, mutated)
+    assert any("原文不含 expected_fact.object" in error for error in errors)
+
+
+def test_time_expr_tags_match_parser_and_offsets(dataset):
+    corpus, fact_labels, query_labels = dataset
+    llm_query = next(q for q in query_labels if q.query_id == "d11_time_complex")
+    mutated = [replace(llm_query, tags=("time_expr", "time_expr_rule"))] + [
+        q for q in query_labels if q.query_id != llm_query.query_id
+    ]
+    errors = metrics.validate_dataset(corpus, fact_labels, mutated)
+    assert any("time_expr_rule 查询缺少 turn_day_offsets" in error for error in errors)
+
+    movie = next(q for q in query_labels if q.query_id == "d05_movie")
+    wrong_offsets = replace(movie, turn_day_offsets=(0,) * 10)
+    mutated = [wrong_offsets] + [
+        q for q in query_labels if q.query_id != movie.query_id
+    ]
+    errors = metrics.validate_dataset(corpus, fact_labels, mutated)
+    assert any("不在时间窗内" in error for error in errors)
+
+    rule_as_llm = replace(movie, tags=("time_expr", "time_expr_llm"))
+    mutated = [rule_as_llm] + [q for q in query_labels if q.query_id != movie.query_id]
+    errors = metrics.validate_dataset(corpus, fact_labels, mutated)
+    assert any("确定性解析器能解析出窗口" in error for error in errors)
+
+
+def test_fact_81_target_must_be_outside_top80(dataset):
+    corpus, fact_labels, query_labels = dataset
+    fact81 = next(q for q in query_labels if q.query_id == "d04_fact81")
+    in_top = replace(
+        fact81,
+        expected_fact=metrics.FactTriple("user.friend.阿甲", "city", "云港"),
+    )
+    mutated = [in_top] + [q for q in query_labels if q.query_id != fact81.query_id]
+    errors = metrics.validate_dataset(corpus, fact_labels, mutated)
+    assert any("注入名次" in error for error in errors)
+
+
+def test_sensitive_labels_rejected(dataset):
+    corpus, fact_labels, query_labels = dataset
+    mutated = []
+    for label in fact_labels:
+        if label.dialogue_id == "D02" and label.turn_index == 7:
+            mutated.append(
+                replace(
+                    label,
+                    forbidden_facts=(
+                        metrics.FactTriple("user", "city", "13800138000"),
+                    ),
+                )
+            )
+        else:
+            mutated.append(label)
+    errors = metrics.validate_dataset(corpus, mutated, query_labels)
+    assert any("forbidden_fact 含真实信息模式" in error for error in errors)
+
+
+def test_duplicate_expected_fact_and_turn_ids(dataset):
+    corpus, fact_labels, query_labels = dataset
+    dup_label = []
+    for label in fact_labels:
+        if label.dialogue_id == "D01" and label.turn_index == 4:
+            facts = label.expected_facts
+            dup_label.append(replace(label, expected_facts=facts + (facts[0],)))
+        else:
+            dup_label.append(label)
+    errors = metrics.validate_dataset(corpus, dup_label, query_labels)
+    assert any("重复 expected_fact" in error for error in errors)
+
+    query = next(q for q in query_labels if q.query_id == "d01_likes_chunk")
+    dup_query = replace(query, expected_turn_ids=(4, 4))
+    mutated = [dup_query] + [q for q in query_labels if q.query_id != query.query_id]
+    errors = metrics.validate_dataset(corpus, fact_labels, mutated)
+    assert any("expected_turn_ids 含重复项" in error for error in errors)
