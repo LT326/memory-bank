@@ -30,6 +30,13 @@ function onConfirm(): void {
   }
   emit("confirm-delete");
 }
+
+function statusClass(status: string): string {
+  if (status === "active" || status === "superseded" || status === "retracted") {
+    return `status-${status}`;
+  }
+  return "status-unknown";
+}
 </script>
 
 <template>
@@ -49,7 +56,7 @@ function onConfirm(): void {
         @click="expanded = !expanded"
       >
         <span class="fact-text" data-testid="fact-text">{{ props.fact.text }}</span>
-        <span class="status-badge" :class="`status-${props.fact.status}`" data-testid="fact-status">
+        <span class="status-badge" :class="statusClass(props.fact.status)" data-testid="fact-status">
           {{ statusLabel(props.fact.status) }}
         </span>
       </button>

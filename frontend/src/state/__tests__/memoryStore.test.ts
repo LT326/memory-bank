@@ -154,6 +154,43 @@ describe("memoryStore profile", () => {
     expect(memoryState.profileItems[0].retracted_at).toBe("2026-12-16T11:00:00+08:00");
   });
 
+  it("active 筛选下撤回成功后从当前列表移除该卡片", async () => {
+    memoryState.profileFilter = "active";
+    memoryState.profileItems = [makeFact(1, "active"), makeFact(2, "active")];
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(mockResponse(makeFact(1, "retracted"))));
+
+    const result = await withdrawFact(1);
+
+    expect(result.ok).toBe(true);
+    expect(memoryState.profileItems.map((item) => item.id)).toEqual([2]);
+  });
+
+  it("撤回成功会作废在途的旧列表刷新，避免旧 active 行覆盖结果", async () => {
+    memoryState.profileItems = [makeFact(1, "active")];
+    let resolveRefresh!: (response: Response) => void;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((_url: string, init?: RequestInit) => {
+        if (init?.method === "DELETE") {
+          return Promise.resolve(mockResponse(makeFact(1, "retracted")));
+        }
+        return new Promise<Response>((resolve) => {
+          resolveRefresh = resolve;
+        });
+      }),
+    );
+
+    const refreshPromise = refreshProfile();
+    const result = await withdrawFact(1);
+    expect(result.ok).toBe(true);
+    expect(memoryState.profileItems[0].status).toBe("retracted");
+
+    resolveRefresh(mockResponse({ items: [makeFact(1, "active")] }));
+    await refreshPromise;
+    expect(memoryState.profileItems[0].status).toBe("retracted");
+    expect(memoryState.profileLoading).toBe(false);
+  });
+
   it.each([409, 404])("withdrawFact 遇到 %s 提示状态已变化并刷新列表", async (status) => {
     memoryState.profileItems = [makeFact(1, "active")];
     const fetchMock = vi.fn().mockImplementation((_url: string, init?: RequestInit) => {

@@ -675,11 +675,16 @@ function seedProfileProbe() {
 async function probeProfile({ browser }) {
   const checker = makeChecker();
   const { check } = checker;
-  const seed = seedProfileProbe();
-  const { page, consoleErrors } = await openPage(browser);
-  const activeId = seed.fact_ids[0];
+  let seed = null;
+  let page = null;
+  let consoleErrors = [];
 
   try {
+    seed = seedProfileProbe();
+    const opened = await openPage(browser);
+    page = opened.page;
+    consoleErrors = opened.consoleErrors;
+    const activeId = seed.fact_ids[0];
     const activeBefore = await fetch(`${BACKEND_TARGET}/api/memory/profile?status=active`, {
       signal: AbortSignal.timeout(5000),
     }).then((response) => response.json());
@@ -850,12 +855,14 @@ async function probeProfile({ browser }) {
       `接口复查 active 列表不含该 id（active 条数 ${activeBeforeCount} → ${activeAfterCount}）`,
     );
   } finally {
-    try {
-      const residue = cleanupSessions([seed.session_id]);
-      const clean = Object.values(residue).every((value) => value === 0);
-      check(clean, `清理后 sessions/turns/chunks/facts/jobs 残留均为 0：${JSON.stringify(residue)}`);
-    } catch (error) {
-      check(false, `清理档案探针数据失败：${error instanceof Error ? error.message : String(error)}`);
+    if (seed !== null) {
+      try {
+        const residue = cleanupSessions([seed.session_id]);
+        const clean = Object.values(residue).every((value) => value === 0);
+        check(clean, `清理后 sessions/turns/chunks/facts/jobs 残留均为 0：${JSON.stringify(residue)}`);
+      } catch (error) {
+        check(false, `清理档案探针数据失败：${error instanceof Error ? error.message : String(error)}`);
+      }
     }
     check(consoleErrors.length === 0, `console error 数为 0（实际：${consoleErrors.length}）`);
     if (consoleErrors.length > 0) {

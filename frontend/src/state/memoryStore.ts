@@ -81,8 +81,14 @@ export async function withdrawFact(factId: number): Promise<WithdrawResult> {
     const updated = await deleteFact(factId);
     const index = memoryState.profileItems.findIndex((item) => item.id === factId);
     if (index !== -1) {
-      memoryState.profileItems.splice(index, 1, updated);
+      if (memoryState.profileFilter !== "all" && updated.status !== memoryState.profileFilter) {
+        memoryState.profileItems.splice(index, 1);
+      } else {
+        memoryState.profileItems.splice(index, 1, updated);
+      }
     }
+    profileRequestSeq += 1;
+    memoryState.profileLoading = false;
     return { ok: true, item: updated };
   } catch (error) {
     if (error instanceof ApiError && (error.status === 409 || error.status === 404)) {
@@ -103,6 +109,6 @@ export async function withdrawFact(factId: number): Promise<WithdrawResult> {
 }
 
 export function resetMemoryStore(): void {
-  profileRequestSeq = 0;
+  profileRequestSeq += 1;
   Object.assign(memoryState, createInitialState());
 }

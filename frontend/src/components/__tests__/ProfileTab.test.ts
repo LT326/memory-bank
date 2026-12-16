@@ -257,6 +257,23 @@ describe("ProfileTab", () => {
     ).toBe("retracted");
   });
 
+  it("未知状态原样显示并带 status-unknown 样式", async () => {
+    const weird = makeFact(1, "active", {
+      status: "paused" as FactStatus,
+      text: "未知状态事实",
+    });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(mockResponse({ items: [weird] })));
+
+    wrapper = mount(ProfileTab);
+    await flushPromises();
+
+    const card = wrapper.get('[data-testid="fact-card"]');
+    expect(card.attributes("data-status")).toBe("paused");
+    const badge = card.get('[data-testid="fact-status"]');
+    expect(badge.text()).toBe("paused");
+    expect(badge.classes()).toContain("status-unknown");
+  });
+
   it("空态与加载失败重试", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(mockResponse({ items: [] })));
     wrapper = mount(ProfileTab);
