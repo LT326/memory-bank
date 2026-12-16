@@ -96,6 +96,20 @@ describe("apiFetch", () => {
     });
   });
 
+  it("非 2xx 时 detail 为空白或对象回退 statusText", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(jsonResponse({ detail: "   " }, { status: 400, statusText: "Bad Request" })),
+    );
+    await expect(apiFetch("/api/x")).rejects.toMatchObject({ status: 400, detail: "Bad Request" });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(jsonResponse({ detail: { nested: true } }, { status: 409, statusText: "Conflict" })),
+    );
+    await expect(apiFetch("/api/x")).rejects.toMatchObject({ status: 409, detail: "Conflict" });
+  });
+
   it("204 与空响应体返回 undefined", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 204 })));
     await expect(apiFetch("/api/memory/profile/1", { method: "DELETE" })).resolves.toBeUndefined();

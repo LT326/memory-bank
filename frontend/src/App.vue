@@ -8,6 +8,25 @@ const activeTab = ref<TabKey>("profile");
 function selectTab(tab: TabKey): void {
   activeTab.value = tab;
 }
+
+function onTabKeydown(event: KeyboardEvent, index: number): void {
+  let next: number;
+  if (event.key === "ArrowRight") {
+    next = (index + 1) % TABS.length;
+  } else if (event.key === "ArrowLeft") {
+    next = (index - 1 + TABS.length) % TABS.length;
+  } else if (event.key === "Home") {
+    next = 0;
+  } else if (event.key === "End") {
+    next = TABS.length - 1;
+  } else {
+    return;
+  }
+  event.preventDefault();
+  const tab = TABS[next];
+  selectTab(tab);
+  document.querySelector<HTMLButtonElement>(`[data-testid="tab-${tab}"]`)?.focus();
+}
 </script>
 
 <template>
@@ -27,25 +46,29 @@ function selectTab(tab: TabKey): void {
         <div class="pane-heading">记忆面板</div>
         <div class="tab-list" role="tablist" aria-label="记忆面板标签">
           <button
-            v-for="tab in TABS"
+            v-for="(tab, index) in TABS"
             :key="tab"
+            :id="`tab-${tab}`"
             type="button"
             role="tab"
             class="tab-button"
             :class="{ 'tab-button-active': activeTab === tab }"
             :data-testid="`tab-${tab}`"
             :aria-selected="activeTab === tab"
+            :aria-controls="`panel-${tab}`"
             :tabindex="activeTab === tab ? 0 : -1"
             @click="selectTab(tab)"
+            @keydown="onTabKeydown($event, index)"
           >
             {{ TAB_LABELS[tab] }}
           </button>
         </div>
         <div
+          :id="`panel-${activeTab}`"
           class="tab-panel"
           role="tabpanel"
           :data-testid="`panel-${activeTab}`"
-          :aria-label="TAB_LABELS[activeTab]"
+          :aria-labelledby="`tab-${activeTab}`"
         >
           <div class="placeholder">{{ TAB_LABELS[activeTab] }}面板占位</div>
         </div>

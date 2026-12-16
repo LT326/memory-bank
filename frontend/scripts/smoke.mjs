@@ -76,9 +76,16 @@ async function ensureBackend(children) {
     stdio: ["ignore", "pipe", "pipe"],
   });
   const logs = attachLogs(child, "backend");
+  let spawnError = null;
+  child.once("error", (error) => {
+    spawnError = error;
+  });
   children.push(child);
   const deadline = Date.now() + 45000;
   while (Date.now() < deadline) {
+    if (spawnError) {
+      throw new Error(`无法启动后端进程：${spawnError.message}（请确认已安装 uv 并在 PATH 中）`);
+    }
     if (child.exitCode !== null) {
       throw new Error(buildFailureMessage(`后端进程提前退出（code=${child.exitCode}）`, logs));
     }
@@ -106,9 +113,16 @@ async function ensureFrontend(children) {
     },
   );
   const logs = attachLogs(child, "vite");
+  let spawnError = null;
+  child.once("error", (error) => {
+    spawnError = error;
+  });
   children.push(child);
   const deadline = Date.now() + 30000;
   while (Date.now() < deadline) {
+    if (spawnError) {
+      throw new Error(`无法启动 Vite dev：${spawnError.message}`);
+    }
     if (child.exitCode !== null) {
       throw new Error(buildFailureMessage(`Vite dev 提前退出（code=${child.exitCode}）`, logs));
     }
@@ -237,7 +251,7 @@ async function main() {
   const probeIndex = args.indexOf("--probe");
   const probeName = probeIndex >= 0 ? args[probeIndex + 1] : "";
   const probes = { skeleton: probeSkeleton };
-  if (!probeName || !(probeName in probes)) {
+  if (!probeName || !Object.hasOwn(probes, probeName)) {
     console.error(`用法：node scripts/smoke.mjs --probe <${Object.keys(probes).join("|")}>`);
     process.exitCode = 1;
     return;
@@ -264,11 +278,11 @@ async function main() {
     console.error(`FAIL ${error instanceof Error ? error.message : String(error)}`);
     exitCode = 1;
   } finally {
-    if (browser) {
-      await browser.close().catch(() => {});
-    }
     for (const child of children) {
       stopChild(child);
+    }
+    if (browser) {
+      await Promise.race([browser.close().catch(() => {}), sleep(5000)]);
     }
   }
   if (exitCode !== 0) {
