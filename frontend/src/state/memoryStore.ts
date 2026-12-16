@@ -5,18 +5,23 @@ import {
   fetchProfile,
   fetchReflection,
   fetchShortTerm,
+  retryMemoryTurn,
   searchMemory,
 } from "../api/endpoints";
+import { connectMemoryEvents } from "../api/events";
 import { ApiError } from "../api/http";
 import type {
   FactItem,
   FactStatus,
+  MemoryUpdatedPayload,
   ReflectionResponse,
   SearchResponse,
   ShortTermResponse,
 } from "../api/types";
+import { loadSessions, sessionState } from "./sessionStore";
 
 export type ProfileFilter = "all" | FactStatus;
+export type EventsStatus = "connecting" | "connected" | "reconnecting";
 
 export interface MemoryState {
   profileItems: FactItem[];
@@ -35,6 +40,12 @@ export interface MemoryState {
   reflectionSessionId: number | null;
   reflectionLoading: boolean;
   reflectionError: string | null;
+  eventsStatus: EventsStatus;
+  lastMemoryEvent: { payload: MemoryUpdatedPayload; receivedAt: string } | null;
+  memoryFailure: { turnId: number; status: "failed" | "partial" } | null;
+  retryLoading: boolean;
+  retryMessage: string | null;
+  retryError: string | null;
 }
 
 function createInitialState(): MemoryState {
@@ -55,6 +66,12 @@ function createInitialState(): MemoryState {
     reflectionSessionId: null,
     reflectionLoading: false,
     reflectionError: null,
+    eventsStatus: "connecting",
+    lastMemoryEvent: null,
+    memoryFailure: null,
+    retryLoading: false,
+    retryMessage: null,
+    retryError: null,
   };
 }
 
@@ -64,6 +81,8 @@ let profileRequestSeq = 0;
 let searchRequestSeq = 0;
 let shortTermRequestSeq = 0;
 let reflectionRequestSeq = 0;
+let closeEvents: (() => void) | null = null;
+let readyCount = 0;
 
 function errorText(error: unknown): string {
   if (error instanceof ApiError) {
@@ -250,7 +269,95 @@ export async function refreshReflection(sessionId: number): Promise<void> {
   }
 }
 
+export async function refreshAllForEvent(sessionId: number | null): Promise<void> {
+  const tasks: Array<Promise<unknown>> = [refreshProfile(), loadSessions()];
+  if (sessionId !== null) {
+    tasks.push(refreshShortTerm(sessionId), refreshReflection(sessionId));
+  }
+  await Promise.allSettled(tasks);
+}
+
+export function applyMemoryUpdated(payload: MemoryUpdatedPayload): void {
+  memoryState.lastMemoryEvent = {
+    payload,
+    receivedAt: new Date().toISOString(),
+  };
+  if (payload.status === "failed" || payload.status === "partial") {
+    memoryState.memoryFailure = {
+      turnId: payload.turn_id,
+      status: payload.status,
+    };
+  }
+  void refreshAllForEvent(sessionState.currentSessionId);
+}
+
+export function startMemoryEvents(): void {
+  if (closeEvents !== null) {
+    return;
+  }
+  readyCount = 0;
+  memoryState.eventsStatus = "connecting";
+  closeEvents = connectMemoryEvents({
+    onReady() {
+      readyCount += 1;
+      memoryState.eventsStatus = "connected";
+      if (readyCount > 1) {
+        void refreshAllForEvent(sessionState.currentSessionId);
+      }
+    },
+    onMemoryUpdated(payload) {
+      applyMemoryUpdated(payload);
+    },
+    onError() {
+      memoryState.eventsStatus = "reconnecting";
+    },
+  });
+}
+
+export function stopMemoryEvents(): void {
+  if (closeEvents !== null) {
+    const close = closeEvents;
+    closeEvents = null;
+    close();
+  }
+  readyCount = 0;
+  memoryState.eventsStatus = "connecting";
+}
+
+export async function retryFailedMemory(): Promise<void> {
+  const failure = memoryState.memoryFailure;
+  if (!failure || memoryState.retryLoading) {
+    return;
+  }
+  memoryState.retryLoading = true;
+  memoryState.retryError = null;
+  memoryState.retryMessage = null;
+  try {
+    const result = await retryMemoryTurn(failure.turnId);
+    memoryState.retryMessage = `已重新入队：${
+      result.requeued.length > 0 ? result.requeued.join(" / ") : "无需重试"
+    }`;
+    memoryState.memoryFailure = null;
+  } catch (error) {
+    if (error instanceof ApiError) {
+      memoryState.retryError = error.status === 404 ? "任务不存在或已清理" : error.detail;
+    } else if (error instanceof Error && error.message) {
+      memoryState.retryError = error.message;
+    } else {
+      memoryState.retryError = "重试失败，请稍后重试";
+    }
+  } finally {
+    memoryState.retryLoading = false;
+  }
+}
+
 export function resetMemoryStore(): void {
+  if (closeEvents !== null) {
+    const close = closeEvents;
+    closeEvents = null;
+    close();
+  }
+  readyCount = 0;
   profileRequestSeq += 1;
   searchRequestSeq += 1;
   shortTermRequestSeq += 1;

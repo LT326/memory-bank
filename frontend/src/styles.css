@@ -1114,3 +1114,126 @@ body {
   font-size: 12px;
   font-family: Consolas, "Cascadia Mono", Menlo, monospace;
 }
+
+/* ---------- 活动条 / 人设 Tab（T5.6） ---------- */
+
+.memory-activity-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #fafbfe;
+  font-size: 12px;
+}
+
+.activity-status-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-muted);
+}
+
+.status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #c2c7cf;
+}
+
+.status-dot-connected {
+  background: #2f9e5b;
+}
+
+.status-dot-reconnecting {
+  background: #d97706;
+}
+
+.activity-status-text {
+  font-weight: 600;
+}
+
+.activity-event-time {
+  margin-left: auto;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.activity-event-line {
+  color: var(--text);
+}
+
+.activity-retry-message {
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: #eef4ff;
+  color: #2b4f9e;
+}
+
+.memory-failure-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: #fdeceb;
+  border: 1px solid #f5c2bf;
+  color: #9b2c25;
+}
+
+.memory-activity-bar .inline-error {
+  margin: 0;
+}
+
+.persona-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.form-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.form-label {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.form-input {
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 14px;
+  resize: vertical;
+}
+
+.form-input:focus {
+  outline: 2px solid #c7d9fb;
+  border-color: var(--accent);
+}
+
+.persona-deep-thinking {
+  align-self: flex-start;
+}
+
+.persona-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.inline-success {
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: #e8f5ec;
+  color: #1f7a3d;
+  font-size: 13px;
+}

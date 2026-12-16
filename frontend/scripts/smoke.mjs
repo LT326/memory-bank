@@ -90,8 +90,16 @@ async function ensureBackend(children) {
       throw new Error(buildFailureMessage(`后端进程提前退出（code=${child.exitCode}）`, logs));
     }
     if (await isBackendReady()) {
-      console.log(`后端已就绪：${BACKEND_TARGET}`);
-      return { spawned: true, logs };
+      await sleep(400);
+      if (child.exitCode !== null) {
+        throw new Error(
+          buildFailureMessage(`后端进程启动后退出（code=${child.exitCode}）`, logs),
+        );
+      }
+      if (await isBackendReady()) {
+        console.log(`后端已就绪：${BACKEND_TARGET}`);
+        return { spawned: true, logs };
+      }
     }
     await sleep(500);
   }
@@ -1338,6 +1346,290 @@ async function probeMemory({ browser }) {
   return checker;
 }
 
+async function getPersonaBackend() {
+  const response = await fetch(`${BACKEND_TARGET}/api/persona`, {
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!response.ok) {
+    throw new Error(`GET /api/persona 失败：HTTP ${response.status}`);
+  }
+  return response.json();
+}
+
+async function putPersonaBackend(persona) {
+  const payload = {
+    name: persona.name,
+    personality: persona.personality,
+    style: persona.style,
+    relationship: persona.relationship,
+    deep_thinking: Boolean(persona.deep_thinking),
+  };
+  const response = await fetch(`${BACKEND_TARGET}/api/persona`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!response.ok) {
+    throw new Error(`PUT /api/persona 失败：HTTP ${response.status} ${await response.text()}`);
+  }
+  return response.json();
+}
+
+function samePersona(a, b) {
+  return (
+    a.name === b.name &&
+    a.personality === b.personality &&
+    a.style === b.style &&
+    a.relationship === b.relationship &&
+    Boolean(a.deep_thinking) === Boolean(b.deep_thinking)
+  );
+}
+
+function seedProbeSummary(sessionId) {
+  const script = [
+    "import asyncio, json, sys",
+    "from app.event_loop import use_selector_event_loop",
+    "use_selector_event_loop()",
+    "from app.db import close_pool, connection, transaction",
+    "async def main():",
+    "    session_id = int(sys.argv[1])",
+    "    async with connection() as conn, transaction(conn), conn.cursor() as cur:",
+    "        await cur.execute(",
+    '            "INSERT INTO summaries (session_id, version, range_start, range_end, topic, open_items, tone, stale, stale_reason) "',
+    '            "VALUES (%s, 1, 2, 2, %s, %s, %s, false, NULL)",',
+    '            (session_id, "探针摘要", "无", "平静"),',
+    "        )",
+    "    await close_pool()",
+    '    print(json.dumps({"ok": True}))',
+    "asyncio.run(main())",
+  ].join("\n");
+  const result = spawnSync("uv", ["run", "python", "-c", script, String(sessionId)], {
+    cwd: BACKEND_DIR,
+    env: { ...process.env, PYTHONIOENCODING: "utf-8" },
+    encoding: "utf-8",
+  });
+  if (result.status !== 0) {
+    throw new Error(`预置探针摘要失败：${result.stderr || result.stdout}`);
+  }
+}
+
+async function probeEvents({ browser }) {
+  const checker = makeChecker();
+  const { check } = checker;
+  const originalPersona = await getPersonaBackend();
+  const newPersona = {
+    name: "小忆探针",
+    personality: "温和、耐心、爱记笔记",
+    style: "简洁、口语化",
+    relationship: "测试伙伴",
+    deep_thinking: false,
+  };
+  let personaTouched = false;
+  let sessionId = null;
+  let page = null;
+  let consoleErrors = [];
+
+  try {
+    const opened = await openPage(browser);
+    page = opened.page;
+    consoleErrors = opened.consoleErrors;
+    await page.goto(FRONTEND_URL, { waitUntil: "load" });
+    await page.waitForSelector('[data-testid="events-status"]', { timeout: 15000 });
+    await waitForPage(
+      page,
+      () =>
+        (document.querySelector('[data-testid="events-status"]')?.textContent || "").trim() ===
+        "实时连接",
+      15000,
+      "事件流 ready 后显示实时连接",
+    );
+    check(true, "记忆事件 SSE 握手后活动条显示「实时连接」");
+
+    await page.click('[data-testid="tab-persona"]');
+    await page.waitForSelector('[data-testid="persona-name"]', { timeout: 15000 });
+    await waitForPage(
+      page,
+      (name) => (document.querySelector('[data-testid="persona-name"]')?.value ?? "") === name,
+      15000,
+      "人设表单加载原值",
+      originalPersona.name,
+    );
+    await page.fill('[data-testid="persona-name"]', newPersona.name);
+    await page.fill('[data-testid="persona-personality"]', newPersona.personality);
+    await page.fill('[data-testid="persona-style"]', newPersona.style);
+    await page.fill('[data-testid="persona-relationship"]', newPersona.relationship);
+    const personaToggle = page.locator('[data-testid="persona-deep-thinking"]');
+    if (await personaToggle.isChecked()) {
+      await personaToggle.uncheck();
+    }
+    personaTouched = true;
+    await page.click('[data-testid="persona-save"]');
+    await page.waitForSelector('[data-testid="persona-success"]', { timeout: 10000 });
+    const successText = (await page.locator('[data-testid="persona-success"]').innerText()).trim();
+    console.log(`人设保存提示：${successText}`);
+    check(successText === "已保存，立即生效", "保存后 UI 提示「已保存，立即生效」");
+
+    const savedPersona = await getPersonaBackend();
+    console.log(
+      `人设保存前后 GET：before=${JSON.stringify(originalPersona)} after=${JSON.stringify(savedPersona)}`,
+    );
+    check(samePersona(savedPersona, newPersona), "GET /api/persona 五项与保存内容一致");
+    const chatToggleChecked = await page.locator('[data-testid="thinking-toggle"]').isChecked();
+    check(!chatToggleChecked, "保存 persona 后聊天页深度思考开关同步为关");
+
+    await page.click('[data-testid="tab-profile"]');
+    await page.waitForSelector('[data-testid="profile-tab"]', { timeout: 15000 });
+    const baselineIds = await fetch(`${BACKEND_TARGET}/api/sessions`, {
+      signal: AbortSignal.timeout(3000),
+    })
+      .then((response) => response.json())
+      .then((body) => (body.items ?? []).map((item) => item.id))
+      .catch(() => []);
+    await page.fill('[data-testid="chat-input"]', "记住我喜欢喝乌龙茶。");
+    await page.press('[data-testid="chat-input"]', "Enter");
+    const createdId = await waitForNewSessionId(baselineIds, 15000);
+    if (createdId !== null) {
+      sessionId = createdId;
+    }
+    await waitForPage(
+      page,
+      () => {
+        const turns = [...document.querySelectorAll('[data-testid="chat-turn"]')];
+        const last = turns[turns.length - 1];
+        const input = document.querySelector('[data-testid="chat-input"]');
+        return !!last?.querySelector('[data-testid="elapsed"]') && !!input && !input.disabled;
+      },
+      90000,
+      "短消息流式完成",
+    );
+    const lastTurn = page.locator('[data-testid="chat-turn"]').last();
+    const assistantText = (
+      await lastTurn.locator('[data-testid="assistant-bubble"]').innerText()
+    ).trim();
+    console.log(`聊天回复（思考关）：${assistantText.slice(0, 50)}`);
+    const reasoningBlocks = await lastTurn.locator('[data-testid="reasoning-block"]').count();
+    check(reasoningBlocks === 0, "人设保存后聊天默认思考关（无思考块）");
+
+    const lastTurnData = await fetch(`${BACKEND_TARGET}/api/debug/last-turn`, {
+      signal: AbortSignal.timeout(5000),
+    }).then((response) => response.json());
+    const systemContent = String(lastTurnData.messages?.[0]?.content ?? "");
+    const hasPersona = [
+      newPersona.name,
+      newPersona.personality,
+      newPersona.style,
+      newPersona.relationship,
+    ].every((text) => systemContent.includes(text));
+    console.log(
+      `last-turn 快照：deep_thinking=${lastTurnData.deep_thinking} system 含新人设=${hasPersona}`,
+    );
+    check(lastTurnData.deep_thinking === false, "last-turn 快照 deep_thinking=false");
+    check(hasPersona, "last-turn system 含新人设名字/性格/风格/关系");
+
+    await waitForPage(
+      page,
+      () => {
+        const line = document.querySelector('[data-testid="memory-event-line"]');
+        const cards = [
+          ...document.querySelectorAll('[data-testid="fact-card"][data-status="active"]'),
+        ];
+        return (
+          !!line && cards.some((card) => (card.textContent || "").includes("茶"))
+        );
+      },
+      120000,
+      "活动条出现事件行且档案自动刷新出含茶事实",
+    );
+    const eventLineText = (await page.locator('[data-testid="memory-event-line"]').innerText()).trim();
+    console.log(`活动条首次事件文本：${eventLineText}`);
+    check(
+      /^第 \d+ 轮记忆已更新：新增 \d+ · 更新 \d+ · 撤回 \d+$/.test(eventLineText),
+      "活动条首次事件行含新增/更新/撤回计数",
+    );
+    const addedMatch = eventLineText.match(/新增 (\d+)/);
+    check(
+      !!addedMatch && Number(addedMatch[1]) >= 1,
+      `首条 memory_updated 新增计数 ≥ 1（实际 ${addedMatch?.[1] ?? "无"}）`,
+    );
+
+    const teaCard = page
+      .locator('[data-testid="fact-card"][data-status="active"]')
+      .filter({ hasText: "茶" })
+      .first();
+    check((await teaCard.count()) > 0, "用户档案 Tab 无需手动刷新即出现含「茶」的新事实");
+
+    if (sessionId !== null) {
+      seedProbeSummary(sessionId);
+    }
+    await teaCard.locator('[data-testid="delete-button"]').click();
+    await teaCard.locator('[data-testid="confirm-delete"]').waitFor({ state: "visible", timeout: 5000 });
+    await teaCard.locator('[data-testid="confirm-delete"]').click();
+    await waitForPage(
+      page,
+      () => {
+        const line = document.querySelector('[data-testid="memory-event-line"]');
+        const text = (line?.textContent || "").trim();
+        const cards = [
+          ...document.querySelectorAll('[data-testid="fact-card"][data-status="retracted"]'),
+        ];
+        return (
+          text.includes("撤回 1") &&
+          text.includes("摘要 v1") &&
+          cards.some(
+            (card) =>
+              card.classList.contains("fact-card-inactive") &&
+              (card.textContent || "").includes("茶"),
+          )
+        );
+      },
+      20000,
+      "撤回事件行与灰显卡片",
+    );
+    const deleteLine = (await page.locator('[data-testid="memory-event-line"]').innerText()).trim();
+    console.log(`删除事件行：${deleteLine}`);
+    check(
+      /^第 \d+ 轮记忆已更新：新增 0 · 更新 0 · 撤回 1 · 摘要 v1$/.test(deleteLine),
+      "撤回事件行含撤回 1 与摘要 v1",
+    );
+    const retractedInactive = await page.evaluate(() =>
+      [...document.querySelectorAll('[data-testid="fact-card"][data-status="retracted"]')].some(
+        (card) =>
+          card.classList.contains("fact-card-inactive") &&
+          (card.textContent || "").includes("茶"),
+      ),
+    );
+    check(retractedInactive, "撤回后含「茶」卡片灰显");
+  } finally {
+    if (personaTouched) {
+      try {
+        await putPersonaBackend(originalPersona);
+        const restored = await getPersonaBackend();
+        console.log(`恢复后人设 GET：${JSON.stringify(restored)}`);
+        check(samePersona(restored, originalPersona), "恢复原人设并复查 GET 一致");
+      } catch (error) {
+        check(false, `恢复人设失败：${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    if (sessionId !== null) {
+      try {
+        const residue = cleanupSessions([sessionId]);
+        const clean = Object.values(residue).every((value) => value === 0);
+        check(clean, `清理后 sessions/turns/chunks/facts/jobs 残留均为 0：${JSON.stringify(residue)}`);
+      } catch (error) {
+        check(false, `清理事件探针数据失败：${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    if (page !== null) {
+      check(consoleErrors.length === 0, `console error 数为 0（实际：${consoleErrors.length}）`);
+      if (consoleErrors.length > 0) {
+        console.log(consoleErrors.join("\n"));
+      }
+    }
+  }
+  return checker;
+}
+
 async function main() {
   const args = process.argv.slice(2);
   const probeIndex = args.indexOf("--probe");
@@ -1348,6 +1640,7 @@ async function main() {
     profile: probeProfile,
     search: probeSearch,
     memory: probeMemory,
+    events: probeEvents,
   };
   if (!probeName || !Object.hasOwn(probes, probeName)) {
     console.error(`用法：node scripts/smoke.mjs --probe <${Object.keys(probes).join("|")}>`);

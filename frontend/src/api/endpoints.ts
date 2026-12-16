@@ -4,8 +4,10 @@ import type {
   FactStatus,
   HistoryResponse,
   Persona,
+  PersonaPayload,
   ProfileResponse,
   ReflectionResponse,
+  RetryResponse,
   SearchResponse,
   SessionsResponse,
   ShortTermResponse,
@@ -42,4 +44,15 @@ export function fetchShortTerm(sessionId: number): Promise<ShortTermResponse> {
 
 export function fetchReflection(sessionId: number): Promise<ReflectionResponse> {
   return apiFetch<ReflectionResponse>(`/api/memory/reflection?session_id=${sessionId}`);
+}
+
+export function savePersona(payload: PersonaPayload): Promise<Persona> {
+  return apiFetch<Persona>("/api/persona", {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function retryMemoryTurn(turnId: number): Promise<RetryResponse> {
+  return apiFetch<RetryResponse>(`/api/memory/retry/${turnId}`, { method: "POST" });
 }

@@ -1,14 +1,25 @@
 <script setup lang="ts">
-import { ref } from "vue";
+import { onBeforeUnmount, onMounted, ref } from "vue";
 
 import ChatPanel from "./components/ChatPanel.vue";
+import MemoryActivityBar from "./components/MemoryActivityBar.vue";
+import PersonaTab from "./components/tabs/PersonaTab.vue";
 import ProfileTab from "./components/tabs/ProfileTab.vue";
 import ReflectionTab from "./components/tabs/ReflectionTab.vue";
 import SearchTab from "./components/tabs/SearchTab.vue";
 import ShortTermTab from "./components/tabs/ShortTermTab.vue";
+import { startMemoryEvents, stopMemoryEvents } from "./state/memoryStore";
 import { TABS, TAB_LABELS, type TabKey } from "./tabs";
 
 const activeTab = ref<TabKey>("profile");
+
+onMounted(() => {
+  startMemoryEvents();
+});
+
+onBeforeUnmount(() => {
+  stopMemoryEvents();
+});
 
 function selectTab(tab: TabKey): void {
   activeTab.value = tab;
@@ -47,6 +58,7 @@ function onTabKeydown(event: KeyboardEvent, index: number): void {
       </section>
 
       <aside class="memory-pane" data-testid="memory-pane" aria-label="记忆面板">
+        <MemoryActivityBar />
         <div class="pane-heading">记忆面板</div>
         <div class="tab-list" role="tablist" aria-label="记忆面板标签">
           <button
@@ -78,6 +90,7 @@ function onTabKeydown(event: KeyboardEvent, index: number): void {
           <ShortTermTab v-else-if="activeTab === 'short_term'" />
           <SearchTab v-else-if="activeTab === 'search'" />
           <ReflectionTab v-else-if="activeTab === 'reflection'" />
+          <PersonaTab v-else-if="activeTab === 'persona'" />
           <div v-else class="placeholder">{{ TAB_LABELS[activeTab] }}面板占位</div>
         </div>
       </aside>
