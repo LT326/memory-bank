@@ -11,7 +11,7 @@
 {"dialogue_id": "D02", "turn_index": 3, "expected_facts": [], "forbidden_facts": []}
 {"dialogue_id": "D02", "turn_index": 4, "expected_facts": [], "forbidden_facts": []}
 {"dialogue_id": "D02", "turn_index": 5, "expected_facts": [{"subject": "user", "predicate": "likes", "object": "苹果", "action": "retract"}], "forbidden_facts": [{"subject": "user", "predicate": "likes", "object": "苹果"}]}
-{"dialogue_id": "D02", "turn_index": 6, "expected_facts": [], "forbidden_facts": [{"subject": "user", "predicate": "likes", "object": "苹果"}]}
+{"dialogue_id": "D02", "turn_index": 6, "expected_facts": [{"subject": "user", "predicate": "dislikes", "object": "苹果相关的甜点", "action": "add"}], "forbidden_facts": [{"subject": "user", "predicate": "likes", "object": "苹果"}]}
 {"dialogue_id": "D02", "turn_index": 7, "expected_facts": [], "forbidden_facts": []}
 {"dialogue_id": "D02", "turn_index": 8, "expected_facts": [], "forbidden_facts": []}
 {"dialogue_id": "D03", "turn_index": 1, "expected_facts": [{"subject": "user", "predicate": "likes", "object": "草莓", "action": "add"}, {"subject": "user", "predicate": "likes", "object": "蓝莓", "action": "add"}], "forbidden_facts": []}
@@ -56,7 +56,7 @@
 {"dialogue_id": "D06", "turn_index": 8, "expected_facts": [], "forbidden_facts": []}
 {"dialogue_id": "D06", "turn_index": 9, "expected_facts": [], "forbidden_facts": []}
 {"dialogue_id": "D06", "turn_index": 10, "expected_facts": [], "forbidden_facts": []}
-{"dialogue_id": "D07", "turn_index": 1, "expected_facts": [{"subject": "user", "predicate": "likes", "object": "麻辣火锅", "action": "add"}], "forbidden_facts": []}
+{"dialogue_id": "D07", "turn_index": 1, "expected_facts": [{"subject": "user", "predicate": "likes", "object": "麻辣火锅", "action": "add"}, {"subject": "user", "predicate": "likes", "object": "牛油锅底", "action": "add"}], "forbidden_facts": []}
 {"dialogue_id": "D07", "turn_index": 2, "expected_facts": [], "forbidden_facts": []}
 {"dialogue_id": "D07", "turn_index": 3, "expected_facts": [], "forbidden_facts": []}
 {"dialogue_id": "D07", "turn_index": 4, "expected_facts": [], "forbidden_facts": []}
@@ -91,14 +91,14 @@
 {"dialogue_id": "D10", "turn_index": 7, "expected_facts": [{"subject": "user", "predicate": "dislikes", "object": "熬夜", "action": "retract"}], "forbidden_facts": [{"subject": "user", "predicate": "dislikes", "object": "熬夜"}]}
 {"dialogue_id": "D10", "turn_index": 8, "expected_facts": [], "forbidden_facts": []}
 {"dialogue_id": "D10", "turn_index": 9, "expected_facts": [], "forbidden_facts": []}
-{"dialogue_id": "D11", "turn_index": 1, "expected_facts": [{"subject": "user.sister", "predicate": "likes", "object": "画画", "action": "add"}, {"subject": "user.mother", "predicate": "city", "object": "云州", "action": "add"}], "forbidden_facts": []}
+{"dialogue_id": "D11", "turn_index": 1, "expected_facts": [{"subject": "user.sister", "predicate": "likes", "object": "画画", "action": "add"}, {"subject": "user.mother", "predicate": "city", "object": "云州", "action": "add"}, {"subject": "user.sister", "predicate": "name", "object": "小雨", "action": "add"}], "forbidden_facts": []}
 {"dialogue_id": "D11", "turn_index": 2, "expected_facts": [{"subject": "user.sister", "predicate": "dislikes", "object": "苦瓜", "action": "add"}], "forbidden_facts": []}
 {"dialogue_id": "D11", "turn_index": 3, "expected_facts": [], "forbidden_facts": []}
 {"dialogue_id": "D11", "turn_index": 4, "expected_facts": [], "forbidden_facts": []}
 {"dialogue_id": "D11", "turn_index": 5, "expected_facts": [], "forbidden_facts": []}
 {"dialogue_id": "D11", "turn_index": 6, "expected_facts": [{"subject": "user.mother", "predicate": "city", "object": "南京", "action": "update"}], "forbidden_facts": [{"subject": "user.mother", "predicate": "city", "object": "云州"}]}
 {"dialogue_id": "D11", "turn_index": 7, "expected_facts": [], "forbidden_facts": []}
-{"dialogue_id": "D11", "turn_index": 8, "expected_facts": [], "forbidden_facts": []}
+{"dialogue_id": "D11", "turn_index": 8, "expected_facts": [{"subject": "user.mother", "predicate": "likes", "object": "桂花糕", "action": "add"}], "forbidden_facts": []}
 {"dialogue_id": "D11", "turn_index": 9, "expected_facts": [], "forbidden_facts": []}
 {"dialogue_id": "D11", "turn_index": 10, "expected_facts": [], "forbidden_facts": []}
 {"dialogue_id": "D12", "turn_index": 1, "expected_facts": [{"subject": "user", "predicate": "allergy", "object": "花生", "action": "add"}, {"subject": "user", "predicate": "dislikes", "object": "苦瓜", "action": "add"}], "forbidden_facts": []}

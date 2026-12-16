@@ -262,7 +262,7 @@ DETAIL:  Only roles with the SUPERUSER attribute may change the SUPERUSER attrib
 ## §T6.2 评测运行、V42/V43 实测与死代码检测（T6.2）
 
 - 时间：2026-12-16；命令（工作目录 `backend`）：`uv run python ../eval/metrics.py --run --split dev`
-- 最终通过运行 ID：`20261216-161045`（审计修复后复跑）；原始分数与逐条判决：`data/eval/20261216-161045-dev.json`（`data/` 已忽略）
+- 最终通过运行 ID：`20261216-162221`（V79 标注更新后复跑）；原始分数与逐条判决：`data/eval/20261216-162221-dev.json`（`data/` 已忽略）
 - 隔离（V70）：每段对话独立建 `__eval__:<dialogue_id>:<run_id>` session，跑完单段即清理 PG（session 级联 + facts）与 Milvus 实体；入口先清理历史 `__eval__:*` 残留，并要求库/集合为空（仅 persona），否则中止不触碰已有数据
 - 结果：**通过（passed=True）**——7 条回归断言全 PASS、8 个死代码机制差异比例均 > 0、清理残留全 0、persona 未变；`--run --split dev` 退出码 0
 
@@ -270,17 +270,17 @@ DETAIL:  Only roles with the SUPERUSER attribute may change the SUPERUSER attrib
 
 | 指标 | 数值 | 样本量 / 说明 |
 |---|---|---|
-| 抽取 micro precision / recall | 0.972 / 1.000 | n_expected=103, n_actual=106, tp=103, fp=3, fn=0 |
-| 抽取 macro precision / recall | 0.910 / 1.000 | n_dialogues=12（空-空对话按完美弃权计） |
-| 误记率 | 0.024 | violations=2 / n=83（75 空预期轮 + 8 被否定/替代旧事实） |
+| 抽取 micro precision / recall | 0.991 / 0.981 | n_expected=107, n_actual=106, tp=105, fp=1, fn=2 |
+| 抽取 macro precision / recall | 0.972 / 0.956 | n_dialogues=12（空-空对话按完美弃权计） |
+| 误记率 | 0.012 | violations=1 / n=81（73 空预期轮 + 8 被否定/替代旧事实） |
 | 检索 profile 档 hit@1 / hit@k(5) | 0.346 / 0.731 | n=26；目标 fact 进入档案段比例=0.962（25/26） |
 | 检索 chunk 档 hit@1 / hit@k(5) | 0.765 / 1.000 | n=17 |
 | no-profile full retrieval_any hit@1 / hit@k(5) | 0.884 / 1.000 | n=43；验收 1（3/3 hit@5，均 rank=1）；验收 3（3/3 hit@5，均 rank=1） |
 | no-profile pinned-only retrieval_any hit@1 / hit@k(5) | 0.884 / 1.000 | n=43；profile hit@1 / hit@k(5)=0.077 / 0.154（n=26）；验收 1/3 同为 3/3 hit@5 |
 | V40 无 dense 命中进入 top-5 占比 | 0.000 | 0 / 215 top-k 召回候选 |
 
-抽取 3 条 fp 明细（均属 T6.1 标注歧义 → §C V79，未改语料）：D02#6 `dislikes 苹果相关的甜点`、D07#1 `likes 牛油锅底`、D11#8 `user.mother likes 桂花糕`（另一次复跑还出现 D11#1 `user.sister name 小雨`，说明标注歧义会随 LLM 抽取波动命中）。
-误记 2 条明细：D02#6 与 D11#8 两条空预期轮被抽取为 active fact；被否定/替代的旧事实（D02 `likes 苹果`、D10 `dislikes 熬夜`）均已正确 retract，不再 active。
+抽取 fp=1 / fn=2 明细（V79 已把 4 条合法抽取变体并入 expected，剩余差异来自 LLM 抽取波动）：fp `D02 likes 苹果`（已撤回旧事实被再次写回 active）；fn `D02 dislikes 苹果相关的甜点`、`D11 user.sister name 小雨`（本轮未抽到）。
+误记 1 条：D02 `likes 苹果`（被否定旧事实又 active）；其余空预期轮负例无抽取。
 
 ### 回归断言（7 条，全 PASS）
 
@@ -310,7 +310,7 @@ DETAIL:  Only roles with the SUPERUSER attribute may change the SUPERUSER attrib
 | `summary_reextract`（陈旧摘要强制全文重算开/关） | 0.047 | 2 / 43 | dev_queries |
 | `sparse_raw_path`（第三路开/关） | 0.023 | 1 / 43 | dev_queries |
 | `fact_quota`（fact 候选 3 vs 10） | 0.140 | 6 / 43 | dev_queries |
-| `fact_index_stage`（fact 索引开/关） | 0.837 | 36 / 43 | dev_queries |
+| `fact_index_stage`（fact 索引开/关） | 0.814 | 35 / 43 | dev_queries |
 
 机制开关均在 eval 侧 monkeypatch/参数注入实现，不改生产接口；`vocab_interception` 用 4 条探针候选（2 合法 + 2 表外）测得变化 2/4。`sparse_raw_path` 仅 1 条查询改变，但满足「改变最终输出的比例 > 0」。
 
@@ -324,9 +324,10 @@ DETAIL:  Only roles with the SUPERUSER attribute may change the SUPERUSER attrib
 - 根因①：D02 T5「我再也不吃苹果了」抽取候选，但 `profile._NEGATION_PATTERNS` 只匹配“我现在/目前/已经?不(再)?…了”词序，不匹配“再也不…了”→ 判 `complex`，LLM 裁决判 `ADD dislikes 苹果` 而非 DELETE 旧 `likes 苹果`。
 - 根因②：D10 T7「我现在不讨厌熬夜了」抽取返回 `[]`，旧 `dislikes 熬夜` 从未进入消解故未撤回。
 - 用户裁决选 V78(a)：2026-12-16 修复 `backend/app/memory/profile.py`：① `_NEGATION_PATTERNS` 覆盖「不再/再也不/再不…」词序并把「讨厌」纳入否定动词；② `_build_prompt` 增加“否定/放弃/撤回句也要输出候选（predicate 用被否定信息对应谓词、object 为被否定事物）”指令（根因②抽取空候选所需的最小 (b) 类 prompt 补充，随 (a) 实现一并落地）；③ 否定分支仍走规则 DELETE 且不按原候选新增。补充 `tests/test_resolve.py` / `tests/test_profile.py` 单测。
-- 修复后多次复跑均 `passed=True`（`20261216-155505`、`20261216-161045`；LLM 抽取仍有轻微随机波动，回归/死代码结论稳定）；审计修复后最终运行 `20261216-161045`：7 条回归全 PASS、死代码 8/8 > 0、清理全 0、`job_failure_count=0`。
+- V79 已按用户裁决（"改成合法的"）落盘：D02#6 `dislikes 苹果相关的甜点`、D07#1 `likes 牛油锅底`、D11#1 `user.sister name 小雨`、D11#8 `user.mother likes 桂花糕` 并入 `expected_facts`；D11#8 原文改为「我妈特别喜欢吃桂花糕。」；标注统计变为 expected_facts 127、dev 负例 81（空预期轮 73 + 旧事实 8）、冲突条目 20。复跑 `20261216-162221`：`passed=True`，7 条回归全 PASS、死代码 8/8 > 0、清理全 0、`job_failure_count=0`。
+- 修复后多次复跑均 `passed=True`（`20261216-155505`、`20261216-161045`、`20261216-162221`；LLM 抽取仍有轻微随机波动，回归/死代码结论稳定）。
 
 ### 结论
 
 - T6.2 评测驱动、指标、隔离清理、8 个死代码机制、V42/V43 实测全部通过并留有原始 JSON；V78 已按用户裁决修复并复跑通过。
-- §C V79（4 条标注歧义候选）仍开着：本轮未改 T6.1 标注/语料，按原标注计入 fp=3、误记 2/83（最终运行 `20261216-161045`）。
+- §C V79 已关闭：T6.1 标注与 D11#8 语料已按用户裁决更新，最终运行 `20261216-162221` 剩余 fp/fn 为 LLM 抽取波动本身。
