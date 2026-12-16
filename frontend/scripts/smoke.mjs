@@ -627,11 +627,249 @@ async function probeSkeleton({ browser }) {
   return checker;
 }
 
+function seedProfileProbe() {
+  const script = [
+    "import asyncio, json",
+    "from app.event_loop import use_selector_event_loop",
+    "use_selector_event_loop()",
+    "from app.db import close_pool, connection, transaction",
+    "async def main():",
+    "    async with connection() as conn, transaction(conn), conn.cursor() as cur:",
+    '        await cur.execute("INSERT INTO sessions (title) VALUES (%s) RETURNING id", ("web profile probe",))',
+    "        session_id = int((await cur.fetchone())[0])",
+    '        await cur.execute("INSERT INTO turns (session_id, turn_index) VALUES (%s, 1) RETURNING id", (session_id,))',
+    "        turn_id = int((await cur.fetchone())[0])",
+    "        await cur.execute(",
+    '            "INSERT INTO messages (turn_id, role, content) VALUES (%s, %s, %s), (%s, %s, %s)",',
+    '            (turn_id, "user", "我叫小明，住在杭州，喜欢吃苹果。", turn_id, "assistant", "你好，小明。"),',
+    "        )",
+    "        fact_ids = []",
+    "        seeds = [",
+    '            ("user", "name", "小明", "active", "我叫小明", 2, 1),',
+    '            ("user", "city", "杭州", "superseded", "我住在杭州", 1, 0),',
+    '            ("user", "likes", "苹果", "retracted", "我喜欢吃苹果", 1, 0),',
+    "        ]",
+    "        for subject, predicate, obj, status, quote, confirm_count, recall_count in seeds:",
+    "            await cur.execute(",
+    '                "INSERT INTO facts (subject, predicate, object, status, retracted_at, evidence_turn_id, evidence_quote, confirm_count, recall_count) "',
+    `                "VALUES (%s, %s, %s, %s, CASE WHEN %s = 'retracted' THEN now() ELSE NULL END, %s, %s, %s, %s) RETURNING id",`,
+    "                (subject, predicate, obj, status, status, turn_id, quote, confirm_count, recall_count),",
+    "            )",
+    "            fact_ids.append(int((await cur.fetchone())[0]))",
+    "    await close_pool()",
+    '    print(json.dumps({"session_id": session_id, "turn_id": turn_id, "fact_ids": fact_ids}))',
+    "asyncio.run(main())",
+  ].join("\n");
+  const result = spawnSync("uv", ["run", "python", "-c", script], {
+    cwd: BACKEND_DIR,
+    env: { ...process.env, PYTHONIOENCODING: "utf-8" },
+    encoding: "utf-8",
+  });
+  if (result.status !== 0) {
+    throw new Error(`预置档案探针数据失败：${result.stderr || result.stdout}`);
+  }
+  const lines = (result.stdout ?? "").trim().split(/\r?\n/);
+  return JSON.parse(lines[lines.length - 1]);
+}
+
+async function probeProfile({ browser }) {
+  const checker = makeChecker();
+  const { check } = checker;
+  const seed = seedProfileProbe();
+  const { page, consoleErrors } = await openPage(browser);
+  const activeId = seed.fact_ids[0];
+
+  try {
+    const activeBefore = await fetch(`${BACKEND_TARGET}/api/memory/profile?status=active`, {
+      signal: AbortSignal.timeout(5000),
+    }).then((response) => response.json());
+    const activeBeforeCount = (activeBefore.items ?? []).length;
+
+    await page.goto(FRONTEND_URL, { waitUntil: "load" });
+    await page.waitForSelector('[data-testid="profile-tab"]', { timeout: 15000 });
+    await waitForPage(
+      page,
+      () =>
+        document.querySelectorAll('[data-testid="fact-card"]').length === 3 &&
+        !document.querySelector('[data-testid="profile-loading"]'),
+      15000,
+      "档案 3 张卡片加载",
+    );
+
+    const cardInfo = await page.evaluate(() =>
+      [...document.querySelectorAll('[data-testid="fact-card"]')].map((card) => ({
+        id: Number(card.getAttribute("data-fact-id")),
+        status: card.getAttribute("data-status"),
+        badge: (card.querySelector('[data-testid="fact-status"]')?.textContent || "").trim(),
+        inactive: card.classList.contains("fact-card-inactive"),
+        details: !!card.querySelector('[data-testid="fact-details"]'),
+      })),
+    );
+    console.log(`档案卡片顺序：${cardInfo.map((card) => `${card.status}(${card.badge})`).join(" → ")}`);
+    check(cardInfo.length === 3, "档案 Tab 渲染 3 张卡片");
+    check(
+      cardInfo[0]?.status === "active" &&
+        cardInfo[0]?.badge === "有效" &&
+        !cardInfo[0]?.inactive,
+      "active 卡片排在最前、徽标为「有效」且不灰显",
+    );
+    const supersededInfo = cardInfo.find((card) => card.status === "superseded");
+    const retractedInfo = cardInfo.find((card) => card.status === "retracted");
+    check(
+      !!supersededInfo && supersededInfo.badge === "已替代" && supersededInfo.inactive,
+      "superseded 卡片徽标为「已替代」且灰显",
+    );
+    check(
+      !!retractedInfo && retractedInfo.badge === "已撤回" && retractedInfo.inactive,
+      "retracted 卡片徽标为「已撤回」且灰显",
+    );
+    check(
+      !!supersededInfo && !supersededInfo.details && !!retractedInfo && !retractedInfo.details,
+      "非 active 卡片默认折叠详情",
+    );
+
+    const activeCard = page.locator(`[data-testid="fact-card"][data-fact-id="${activeId}"]`);
+    const activeQuote = (await activeCard.locator('[data-field="evidence_quote"]').innerText()).trim();
+    check(activeQuote.includes("我叫小明"), `active 卡片默认展开可见证据原句：「${activeQuote}」`);
+
+    const supersededCard = page.locator(
+      `[data-testid="fact-card"][data-fact-id="${supersededInfo.id}"]`,
+    );
+    await supersededCard.locator('[data-testid="fact-toggle"]').click();
+    await supersededCard
+      .locator('[data-testid="fact-details"]')
+      .waitFor({ state: "visible", timeout: 5000 });
+    const supersededQuote = (
+      await supersededCard.locator('[data-field="evidence_quote"]').innerText()
+    ).trim();
+    check(
+      supersededQuote.includes("我住在杭州"),
+      `superseded 卡片点击展开可见证据原句：「${supersededQuote}」`,
+    );
+
+    const retractedCard = page.locator(
+      `[data-testid="fact-card"][data-fact-id="${retractedInfo.id}"]`,
+    );
+    await retractedCard.locator('[data-testid="fact-toggle"]').click();
+    await retractedCard
+      .locator('[data-testid="fact-details"]')
+      .waitFor({ state: "visible", timeout: 5000 });
+    const retractedQuote = (
+      await retractedCard.locator('[data-field="evidence_quote"]').innerText()
+    ).trim();
+    check(
+      retractedQuote.includes("我喜欢吃苹果"),
+      `retracted 卡片点击展开可见证据原句：「${retractedQuote}」`,
+    );
+
+    await page.click('[data-testid="profile-filter-retracted"]');
+    await waitForPage(
+      page,
+      () =>
+        document.querySelectorAll('[data-testid="fact-card"]').length === 1 &&
+        document.querySelector('[data-testid="fact-card"]')?.getAttribute("data-status") ===
+          "retracted",
+      10000,
+      "筛选已撤回只剩 1 张",
+    );
+    console.log("筛选「已撤回」后卡片数：1（status=retracted）");
+    check(true, "筛选已撤回后只剩 1 张 retracted 卡片");
+
+    await page.click('[data-testid="profile-filter-all"]');
+    await waitForPage(
+      page,
+      () => document.querySelectorAll('[data-testid="fact-card"]').length === 3,
+      10000,
+      "切回全部 3 张",
+    );
+    console.log("切回「全部」后卡片数：3");
+    check(true, "切回全部后恢复 3 张卡片");
+
+    await activeCard.locator('[data-testid="delete-button"]').click();
+    await activeCard
+      .locator('[data-testid="confirm-delete"]')
+      .waitFor({ state: "visible", timeout: 5000 });
+    const cancelVisible = await activeCard.locator('[data-testid="cancel-delete"]').isVisible();
+    check(cancelVisible, "点击撤回出现内联二次确认（确认撤回 / 取消）");
+
+    await activeCard.locator('[data-testid="confirm-delete"]').click();
+    await waitForPage(
+      page,
+      (id) => {
+        const card = document.querySelector(`[data-testid="fact-card"][data-fact-id="${id}"]`);
+        return !!card && card.getAttribute("data-status") === "retracted";
+      },
+      10000,
+      "卡片原地变为 retracted",
+      activeId,
+    );
+    const afterCard = await page.evaluate((id) => {
+      const card = document.querySelector(`[data-testid="fact-card"][data-fact-id="${id}"]`);
+      return {
+        status: card?.getAttribute("data-status"),
+        inactive: card?.classList.contains("fact-card-inactive"),
+        badge: (card?.querySelector('[data-testid="fact-status"]')?.textContent || "").trim(),
+      };
+    }, activeId);
+    console.log(
+      `确认撤回后卡片：status=${afterCard.status} 徽标=${afterCard.badge} 灰显=${afterCard.inactive}`,
+    );
+    check(
+      afterCard.status === "retracted" && afterCard.inactive && afterCard.badge === "已撤回",
+      "确认撤回后卡片原地变已撤回并灰显",
+    );
+
+    await activeCard.locator('[data-testid="fact-toggle"]').click();
+    await activeCard
+      .locator('[data-testid="fact-details"]')
+      .waitFor({ state: "visible", timeout: 5000 });
+    const retractedAtText = (await activeCard.locator('[data-field="retracted_at"]').innerText()).trim();
+    check(
+      retractedAtText !== "—" && retractedAtText.length > 0,
+      `卡片详情 retracted_at 已有值：${retractedAtText}`,
+    );
+
+    const profileAll = await fetch(`${BACKEND_TARGET}/api/memory/profile`, {
+      signal: AbortSignal.timeout(5000),
+    }).then((response) => response.json());
+    const activeAfter = await fetch(`${BACKEND_TARGET}/api/memory/profile?status=active`, {
+      signal: AbortSignal.timeout(5000),
+    }).then((response) => response.json());
+    const target = (profileAll.items ?? []).find((item) => item.id === activeId);
+    const activeAfterCount = (activeAfter.items ?? []).length;
+    console.log(
+      `接口复查：id=${activeId} status=${target?.status} active 列表条数 ${activeBeforeCount} → ${activeAfterCount}`,
+    );
+    check(
+      target?.status === "retracted" && Boolean(target?.retracted_at),
+      `接口复查 profile 中 id=${activeId} 状态为 retracted 且 retracted_at 非空`,
+    );
+    check(
+      !(activeAfter.items ?? []).some((item) => item.id === activeId) &&
+        activeAfterCount === activeBeforeCount - 1,
+      `接口复查 active 列表不含该 id（active 条数 ${activeBeforeCount} → ${activeAfterCount}）`,
+    );
+  } finally {
+    try {
+      const residue = cleanupSessions([seed.session_id]);
+      const clean = Object.values(residue).every((value) => value === 0);
+      check(clean, `清理后 sessions/turns/chunks/facts/jobs 残留均为 0：${JSON.stringify(residue)}`);
+    } catch (error) {
+      check(false, `清理档案探针数据失败：${error instanceof Error ? error.message : String(error)}`);
+    }
+    check(consoleErrors.length === 0, `console error 数为 0（实际：${consoleErrors.length}）`);
+    if (consoleErrors.length > 0) {
+      console.log(consoleErrors.join("\n"));
+    }
+  }
+  return checker;
+}
+
 async function main() {
   const args = process.argv.slice(2);
   const probeIndex = args.indexOf("--probe");
   const probeName = probeIndex >= 0 ? args[probeIndex + 1] : "";
-  const probes = { skeleton: probeSkeleton, chat: probeChat };
+  const probes = { skeleton: probeSkeleton, chat: probeChat, profile: probeProfile };
   if (!probeName || !Object.hasOwn(probes, probeName)) {
     console.error(`用法：node scripts/smoke.mjs --probe <${Object.keys(probes).join("|")}>`);
     process.exitCode = 1;

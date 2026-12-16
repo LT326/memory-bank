@@ -1,0 +1,108 @@
+import { reactive } from "vue";
+
+import { deleteFact, fetchProfile } from "../api/endpoints";
+import { ApiError } from "../api/http";
+import type { FactItem, FactStatus } from "../api/types";
+
+export type ProfileFilter = "all" | FactStatus;
+
+export interface MemoryState {
+  profileItems: FactItem[];
+  profileFilter: ProfileFilter;
+  profileLoading: boolean;
+  profileError: string | null;
+}
+
+function createInitialState(): MemoryState {
+  return {
+    profileItems: [],
+    profileFilter: "all",
+    profileLoading: false,
+    profileError: null,
+  };
+}
+
+export const memoryState = reactive<MemoryState>(createInitialState());
+
+let profileRequestSeq = 0;
+
+function errorText(error: unknown): string {
+  if (error instanceof ApiError) {
+    return error.detail;
+  }
+  if (error instanceof Error && error.message) {
+    return error.message;
+  }
+  return "加载档案失败，请稍后重试";
+}
+
+export async function refreshProfile(filter?: ProfileFilter): Promise<void> {
+  if (filter !== undefined) {
+    memoryState.profileFilter = filter;
+  }
+  const seq = ++profileRequestSeq;
+  memoryState.profileLoading = true;
+  memoryState.profileError = null;
+  try {
+    const response = await fetchProfile(
+      memoryState.profileFilter === "all" ? undefined : memoryState.profileFilter,
+    );
+    if (seq !== profileRequestSeq) {
+      return;
+    }
+    memoryState.profileItems = response.items;
+  } catch (error) {
+    if (seq !== profileRequestSeq) {
+      return;
+    }
+    memoryState.profileError = errorText(error);
+  } finally {
+    if (seq === profileRequestSeq) {
+      memoryState.profileLoading = false;
+    }
+  }
+}
+
+export async function setProfileFilter(filter: ProfileFilter): Promise<void> {
+  if (filter !== memoryState.profileFilter) {
+    memoryState.profileFilter = filter;
+    memoryState.profileItems = [];
+    memoryState.profileError = null;
+  }
+  await refreshProfile(filter);
+}
+
+export type WithdrawResult =
+  | { ok: true; item: FactItem }
+  | { ok: false; conflict: boolean; message: string };
+
+export async function withdrawFact(factId: number): Promise<WithdrawResult> {
+  try {
+    const updated = await deleteFact(factId);
+    const index = memoryState.profileItems.findIndex((item) => item.id === factId);
+    if (index !== -1) {
+      memoryState.profileItems.splice(index, 1, updated);
+    }
+    return { ok: true, item: updated };
+  } catch (error) {
+    if (error instanceof ApiError && (error.status === 409 || error.status === 404)) {
+      await refreshProfile();
+      return {
+        ok: false,
+        conflict: true,
+        message: "该事实状态已变化，已刷新列表",
+      };
+    }
+    return {
+      ok: false,
+      conflict: false,
+      message:
+        error instanceof ApiError && error.detail ? error.detail : "撤回失败，请稍后重试",
+    };
+  }
+}
+
+export function resetMemoryStore(): void {
+  profileRequestSeq = 0;
+  Object.assign(memoryState, createInitialState());
+}

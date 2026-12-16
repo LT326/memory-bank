@@ -2,6 +2,7 @@
 import { ref } from "vue";
 
 import ChatPanel from "./components/ChatPanel.vue";
+import ProfileTab from "./components/tabs/ProfileTab.vue";
 import { TABS, TAB_LABELS, type TabKey } from "./tabs";
 
 const activeTab = ref<TabKey>("profile");
@@ -70,7 +71,8 @@ function onTabKeydown(event: KeyboardEvent, index: number): void {
           :data-testid="`panel-${activeTab}`"
           :aria-labelledby="`tab-${activeTab}`"
         >
-          <div class="placeholder">{{ TAB_LABELS[activeTab] }}面板占位</div>
+          <ProfileTab v-if="activeTab === 'profile'" />
+          <div v-else class="placeholder">{{ TAB_LABELS[activeTab] }}面板占位</div>
         </div>
       </aside>
     </main>

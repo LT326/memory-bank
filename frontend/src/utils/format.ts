@@ -33,3 +33,16 @@ export function formatTimeRange(range: [number, number] | null): string {
   }
   return `${formatLocalDateTime(range[0])} ~ ${formatLocalDateTime(range[1])}`;
 }
+
+export function statusLabel(status: string): string {
+  if (status === "active") {
+    return "有效";
+  }
+  if (status === "superseded") {
+    return "已替代";
+  }
+  if (status === "retracted") {
+    return "已撤回";
+  }
+  return status;
+}

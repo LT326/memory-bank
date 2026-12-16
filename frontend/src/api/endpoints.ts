@@ -1,5 +1,12 @@
 import { apiFetch } from "./http";
-import type { HistoryResponse, Persona, SessionsResponse } from "./types";
+import type {
+  FactItem,
+  FactStatus,
+  HistoryResponse,
+  Persona,
+  ProfileResponse,
+  SessionsResponse,
+} from "./types";
 
 export function fetchSessions(): Promise<SessionsResponse> {
   return apiFetch<SessionsResponse>("/api/sessions");
@@ -11,4 +18,13 @@ export function fetchHistory(sessionId: number): Promise<HistoryResponse> {
 
 export function fetchPersona(): Promise<Persona> {
   return apiFetch<Persona>("/api/persona");
+}
+
+export function fetchProfile(status?: FactStatus): Promise<ProfileResponse> {
+  const query = status ? `?status=${encodeURIComponent(status)}` : "";
+  return apiFetch<ProfileResponse>(`/api/memory/profile${query}`);
+}
+
+export function deleteFact(id: number): Promise<FactItem> {
+  return apiFetch<FactItem>(`/api/memory/profile/${id}`, { method: "DELETE" });
 }
