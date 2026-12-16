@@ -33,7 +33,9 @@ import json
 import re
 import sys
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from collections.abc import Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from datetime import datetime, time, timedelta
 from pathlib import Path
 from typing import Any
@@ -76,6 +78,28 @@ IDENTIFIER_PATTERNS: tuple[str, ...] = (
     "sku-20261208-a7",
     "sku20261208a7",
     "balatro",
+)
+EVAL_TITLE_PREFIX = "__eval__"
+TEMP_COSINE_FLOOR = 0.99
+DEAD_CODE_MECHANISMS: tuple[str, ...] = (
+    "cosine_floor",
+    "time_boost_alpha",
+    "vocab_interception",
+    "stale_annotation",
+    "summary_reextract",
+    "sparse_raw_path",
+    "fact_quota",
+    "fact_index_stage",
+)
+ACCEPTANCE_1_QUERY_IDS: tuple[str, ...] = (
+    "d01_name",
+    "d01_allergy",
+    "d01_likes_chunk",
+)
+ACCEPTANCE_3_QUERY_IDS: tuple[str, ...] = (
+    "d05_movie",
+    "d06_map",
+    "d07_hotpot",
 )
 
 _PHONE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
@@ -868,6 +892,440 @@ def validate_dataset(
     return errors
 
 
+FactKey = tuple[str, str, str]
+
+
+def _rate(numerator: float, denominator: float) -> float:
+    return numerator / denominator if denominator else 0.0
+
+
+def compute_extraction_metrics(
+    expected_by_dialogue: dict[str, set[FactKey]],
+    actual_by_dialogue: dict[str, set[FactKey]],
+) -> dict[str, Any]:
+    """最终 active fact 集合比对：micro（总计）+ macro（按对话平均）。"""
+    dialogue_ids = sorted(set(expected_by_dialogue) | set(actual_by_dialogue))
+    per_dialogue: dict[str, dict[str, Any]] = {}
+    total_expected = 0
+    total_actual = 0
+    total_tp = 0
+    macro_precision: list[float] = []
+    macro_recall: list[float] = []
+    for dialogue_id in dialogue_ids:
+        expected = set(expected_by_dialogue.get(dialogue_id, set()))
+        actual = set(actual_by_dialogue.get(dialogue_id, set()))
+        tp = len(expected & actual)
+        fp = len(actual - expected)
+        fn = len(expected - actual)
+        if not expected and not actual:
+            # 本就不该记任何事实、实际也没记：空-空按完美弃权计，不拖累 macro
+            precision = 1.0
+            recall = 1.0
+        else:
+            precision = _rate(tp, tp + fp)
+            recall = _rate(tp, tp + fn)
+        per_dialogue[dialogue_id] = {
+            "expected": len(expected),
+            "actual": len(actual),
+            "tp": tp,
+            "fp": fp,
+            "fn": fn,
+            "precision": precision,
+            "recall": recall,
+        }
+        total_expected += len(expected)
+        total_actual += len(actual)
+        total_tp += tp
+        macro_precision.append(precision)
+        macro_recall.append(recall)
+    return {
+        "n_dialogues": len(dialogue_ids),
+        "expected_total": total_expected,
+        "actual_total": total_actual,
+        "tp": total_tp,
+        "fp": total_actual - total_tp,
+        "fn": total_expected - total_tp,
+        "micro": {
+            "precision": _rate(total_tp, total_actual),
+            "recall": _rate(total_tp, total_expected),
+            "n_expected": total_expected,
+            "n_actual": total_actual,
+        },
+        "macro": {
+            "precision": sum(macro_precision) / len(macro_precision)
+            if macro_precision
+            else 0.0,
+            "recall": sum(macro_recall) / len(macro_recall) if macro_recall else 0.0,
+            "n": len(macro_precision),
+        },
+        "per_dialogue": per_dialogue,
+    }
+
+
+def compute_false_memory_rate(violations: int, negative_cases: int) -> dict[str, Any]:
+    """误记率 = 被误记为 active 的负例条数 ÷ 负例总数。"""
+    return {
+        "violations": int(violations),
+        "n": int(negative_cases),
+        "rate": _rate(violations, negative_cases),
+    }
+
+
+def compute_retrieval_metrics(
+    ranks: Sequence[int | None], k: int = 5
+) -> dict[str, Any]:
+    """ranks 为每条查询目标命中位置（1 基，None 未命中）；空集返回 n=0。"""
+    n = len(ranks)
+    hit1 = sum(1 for rank in ranks if rank == 1)
+    hitk = sum(1 for rank in ranks if rank is not None and 1 <= rank <= k)
+    return {
+        "n": n,
+        "k": k,
+        "hit@1_count": hit1,
+        "hit@k_count": hitk,
+        "hit@1": _rate(hit1, n),
+        "hit@k": _rate(hitk, n),
+    }
+
+
+def _aligned_output_pairs(
+    enabled_outputs: Sequence[Any] | dict[str, Any],
+    disabled_outputs: Sequence[Any] | dict[str, Any],
+) -> list[tuple[Any, Any]]:
+    if isinstance(enabled_outputs, dict) and isinstance(disabled_outputs, dict):
+        keys = sorted(set(enabled_outputs) | set(disabled_outputs))
+        return [(enabled_outputs.get(key), disabled_outputs.get(key)) for key in keys]
+    if len(enabled_outputs) != len(disabled_outputs):
+        raise ValueError("enabled_outputs 与 disabled_outputs 长度不一致")
+    return list(zip(enabled_outputs, disabled_outputs, strict=True))
+
+
+def dead_code_diff_ratio(
+    enabled_outputs: Sequence[Any] | dict[str, Any],
+    disabled_outputs: Sequence[Any] | dict[str, Any],
+) -> float:
+    """开/关两次最终输出发生变化的条目比例；空集返回 0.0。"""
+    pairs = _aligned_output_pairs(enabled_outputs, disabled_outputs)
+    if not pairs:
+        return 0.0
+    changed = sum(1 for enabled, disabled in pairs if enabled != disabled)
+    return changed / len(pairs)
+
+
+def dead_code_report(
+    name: str,
+    enabled_outputs: Sequence[Any] | dict[str, Any],
+    disabled_outputs: Sequence[Any] | dict[str, Any],
+    *,
+    scope: str = "dev_queries",
+) -> dict[str, Any]:
+    pairs = _aligned_output_pairs(enabled_outputs, disabled_outputs)
+    if isinstance(enabled_outputs, dict):
+        keys = sorted(set(enabled_outputs) | set(disabled_outputs))
+    else:
+        keys = [str(index) for index in range(len(pairs))]
+    changed_ids = [
+        key
+        for key, (enabled, disabled) in zip(keys, pairs, strict=True)
+        if enabled != disabled
+    ]
+    return {
+        "name": name,
+        "scope": scope,
+        "n": len(pairs),
+        "changed": len(changed_ids),
+        "ratio": _rate(len(changed_ids), len(pairs)),
+        "changed_ids": changed_ids,
+    }
+
+
+def compute_v42_parse_hit_rate(
+    query_labels: Sequence[QueryLabel], now: datetime, *, split: str = "dev"
+) -> dict[str, Any]:
+    """指定 split 的时间查询中确定性解析器能给出窗口的比例（V42）。"""
+    time_queries = [
+        q for q in query_labels if q.split == split and "time_expr" in q.tags
+    ]
+    rule_hits = sum(
+        1 for q in time_queries if parse_time_window(q.query, now) is not None
+    )
+    return {
+        "n": len(time_queries),
+        "rule_hits": rule_hits,
+        "rate": _rate(rule_hits, len(time_queries)),
+        "rule_tagged": sum(1 for q in time_queries if "time_expr_rule" in q.tags),
+        "llm_tagged": sum(1 for q in time_queries if "time_expr_llm" in q.tags),
+    }
+
+
+def _recall_dialogue_turn_index(recall: dict[str, Any]) -> Any:
+    if recall.get("turn_index") is not None:
+        return recall.get("turn_index")
+    return recall.get("turn_id")
+
+
+def _recall_target_chunk(query_result: dict[str, Any]) -> dict[str, Any] | None:
+    expected_turns = set(query_result.get("expected_turn_ids") or [])
+    for recall in query_result.get("recalls") or []:
+        if (
+            recall.get("kind") == "chunk"
+            and _recall_dialogue_turn_index(recall) in expected_turns
+        ):
+            return recall
+    return None
+
+
+def _chunk_rank(query_result: dict[str, Any]) -> int | None:
+    expected_turns = set(query_result.get("expected_turn_ids") or [])
+    for index, recall in enumerate(query_result.get("recalls") or [], start=1):
+        if (
+            recall.get("kind") == "chunk"
+            and _recall_dialogue_turn_index(recall) in expected_turns
+        ):
+            return index
+    return None
+
+
+def _expected_rendered(query_result: dict[str, Any]) -> str | None:
+    fact = query_result.get("expected_fact")
+    if not fact:
+        return None
+    try:
+        return predicates.render_fact(
+            fact["subject"], fact["predicate"], fact["object"]
+        )
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def evaluate_regression_assertions(
+    query_results: Sequence[dict[str, Any]],
+    dialogue_states: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """按 §10.1 的 7 个回归 tag 判定 PASS/FAIL（纯函数，供单测与驱动复用）。"""
+    dev_results = [item for item in query_results if item.get("split") == "dev"]
+
+    def tagged(tag: str) -> list[dict[str, Any]]:
+        return [item for item in dev_results if tag in (item.get("tags") or [])]
+
+    report: dict[str, dict[str, Any]] = {}
+
+    checks: list[tuple[str, bool, str]] = []
+    for item in tagged("soft_delete_chunk_annotation"):
+        recall = _recall_target_chunk(item)
+        ok = bool(recall and recall.get("annotation"))
+        checks.append(
+            (
+                item["query_id"],
+                ok,
+                f"target_annotation={recall.get('annotation') if recall else None}",
+            )
+        )
+    report["soft_delete_chunk_annotation"] = {
+        "passed": bool(checks) and all(ok for _, ok, _ in checks),
+        "n": len(checks),
+        "details": [
+            {"id": query_id, "ok": ok, "detail": detail}
+            for query_id, ok, detail in checks
+        ],
+    }
+
+    checks = []
+    for item in tagged("stale_summary_reflection"):
+        state = dialogue_states.get(item["dialogue_id"], {})
+        active = {tuple(fact) for fact in state.get("active_facts", [])}
+        forbidden_active = [
+            triple
+            for triple in state.get("forbidden_facts", [])
+            if tuple(triple) in active
+        ]
+        summary_versions = int(state.get("summary_versions", 0))
+        reflection_versions = int(state.get("reflection_versions", 0))
+        latest_stale = bool(state.get("latest_summary_stale")) or bool(
+            state.get("latest_reflection_stale")
+        )
+        ok = (
+            summary_versions >= 2
+            and reflection_versions >= 2
+            and not latest_stale
+            and not forbidden_active
+        )
+        checks.append(
+            (
+                item["query_id"],
+                ok,
+                (
+                    f"summary_versions={summary_versions} "
+                    f"reflection_versions={reflection_versions} "
+                    f"latest_stale={latest_stale} forbidden_active={forbidden_active}"
+                ),
+            )
+        )
+    report["stale_summary_reflection"] = {
+        "passed": bool(checks) and all(ok for _, ok, _ in checks),
+        "n": len(checks),
+        "details": [
+            {"id": query_id, "ok": ok, "detail": detail}
+            for query_id, ok, detail in checks
+        ],
+    }
+
+    checks = []
+    for item in tagged("time_chat_regression"):
+        recalls = item.get("recalls") or []
+        expected_turns = set(item.get("expected_turn_ids") or [])
+        top1 = recalls[0] if recalls else {}
+        ok = (
+            item.get("time_range") is not None
+            and top1.get("kind") == "chunk"
+            and _recall_dialogue_turn_index(top1) in expected_turns
+        )
+        checks.append(
+            (
+                item["query_id"],
+                ok,
+                (
+                    f"time_range={item.get('time_range')} "
+                    f"top1_turn_index={_recall_dialogue_turn_index(top1)} "
+                    f"top1_kind={top1.get('kind')}"
+                ),
+            )
+        )
+    report["time_chat_regression"] = {
+        "passed": bool(checks) and all(ok for _, ok, _ in checks),
+        "n": len(checks),
+        "details": [
+            {"id": query_id, "ok": ok, "detail": detail}
+            for query_id, ok, detail in checks
+        ],
+    }
+
+    checks = []
+    for item in tagged("dual_channel_midrank"):
+        recall = _recall_target_chunk(item)
+        rank = _chunk_rank(item)
+        ok = bool(
+            recall
+            and rank is not None
+            and rank <= 5
+            and recall.get("dense_cosine") is not None
+            and recall.get("bm25") is not None
+        )
+        checks.append(
+            (
+                item["query_id"],
+                ok,
+                (
+                    f"chunk_rank={rank} "
+                    f"dense={bool(recall and recall.get('dense_cosine') is not None)} "
+                    f"bm25={bool(recall and recall.get('bm25') is not None)}"
+                ),
+            )
+        )
+    report["dual_channel_midrank"] = {
+        "passed": bool(checks) and all(ok for _, ok, _ in checks),
+        "n": len(checks),
+        "details": [
+            {"id": query_id, "ok": ok, "detail": detail}
+            for query_id, ok, detail in checks
+        ],
+    }
+
+    checks = []
+    for item in tagged("fact_81"):
+        rendered = _expected_rendered(item)
+        in_profile = bool(item.get("profile_present")) or (
+            item.get("profile_rank") is not None
+        )
+        fact_rank = None
+        if rendered is not None:
+            for index, recall in enumerate(item.get("recalls") or [], start=1):
+                if recall.get("kind") == "fact" and recall.get("text") == rendered:
+                    fact_rank = index
+                    break
+        ok = bool(
+            rendered is not None
+            and not in_profile
+            and fact_rank is not None
+            and fact_rank <= 5
+        )
+        checks.append(
+            (
+                item["query_id"],
+                ok,
+                f"rendered={rendered} in_profile={in_profile} fact_rank={fact_rank}",
+            )
+        )
+    report["fact_81"] = {
+        "passed": bool(checks) and all(ok for _, ok, _ in checks),
+        "n": len(checks),
+        "details": [
+            {"id": query_id, "ok": ok, "detail": detail}
+            for query_id, ok, detail in checks
+        ],
+    }
+
+    checks = []
+    for item in tagged("scenario_chunk_quota"):
+        recalls = item.get("recalls") or []
+        chunk_count = sum(1 for recall in recalls if recall.get("kind") == "chunk")
+        rank = _chunk_rank(item)
+        ok = chunk_count >= 1 and rank is not None and rank <= 5
+        checks.append(
+            (
+                item["query_id"],
+                ok,
+                f"top_chunks={chunk_count} target_chunk_rank={rank}",
+            )
+        )
+    report["scenario_chunk_quota"] = {
+        "passed": bool(checks) and all(ok for _, ok, _ in checks),
+        "n": len(checks),
+        "details": [
+            {"id": query_id, "ok": ok, "detail": detail}
+            for query_id, ok, detail in checks
+        ],
+    }
+
+    checks = []
+    for item in tagged("identifier_sparse_raw"):
+        rank = _chunk_rank(item)
+        recall = _recall_target_chunk(item)
+        dense_hit = bool(
+            recall
+            and (
+                recall.get("dense_cosine") is not None
+                or "dense" in (recall.get("paths") or [])
+            )
+        )
+        is_sku = "sku" in item["query"].lower()
+        if is_sku:
+            ok = rank == 1
+            requirement = "hit@1"
+        else:
+            ok = rank is not None and rank <= 5
+            requirement = "hit@5"
+        checks.append(
+            (
+                item["query_id"],
+                ok,
+                (
+                    f"query={item['query']!r} requirement={requirement} "
+                    f"chunk_rank={rank} dense_hit={dense_hit}"
+                ),
+            )
+        )
+    report["identifier_sparse_raw"] = {
+        "passed": bool(checks) and all(ok for _, ok, _ in checks),
+        "n": len(checks),
+        "details": [
+            {"id": query_id, "ok": ok, "detail": detail}
+            for query_id, ok, detail in checks
+        ],
+    }
+    return report
+
+
 def format_report(stats: dict[str, Any], errors: list[str]) -> str:
     lines = [
         "=== eval 数据集统计 ===",
@@ -915,30 +1373,1418 @@ def format_report(stats: dict[str, Any], errors: list[str]) -> str:
     return "\n".join(lines)
 
 
+_UNSET = object()
+EVAL_RESULTS_DIR = REPO_ROOT / "data" / "eval"
+
+
+@contextmanager
+def _patched_attr(module: Any, name: str, value: Any):
+    original = getattr(module, name)
+    setattr(module, name, value)
+    try:
+        yield
+    finally:
+        setattr(module, name, original)
+
+
+@contextmanager
+def _cached_episodic_embeddings(cache: dict[str, list[float]]):
+    from app.memory import episodic
+
+    original = episodic.embed_texts
+
+    async def wrapped(texts: Sequence[str], *, client: Any = None):
+        missing = [text for text in texts if text not in cache]
+        if missing:
+            vectors = await original(missing, client=client)
+            for text, vector in zip(missing, vectors, strict=True):
+                cache[text] = vector
+        return [cache[text] for text in texts]
+
+    episodic.embed_texts = wrapped
+    try:
+        yield
+    finally:
+        episodic.embed_texts = original
+
+
+@dataclass
+class _PromptContext:
+    facts: list[Any]
+    summary: Any | None
+    reflection: Any | None
+    window: list[Any]
+
+
+async def _load_prompt_context(session_id: int) -> _PromptContext:
+    from app import prompt
+    from app.db import connection
+    from app.memory import short_term
+    from app.memory.reflection import Reflection
+    from app.memory.short_term import Summary
+
+    async with connection() as conn, conn.cursor() as cur:
+        await cur.execute(
+            "SELECT id, subject, predicate, object, last_confirmed_at, recall_count "
+            "FROM facts WHERE status = 'active' ORDER BY id"
+        )
+        facts = [
+            prompt.FactRow(
+                id=int(row[0]),
+                subject=row[1],
+                predicate=row[2],
+                object=row[3],
+                last_confirmed_at=row[4],
+                recall_count=int(row[5]),
+            )
+            for row in await cur.fetchall()
+        ]
+        await cur.execute(
+            "SELECT id, session_id, version, range_start, range_end, topic, "
+            "open_items, tone, stale, stale_reason FROM summaries "
+            "WHERE session_id = %s ORDER BY version DESC LIMIT 1",
+            (session_id,),
+        )
+        row = await cur.fetchone()
+        summary = (
+            Summary(
+                id=int(row[0]),
+                session_id=int(row[1]),
+                version=int(row[2]),
+                range_start=int(row[3]),
+                range_end=int(row[4]),
+                topic=row[5],
+                open_items=row[6],
+                tone=row[7],
+                stale=bool(row[8]),
+                stale_reason=row[9],
+            )
+            if row is not None
+            else None
+        )
+        await cur.execute(
+            "SELECT id, session_id, version, range_start, range_end, content, "
+            "stale, stale_reason FROM reflections "
+            "WHERE session_id = %s ORDER BY version DESC LIMIT 1",
+            (session_id,),
+        )
+        row = await cur.fetchone()
+        reflection = (
+            Reflection(
+                id=int(row[0]),
+                session_id=int(row[1]),
+                version=int(row[2]),
+                range_start=int(row[3]),
+                range_end=int(row[4]),
+                content=row[5],
+                stale=bool(row[6]),
+                stale_reason=row[7],
+            )
+            if row is not None
+            else None
+        )
+    window = await short_term.build_window(session_id)
+    return _PromptContext(
+        facts=facts, summary=summary, reflection=reflection, window=window
+    )
+
+
+async def _load_stale_previous_versions(
+    session_id: int,
+) -> tuple[Any | None, Any | None, bool]:
+    """返回（上一版摘要并标 stale、上一版反思并标 stale、是否存在可回退版本）。"""
+    from app.db import connection
+    from app.memory.reflection import Reflection
+    from app.memory.short_term import Summary
+
+    async with connection() as conn, conn.cursor() as cur:
+        await cur.execute(
+            "SELECT id, session_id, version, range_start, range_end, topic, "
+            "open_items, tone, stale, stale_reason FROM summaries "
+            "WHERE session_id = %s ORDER BY version DESC",
+            (session_id,),
+        )
+        summary_rows = await cur.fetchall()
+        await cur.execute(
+            "SELECT id, session_id, version, range_start, range_end, content, "
+            "stale, stale_reason FROM reflections "
+            "WHERE session_id = %s ORDER BY version DESC",
+            (session_id,),
+        )
+        reflection_rows = await cur.fetchall()
+    has_previous = len(summary_rows) >= 2 or len(reflection_rows) >= 2
+    old_summary = None
+    if len(summary_rows) >= 2:
+        row = summary_rows[1]
+        old_summary = Summary(
+            id=int(row[0]),
+            session_id=int(row[1]),
+            version=int(row[2]),
+            range_start=int(row[3]),
+            range_end=int(row[4]),
+            topic=row[5],
+            open_items=row[6],
+            tone=row[7],
+            stale=True,
+            stale_reason=row[9],
+        )
+    old_reflection = None
+    if len(reflection_rows) >= 2:
+        row = reflection_rows[1]
+        old_reflection = Reflection(
+            id=int(row[0]),
+            session_id=int(row[1]),
+            version=int(row[2]),
+            range_start=int(row[3]),
+            range_end=int(row[4]),
+            content=row[5],
+            stale=True,
+            stale_reason=row[7],
+        )
+    return old_summary, old_reflection, has_previous
+
+
+def _assemble_with_context(
+    ctx: _PromptContext,
+    *,
+    persona_text: str,
+    query_text: str,
+    recalls: Sequence[Any],
+    cfg: Any,
+    eval_now: datetime,
+    facts_mode: str = "normal",
+    summary: Any = _UNSET,
+    reflection: Any = _UNSET,
+) -> Any:
+    from app import prompt
+
+    facts = list(ctx.facts)
+    if facts_mode == "none":
+        facts = []
+    elif facts_mode == "pinned_only":
+        filtered = []
+        for fact in facts:
+            entry = predicates.get_predicate(fact.predicate)
+            if entry is not None and entry.pinned:
+                filtered.append(fact)
+        facts = filtered
+    elif facts_mode != "normal":
+        raise ValueError(f"未知 facts_mode：{facts_mode}")
+    chosen_summary = ctx.summary if summary is _UNSET else summary
+    chosen_reflection = ctx.reflection if reflection is _UNSET else reflection
+    return prompt.assemble_messages(
+        persona_text=persona_text,
+        facts=facts,
+        reflection=chosen_reflection,
+        summary=chosen_summary,
+        recalls=list(recalls),
+        window=ctx.window,
+        current_turn_id=0,
+        current_user_message=query_text,
+        now=eval_now,
+        cfg=cfg,
+    )
+
+
+def _profile_lines_from_sections(sections: dict[str, Any]) -> list[str]:
+    lines: list[str] = []
+    for key in ("pinned_profile", "profile"):
+        for line in (sections.get(key) or "").splitlines():
+            if line.startswith("- "):
+                lines.append(line[2:])
+    return lines
+
+
+def _profile_rank(
+    sections: dict[str, Any], expected_rendered: str | None
+) -> int | None:
+    if expected_rendered is None:
+        return None
+    lines = _profile_lines_from_sections(sections)
+    try:
+        return lines.index(expected_rendered) + 1
+    except ValueError:
+        return None
+
+
+def _recall_any_match(
+    recall: Any,
+    recall_turn_index: int | None,
+    expected_turns: set[int],
+    expected_rendered: str | None,
+) -> bool:
+    if recall.kind == "chunk" and recall_turn_index in expected_turns:
+        return True
+    return bool(
+        recall.kind == "fact"
+        and expected_rendered is not None
+        and recall.text == expected_rendered
+    )
+
+
+def _any_rank(
+    recalls: Sequence[Any], query: QueryLabel, turn_index_by_id: dict[int, int]
+) -> int | None:
+    expected_turns = set(query.expected_turn_ids)
+    rendered = (
+        predicates.render_fact(
+            query.expected_fact.subject,
+            query.expected_fact.predicate,
+            query.expected_fact.object,
+        )
+        if query.expected_fact is not None
+        else None
+    )
+    for index, recall in enumerate(recalls, start=1):
+        turn_index = turn_index_by_id.get(int(recall.turn_id))
+        if _recall_any_match(recall, turn_index, expected_turns, rendered):
+            return index
+    return None
+
+
+def _chunk_rank_recalls(
+    recalls: Sequence[Any], query: QueryLabel, turn_index_by_id: dict[int, int]
+) -> int | None:
+    expected_turns = set(query.expected_turn_ids)
+    for index, recall in enumerate(recalls, start=1):
+        turn_index = turn_index_by_id.get(int(recall.turn_id))
+        if recall.kind == "chunk" and turn_index in expected_turns:
+            return index
+    return None
+
+
+def _serialize_recall(
+    recall: Any, turn_index_by_id: dict[int, int] | None = None
+) -> dict[str, Any]:
+    return {
+        "pk": int(recall.pk),
+        "kind": recall.kind,
+        "text": recall.text,
+        "session_id": int(recall.session_id),
+        "turn_id": int(recall.turn_id),
+        "turn_index": (
+            turn_index_by_id.get(int(recall.turn_id))
+            if turn_index_by_id is not None
+            else None
+        ),
+        "created_at": int(recall.created_at),
+        "dense_cosine": recall.dense_cosine,
+        "bm25": recall.bm25,
+        "bm25_raw": recall.bm25_raw,
+        "paths": list(recall.paths),
+        "best_rank": recall.best_rank,
+        "rrf": recall.rrf,
+        "final": recall.final,
+        "in_time_range": recall.in_time_range,
+        "kept_by_floor": recall.kept_by_floor,
+        "annotation": recall.annotation,
+    }
+
+
+async def _debug_selected_pks(
+    queries: Sequence[str],
+    time_range: tuple[int, int] | None,
+    cfg: Any,
+) -> tuple[int, ...]:
+    from app.memory import episodic
+
+    result = await episodic.debug_search(queries, time_range=time_range, cfg=cfg)
+    return tuple(int(item["pk"]) for item in result["items"] if item.get("selected"))
+
+
+def _vocab_probe(profile_module: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+    candidates = {
+        "unknown_predicate": profile_module.FactCandidate(
+            "user", "pet", "团子", 1, "我养了一只叫团子的橘猫"
+        ),
+        "unknown_subject": profile_module.FactCandidate(
+            "邻居", "likes", "狗", 1, "邻居喜欢狗"
+        ),
+        "valid_likes": profile_module.FactCandidate(
+            "user", "likes", "香蕉", 1, "我喜欢香蕉"
+        ),
+        "valid_alias": profile_module.FactCandidate(
+            "我妹妹", "likes", "画画", 1, "我妹妹喜欢画画"
+        ),
+    }
+
+    def signature(candidate: Any) -> Any:
+        if candidate is None:
+            return None
+        return (
+            candidate.subject,
+            candidate.predicate,
+            candidate.object,
+            candidate.evidence_turn_id,
+            candidate.evidence_quote,
+        )
+
+    def lenient(candidate: Any) -> Any:
+        predicate_entry = predicates.get_predicate(candidate.predicate)
+        subject = predicates.canonical_subject(candidate.subject) or candidate.subject
+        return profile_module.FactCandidate(
+            subject=subject,
+            predicate=predicate_entry.name
+            if predicate_entry is not None
+            else candidate.predicate,
+            object=predicates.normalize_object(candidate.object),
+            evidence_turn_id=candidate.evidence_turn_id,
+            evidence_quote=(candidate.evidence_quote or "").strip(),
+        )
+
+    enabled = {
+        key: signature(profile_module.validate_candidate(candidate))
+        for key, candidate in candidates.items()
+    }
+    with _patched_attr(profile_module, "validate_candidate", lenient):
+        disabled = {
+            key: signature(profile_module.validate_candidate(candidate))
+            for key, candidate in candidates.items()
+        }
+    return enabled, disabled
+
+
+async def _create_eval_session(title: str) -> int:
+    from app.db import connection, transaction
+
+    async with connection() as conn, transaction(conn), conn.cursor() as cur:
+        await cur.execute(
+            "INSERT INTO sessions (title) VALUES (%s) RETURNING id", (title,)
+        )
+        row = await cur.fetchone()
+    assert row is not None
+    return int(row[0])
+
+
+async def _insert_eval_turn(
+    session_id: int,
+    turn_index: int,
+    user_text: str,
+    assistant_text: str,
+    created_at: datetime,
+) -> int:
+    from app.db import connection, transaction
+
+    async with connection() as conn, transaction(conn), conn.cursor() as cur:
+        await cur.execute(
+            "INSERT INTO turns (session_id, turn_index, created_at) "
+            "VALUES (%s, %s, %s) RETURNING id",
+            (session_id, turn_index, created_at),
+        )
+        row = await cur.fetchone()
+        assert row is not None
+        turn_id = int(row[0])
+        await cur.execute(
+            "INSERT INTO messages (turn_id, role, content) VALUES (%s, 'user', %s)",
+            (turn_id, user_text),
+        )
+        await cur.execute(
+            "INSERT INTO messages (turn_id, role, content) VALUES (%s, 'assistant', %s)",
+            (turn_id, assistant_text),
+        )
+        await cur.execute(
+            "UPDATE sessions SET updated_at = now() WHERE id = %s", (session_id,)
+        )
+    return turn_id
+
+
+async def _assert_jobs_drained(session_id: int) -> dict[str, list[dict[str, Any]]]:
+    from app.db import connection
+
+    async with connection() as conn, conn.cursor() as cur:
+        await cur.execute(
+            "SELECT task_type, stage, status, error FROM memory_jobs "
+            "WHERE session_id = %s ORDER BY id",
+            (session_id,),
+        )
+        rows = await cur.fetchall()
+    pending = [
+        {
+            "task_type": row[0],
+            "stage": row[1],
+            "status": row[2],
+            "error": row[3],
+        }
+        for row in rows
+        if row[2] in ("pending", "running")
+    ]
+    failed = [
+        {
+            "task_type": row[0],
+            "stage": row[1],
+            "status": row[2],
+            "error": row[3],
+        }
+        for row in rows
+        if row[2] in ("failed", "partial")
+    ]
+    if pending:
+        raise RuntimeError(
+            f"eval session {session_id} 有 {len(pending)} 个任务未排空"
+            "（可能有常驻后端占用 worker advisory lock）"
+        )
+    return {"failed": failed}
+
+
+async def _insert_assistant_placeholder_never() -> None:  # pragma: no cover
+    return None
+
+
+async def cleanup_eval_session(cfg: Any, session_id: int) -> dict[str, int]:
+    """删除 eval session 的 PG 行（级联）与 Milvus 实体，返回残留计数。"""
+    from app.clients import make_milvus_client
+    from app.db import connection, transaction
+
+    chunk_ids: list[int] = []
+    fact_ids: list[int] = []
+    client = make_milvus_client(cfg)
+    try:
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT id FROM turns WHERE session_id = %s", (session_id,)
+            )
+            turn_ids = [int(row[0]) for row in await cur.fetchall()]
+            await cur.execute(
+                "SELECT id FROM chunks WHERE session_id = %s", (session_id,)
+            )
+            chunk_ids = [int(row[0]) for row in await cur.fetchall()]
+            if turn_ids:
+                await cur.execute(
+                    "SELECT id FROM facts WHERE evidence_turn_id = ANY(%s)",
+                    (turn_ids,),
+                )
+                fact_ids = [int(row[0]) for row in await cur.fetchall()]
+        ids = sorted(set(chunk_ids) | set(fact_ids))
+        if ids:
+            client.delete(cfg.milvus_collection, ids=ids)
+        async with connection() as conn, transaction(conn), conn.cursor() as cur:
+            if fact_ids:
+                await cur.execute(
+                    "UPDATE summaries SET stale_reason = NULL "
+                    "WHERE stale_reason = ANY(%s)",
+                    (fact_ids,),
+                )
+                await cur.execute(
+                    "UPDATE reflections SET stale_reason = NULL "
+                    "WHERE stale_reason = ANY(%s)",
+                    (fact_ids,),
+                )
+                await cur.execute(
+                    "UPDATE facts SET supersedes_id = NULL "
+                    "WHERE id = ANY(%s) OR supersedes_id = ANY(%s)",
+                    (fact_ids, fact_ids),
+                )
+                await cur.execute("DELETE FROM facts WHERE id = ANY(%s)", (fact_ids,))
+            await cur.execute("DELETE FROM sessions WHERE id = %s", (session_id,))
+        residue = {
+            "sessions": 0,
+            "turns": 0,
+            "messages": 0,
+            "chunks": 0,
+            "facts": 0,
+            "jobs": 0,
+            "summaries": 0,
+            "reflections": 0,
+            "milvus": 0,
+        }
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT count(*) FROM sessions WHERE id = %s", (session_id,)
+            )
+            residue["sessions"] = int((await cur.fetchone())[0])
+            await cur.execute(
+                "SELECT count(*) FROM turns WHERE session_id = %s", (session_id,)
+            )
+            residue["turns"] = int((await cur.fetchone())[0])
+            await cur.execute(
+                "SELECT count(*) FROM messages m JOIN turns t ON t.id = m.turn_id "
+                "WHERE t.session_id = %s",
+                (session_id,),
+            )
+            residue["messages"] = int((await cur.fetchone())[0])
+            await cur.execute(
+                "SELECT count(*) FROM chunks WHERE session_id = %s", (session_id,)
+            )
+            residue["chunks"] = int((await cur.fetchone())[0])
+            await cur.execute(
+                "SELECT count(*) FROM memory_jobs WHERE session_id = %s",
+                (session_id,),
+            )
+            residue["jobs"] = int((await cur.fetchone())[0])
+            await cur.execute(
+                "SELECT count(*) FROM summaries WHERE session_id = %s",
+                (session_id,),
+            )
+            residue["summaries"] = int((await cur.fetchone())[0])
+            await cur.execute(
+                "SELECT count(*) FROM reflections WHERE session_id = %s",
+                (session_id,),
+            )
+            residue["reflections"] = int((await cur.fetchone())[0])
+            if fact_ids:
+                await cur.execute(
+                    "SELECT count(*) FROM facts WHERE id = ANY(%s)", (fact_ids,)
+                )
+                residue["facts"] = int((await cur.fetchone())[0])
+        milvus_rows = list(
+            client.query(
+                collection_name=cfg.milvus_collection,
+                filter=f"session_id == {session_id}",
+                output_fields=["pk"],
+                limit=16384,
+                consistency_level="Strong",
+            )
+        )
+        residue["milvus"] = len(milvus_rows)
+        if milvus_rows:
+            leftover = [int(row["pk"]) for row in milvus_rows]
+            client.delete(cfg.milvus_collection, ids=leftover)
+            residue["milvus"] = len(
+                list(
+                    client.query(
+                        collection_name=cfg.milvus_collection,
+                        filter=f"session_id == {session_id}",
+                        output_fields=["pk"],
+                        limit=16384,
+                        consistency_level="Strong",
+                    )
+                )
+            )
+        return residue
+    finally:
+        close = getattr(client, "close", None)
+        if callable(close):
+            close()
+
+
+async def _prepare_eval_state(cfg: Any) -> dict[str, Any]:
+    """清理历史 __eval__ 残留并断言正式库/集合为空；返回原 persona 快照。"""
+    from app.clients import make_milvus_client
+    from app.db import connection
+
+    client = make_milvus_client(cfg)
+    try:
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT id FROM sessions WHERE title LIKE %s ORDER BY id",
+                (f"{EVAL_TITLE_PREFIX}:%",),
+            )
+            leftover_sessions = [int(row[0]) for row in await cur.fetchall()]
+        for session_id in leftover_sessions:
+            residue = await cleanup_eval_session(cfg, session_id)
+            if any(residue.values()):
+                raise RuntimeError(
+                    f"清理历史 eval session {session_id} 失败：{residue}"
+                )
+        async with connection() as conn, conn.cursor() as cur:
+            counts = {}
+            for table in (
+                "sessions",
+                "turns",
+                "messages",
+                "chunks",
+                "facts",
+                "summaries",
+                "reflections",
+                "memory_jobs",
+            ):
+                await cur.execute(f"SELECT count(*) FROM {table}")
+                counts[table] = int((await cur.fetchone())[0])
+            if any(counts.values()):
+                raise RuntimeError(
+                    "eval 要求隔离的空库/空集合（仅保留 persona），当前非空："
+                    f"{counts}；请先清理或在临时库/临时 collection 上运行"
+                )
+            await cur.execute(
+                "SELECT name, personality, style, relationship, deep_thinking "
+                "FROM persona WHERE id = 1"
+            )
+            row = await cur.fetchone()
+            persona_snapshot = tuple(row) if row is not None else None
+        milvus_rows = list(
+            client.query(
+                collection_name=cfg.milvus_collection,
+                filter="pk >= 0",
+                output_fields=["pk"],
+                limit=1,
+                consistency_level="Strong",
+            )
+        )
+        if milvus_rows:
+            raise RuntimeError(
+                "eval 要求 Milvus collection 为空；当前存在实体，"
+                "请先清理或在临时 collection 上运行"
+            )
+        return {
+            "persona_snapshot": persona_snapshot,
+            "cleaned_leftover_sessions": leftover_sessions,
+        }
+    finally:
+        close = getattr(client, "close", None)
+        if callable(close):
+            close()
+
+
+def format_run_report(result: dict[str, Any]) -> str:
+    metrics = result["metrics"]
+    extraction = metrics["extraction"]
+    lines = [
+        f"=== T6.2 eval run（split={result['split']}, run_id={result['run_id']}）===",
+        (
+            f"抽取：micro precision={extraction['micro']['precision']:.3f} "
+            f"recall={extraction['micro']['recall']:.3f} "
+            f"（n_expected={extraction['micro']['n_expected']}, "
+            f"n_actual={extraction['micro']['n_actual']}, "
+            f"tp={extraction['tp']}, fp={extraction['fp']}, fn={extraction['fn']}）；"
+            f"macro precision={extraction['macro']['precision']:.3f} "
+            f"recall={extraction['macro']['recall']:.3f} "
+            f"（n_dialogues={extraction['macro']['n']}）"
+        ),
+        (
+            f"误记率：{metrics['false_memory']['rate']:.3f}"
+            f"（violations={metrics['false_memory']['violations']} / "
+            f"n={metrics['false_memory']['n']}）"
+        ),
+        (
+            f"检索 profile 档：hit@1={metrics['profile_path']['hit@1']:.3f} "
+            f"hit@k(5)={metrics['profile_path']['hit@k']:.3f} "
+            f"（n={metrics['profile_path']['n']}）；"
+            f"其中进入档案段比例={metrics['profile_presence_rate']:.3f}"
+        ),
+        (
+            f"检索 chunk 档：hit@1={metrics['chunk_path']['hit@1']:.3f} "
+            f"hit@k(5)={metrics['chunk_path']['hit@k']:.3f} "
+            f"（n={metrics['chunk_path']['n']}）"
+        ),
+        "no-profile-injection 两档：",
+    ]
+    requested_mode = result.get("requested_no_profile_injection")
+    if requested_mode:
+        key = requested_mode.replace("-", "_")
+        selected = metrics["modes"][key]
+        lines.insert(
+            1,
+            f"指定 --no-profile-injection 档：{requested_mode} "
+            f"retrieval_any hit@1={selected['retrieval_any']['hit@1']:.3f} "
+            f"hit@k(5)={selected['retrieval_any']['hit@k']:.3f} "
+            f"profile hit@1={selected['profile_path']['hit@1']:.3f} "
+            f"hit@k(5)={selected['profile_path']['hit@k']:.3f}",
+        )
+    for mode in ("full", "pinned_only"):
+        mode_metrics = metrics["modes"][mode]
+        lines.append(
+            f"  {mode}：retrieval_any hit@1={mode_metrics['retrieval_any']['hit@1']:.3f} "
+            f"hit@k(5)={mode_metrics['retrieval_any']['hit@k']:.3f} "
+            f"（n={mode_metrics['retrieval_any']['n']}）；"
+            f"profile hit@1={mode_metrics['profile_path']['hit@1']:.3f} "
+            f"hit@k(5)={mode_metrics['profile_path']['hit@k']:.3f} "
+            f"（n={mode_metrics['profile_path']['n']}）"
+        )
+        for label in ("验收1", "验收3"):
+            acceptance_items = mode_metrics["acceptance"].get(label, [])
+            parts = [
+                f"{item['query_id']}:{item['query']!r} rank={item['rank']}"
+                for item in acceptance_items
+            ]
+            passed = sum(1 for item in acceptance_items if item["hit@k"])
+            lines.append(
+                f"    {label}（{passed}/{len(acceptance_items)} hit@5）："
+                + "；".join(parts)
+            )
+    lines.append("7 条回归断言：")
+    for tag, payload in metrics["regressions"].items():
+        status = "PASS" if payload["passed"] else "FAIL"
+        detail = "；".join(
+            f"{item['id']}:{item['detail']}" for item in payload["details"]
+        )
+        lines.append(f"  [{status}] {tag}（n={payload['n']}）{detail}")
+    v40 = metrics["v40_dense_miss"]
+    lines.append(
+        f"V40 无 dense 命中进入 top-5 占比：{v40['rate']:.3f}"
+        f"（{v40['dense_miss']}/{v40['n']}）"
+    )
+    v42 = metrics["v42_time_parse"]
+    lines.append(
+        f"V42 时间表达式确定性解析命中率：{v42['rate']:.3f}"
+        f"（{v42['rule_hits']}/{v42['n']}；"
+        f"rule_tagged={v42['rule_tagged']}, llm_tagged={v42['llm_tagged']}）"
+    )
+    lines.append("死代码开/关差异比例（均需 > 0）：")
+    for name in DEAD_CODE_MECHANISMS:
+        payload = metrics["dead_code"]["mechanisms"][name]
+        mark = "OK" if payload["ratio"] > 0 else "FAIL"
+        lines.append(
+            f"  [{mark}] {name}：ratio={payload['ratio']:.3f}"
+            f"（{payload['changed']}/{payload['n']}, scope={payload['scope']}）"
+        )
+    cleanup = result["cleanup"]
+    total_residue = sum(
+        value for residue in cleanup.values() for value in residue.values()
+    )
+    lines.append(
+        "清理残留：sessions/turns/messages/chunks/facts/jobs/summaries/reflections/milvus "
+        f"全部为 0（判定={total_residue}）"
+    )
+    lines.append(f"原始分数与逐条判决：{result['raw_results_path']}")
+    lines.append(
+        f"passed={result['passed']}；persona_unchanged={result['persona_unchanged']}"
+    )
+    return "\n".join(lines)
+
+
+async def run_eval(
+    split: str = "dev", *, no_profile_injection: str | None = None
+) -> dict[str, Any]:
+    """真库/真 Milvus/真 LLM 评测驱动（T6.2，V70/V71）。"""
+    if split not in SPLITS:
+        raise ValueError(f"未知 split：{split}")
+    if no_profile_injection not in (None, "full", "pinned-only"):
+        raise ValueError(f"未知 --no-profile-injection：{no_profile_injection}")
+    from app import prompt
+    from app.clients import (
+        close_app_clients,
+        make_app_clients,
+        set_shared_clients,
+    )
+    from app.config import get_settings
+    from app.db import close_pool, connection
+    from app.memory import episodic, jobs, pipeline, profile
+
+    cfg = get_settings()
+    corpus = load_corpus()
+    fact_labels = load_fact_labels()
+    query_labels = load_query_labels()
+    eval_now = datetime.now().astimezone()
+    run_id = eval_now.strftime("%Y%m%d-%H%M%S")
+    selected_dialogues = [d for d in corpus if d.split == split]
+    {d.dialogue_id for d in selected_dialogues}
+    labels_by_dialogue: dict[str, list[FactLabel]] = defaultdict(list)
+    for label in fact_labels:
+        labels_by_dialogue[label.dialogue_id].append(label)
+    queries_by_dialogue: dict[str, list[QueryLabel]] = defaultdict(list)
+    for query in query_labels:
+        if query.split == split:
+            queries_by_dialogue[query.dialogue_id].append(query)
+
+    clients = make_app_clients(cfg)
+    set_shared_clients(clients)
+    embedding_cache: dict[str, list[float]] = {}
+    query_results: list[dict[str, Any]] = []
+    dialogue_states: dict[str, dict[str, Any]] = {}
+    cleanup_residues: dict[str, dict[str, int]] = {}
+    dead_code_enabled: dict[str, dict[str, Any]] = {
+        name: {} for name in DEAD_CODE_MECHANISMS
+    }
+    dead_code_disabled: dict[str, dict[str, Any]] = {
+        name: {} for name in DEAD_CODE_MECHANISMS
+    }
+    extraction_expected: dict[str, set[FactKey]] = {}
+    extraction_actual: dict[str, set[FactKey]] = {}
+    false_memory_violations = 0
+    false_memory_negative_cases = 0
+    job_failures: dict[str, list[dict[str, Any]]] = {}
+    _expected_active_all, _, _, final_active, _ = _simulate_facts(corpus, fact_labels)
+
+    prepared = await _prepare_eval_state(cfg)
+    persona_before = prepared["persona_snapshot"]
+    try:
+        with _cached_episodic_embeddings(embedding_cache):
+            for dialogue in selected_dialogues:
+                session_id = await _create_eval_session(
+                    f"{EVAL_TITLE_PREFIX}:{dialogue.dialogue_id}:{run_id}"
+                )
+                try:
+                    turn_ids_by_index: dict[int, int] = {}
+                    offsets = dialogue.turn_day_offsets
+                    for turn in dialogue.turns:
+                        offset = (
+                            offsets[turn.turn_index - 1] if offsets is not None else 0
+                        )
+                        created_at = datetime.combine(
+                            eval_now.date() + timedelta(days=offset), time(12, 0)
+                        ).astimezone()
+                        turn_id = await _insert_eval_turn(
+                            session_id,
+                            turn.turn_index,
+                            turn.user,
+                            turn.assistant,
+                            created_at,
+                        )
+                        turn_ids_by_index[turn.turn_index] = turn_id
+                        await jobs.enqueue_turn_jobs(turn_id)
+                        await jobs.enqueue_due_cross_turn_jobs(
+                            session_id, trigger_turn_id=turn_id
+                        )
+                        await pipeline.run_worker(drain=True)
+                        await _assert_jobs_drained(session_id)
+                    job_failures[dialogue.dialogue_id] = (
+                        await _assert_jobs_drained(session_id)
+                    )["failed"]
+                    turn_index_by_id = {
+                        turn_id: turn_index
+                        for turn_index, turn_id in turn_ids_by_index.items()
+                    }
+
+                    async with connection() as conn, conn.cursor() as cur:
+                        await cur.execute(
+                            "SELECT id, subject, predicate, object, status, "
+                            "evidence_turn_id FROM facts ORDER BY id"
+                        )
+                        fact_rows_all = await cur.fetchall()
+                        await cur.execute(
+                            "SELECT count(*), max(version), "
+                            "bool_or(stale) FILTER (WHERE version = "
+                            "(SELECT max(version) FROM summaries s2 "
+                            "WHERE s2.session_id = s.session_id)) "
+                            "FROM summaries s WHERE session_id = %s",
+                            (session_id,),
+                        )
+                        summary_agg = await cur.fetchone()
+                        await cur.execute(
+                            "SELECT count(*), max(version), "
+                            "bool_or(stale) FILTER (WHERE version = "
+                            "(SELECT max(version) FROM reflections r2 "
+                            "WHERE r2.session_id = r.session_id)) "
+                            "FROM reflections r WHERE session_id = %s",
+                            (session_id,),
+                        )
+                        reflection_agg = await cur.fetchone()
+                    active_facts = {
+                        (row[1], row[2], row[3])
+                        for row in fact_rows_all
+                        if row[4] == "active"
+                    }
+                    extraction_actual[dialogue.dialogue_id] = active_facts
+                    expected_final = {
+                        (item[2], item[3], item[4])
+                        for item in final_active.get(dialogue.dialogue_id, [])
+                    }
+                    extraction_expected[dialogue.dialogue_id] = expected_final
+                    forbidden_triples: set[FactKey] = set()
+                    for label in labels_by_dialogue.get(dialogue.dialogue_id, []):
+                        forbidden_triples.update(
+                            (f.subject, f.predicate, f.object)
+                            for f in label.forbidden_facts
+                        )
+                    false_memory_negative_cases += len(forbidden_triples)
+                    false_memory_negative_cases += sum(
+                        1
+                        for label in labels_by_dialogue.get(dialogue.dialogue_id, [])
+                        if not label.expected_facts
+                    )
+                    chitchat_turn_ids = {
+                        turn_ids_by_index[label.turn_index]
+                        for label in labels_by_dialogue.get(dialogue.dialogue_id, [])
+                        if not label.expected_facts
+                        and label.turn_index in turn_ids_by_index
+                    }
+                    false_memory_violations += sum(
+                        1 for row in fact_rows_all if int(row[5]) in chitchat_turn_ids
+                    )
+                    false_memory_violations += len(forbidden_triples & active_facts)
+                    dialogue_state = {
+                        "dialogue_id": dialogue.dialogue_id,
+                        "session_id": session_id,
+                        "active_facts": [
+                            list(triple) for triple in sorted(active_facts)
+                        ],
+                        "forbidden_facts": [
+                            list(triple) for triple in sorted(forbidden_triples)
+                        ],
+                        "summary_versions": int(summary_agg[1] or 0),
+                        "latest_summary_stale": bool(summary_agg[2] or False),
+                        "reflection_versions": int(reflection_agg[1] or 0),
+                        "latest_reflection_stale": bool(reflection_agg[2] or False),
+                        "job_failures": job_failures[dialogue.dialogue_id],
+                    }
+                    dialogue_states[dialogue.dialogue_id] = dialogue_state
+
+                    (
+                        old_summary,
+                        old_reflection,
+                        _,
+                    ) = await _load_stale_previous_versions(session_id)
+                    persona = await prompt.load_persona()
+                    persona_text = prompt.render_persona(persona)
+                    recent_turns = [
+                        f"user: {turn.user}\nassistant: {turn.assistant}"
+                        for turn in dialogue.turns[-cfg.rewrite_context_turns :]
+                    ]
+                    for query in queries_by_dialogue.get(dialogue.dialogue_id, []):
+                        rewritten: list[str] | None = None
+                        if "time_expr_llm" in query.tags:
+                            rewritten = await episodic.rewrite_queries(
+                                query.query, recent_turns
+                            )
+                            eval_queries = rewritten or [query.query]
+                        else:
+                            eval_queries = [query.query]
+                        time_range = parse_time_window(query.query, eval_now)
+                        recalls = await episodic.retrieve(
+                            eval_queries, time_range=time_range, cfg=cfg
+                        )
+                        ctx = await _load_prompt_context(session_id)
+                        pr_normal = await prompt.build_prompt(
+                            session_id,
+                            0,
+                            query.query,
+                            recalls=recalls,
+                            persona_text=persona_text,
+                            now=eval_now,
+                            cfg=cfg,
+                        )
+                        normal_system = pr_normal.messages[0]["content"]
+                        expected_rendered = (
+                            predicates.render_fact(
+                                query.expected_fact.subject,
+                                query.expected_fact.predicate,
+                                query.expected_fact.object,
+                            )
+                            if query.expected_fact is not None
+                            else None
+                        )
+                        profile_rank_normal = _profile_rank(
+                            pr_normal.sections, expected_rendered
+                        )
+                        mode_payloads: dict[str, dict[str, Any]] = {}
+                        for mode_name, facts_mode in (
+                            ("full", "none"),
+                            ("pinned_only", "pinned_only"),
+                        ):
+                            assembled_mode = _assemble_with_context(
+                                ctx,
+                                persona_text=persona_text,
+                                query_text=query.query,
+                                recalls=recalls,
+                                cfg=cfg,
+                                eval_now=eval_now,
+                                facts_mode=facts_mode,
+                            )
+                            mode_payloads[mode_name] = {
+                                "profile_rank": _profile_rank(
+                                    assembled_mode.sections, expected_rendered
+                                ),
+                                "chunk_rank": _chunk_rank_recalls(
+                                    recalls, query, turn_index_by_id
+                                ),
+                                "any_rank": _any_rank(recalls, query, turn_index_by_id),
+                            }
+                        query_result = {
+                            "query_id": query.query_id,
+                            "dialogue_id": query.dialogue_id,
+                            "split": query.split,
+                            "query": query.query,
+                            "target_kind": query.target_kind,
+                            "expected_turn_ids": list(query.expected_turn_ids),
+                            "expected_fact": (
+                                {
+                                    "subject": query.expected_fact.subject,
+                                    "predicate": query.expected_fact.predicate,
+                                    "object": query.expected_fact.object,
+                                }
+                                if query.expected_fact is not None
+                                else None
+                            ),
+                            "tags": list(query.tags),
+                            "rewritten_queries": rewritten,
+                            "queries": list(eval_queries),
+                            "time_range": (
+                                list(time_range) if time_range is not None else None
+                            ),
+                            "recalls": [
+                                _serialize_recall(recall, turn_index_by_id)
+                                for recall in recalls
+                            ],
+                            "chunk_rank": _chunk_rank_recalls(
+                                recalls, query, turn_index_by_id
+                            ),
+                            "any_rank": _any_rank(recalls, query, turn_index_by_id),
+                            "profile_rank": profile_rank_normal,
+                            "profile_present": profile_rank_normal is not None,
+                            "modes": {
+                                "normal": {
+                                    "profile_rank": profile_rank_normal,
+                                    "profile_present": profile_rank_normal is not None,
+                                    "chunk_rank": _chunk_rank_recalls(
+                                        recalls, query, turn_index_by_id
+                                    ),
+                                    "any_rank": _any_rank(
+                                        recalls, query, turn_index_by_id
+                                    ),
+                                },
+                                **mode_payloads,
+                            },
+                        }
+                        query_results.append(query_result)
+
+                        # ---- dead-code 开/关对比（单个 query，逐机制） ----
+                        qid = query.query_id
+                        pk_baseline = tuple(
+                            item["pk"]
+                            for item in (
+                                await episodic.debug_search(
+                                    eval_queries, time_range=time_range, cfg=cfg
+                                )
+                            )["items"]
+                            if item.get("selected")
+                        )
+                        floor_on = cfg.model_copy(
+                            update={
+                                "retrieve_cosine_floor": cfg.retrieve_cosine_floor
+                                if cfg.retrieve_cosine_floor is not None
+                                else TEMP_COSINE_FLOOR
+                            }
+                        )
+                        floor_off = cfg.model_copy(
+                            update={"retrieve_cosine_floor": None}
+                        )
+                        dead_code_enabled["cosine_floor"][
+                            qid
+                        ] = await _debug_selected_pks(
+                            eval_queries, time_range, floor_on
+                        )
+                        dead_code_disabled["cosine_floor"][
+                            qid
+                        ] = await _debug_selected_pks(
+                            eval_queries, time_range, floor_off
+                        )
+                        alpha_off = cfg.model_copy(update={"time_boost_alpha": 0.0})
+                        dead_code_enabled["time_boost_alpha"][qid] = pk_baseline
+                        dead_code_disabled["time_boost_alpha"][
+                            qid
+                        ] = await _debug_selected_pks(
+                            eval_queries, time_range, alpha_off
+                        )
+                        with _patched_attr(episodic, "PATHS", ("dense", "sparse")):
+                            dead_code_disabled["sparse_raw_path"][
+                                qid
+                            ] = await _debug_selected_pks(eval_queries, time_range, cfg)
+                        dead_code_enabled["sparse_raw_path"][qid] = pk_baseline
+                        quota_off = cfg.model_copy(
+                            update={"retrieve_fact_candidates": cfg.retrieve_candidates}
+                        )
+                        dead_code_enabled["fact_quota"][qid] = pk_baseline
+                        dead_code_disabled["fact_quota"][
+                            qid
+                        ] = await _debug_selected_pks(
+                            eval_queries, time_range, quota_off
+                        )
+                        original_search = episodic._search_path
+
+                        def _no_fact_search(
+                            client,
+                            search_cfg,
+                            path,
+                            data,
+                            kind,
+                            limit,
+                            _original=original_search,
+                        ):
+                            if kind == "fact":
+                                return []
+                            return _original(
+                                client, search_cfg, path, data, kind, limit
+                            )
+
+                        with _patched_attr(episodic, "_search_path", _no_fact_search):
+                            dead_code_disabled["fact_index_stage"][
+                                qid
+                            ] = await _debug_selected_pks(eval_queries, time_range, cfg)
+                        dead_code_enabled["fact_index_stage"][qid] = pk_baseline
+
+                        dead_code_enabled["stale_annotation"][qid] = normal_system
+                        stripped_recalls = [
+                            replace(recall, annotation=None)
+                            if recall.annotation
+                            else recall
+                            for recall in recalls
+                        ]
+                        assembled_no_annotation = _assemble_with_context(
+                            ctx,
+                            persona_text=persona_text,
+                            query_text=query.query,
+                            recalls=stripped_recalls,
+                            cfg=cfg,
+                            eval_now=eval_now,
+                        )
+                        dead_code_disabled["stale_annotation"][qid] = (
+                            assembled_no_annotation.messages[0]["content"]
+                        )
+
+                        dead_code_enabled["summary_reextract"][qid] = normal_system
+                        assembled_stale_summary = _assemble_with_context(
+                            ctx,
+                            persona_text=persona_text,
+                            query_text=query.query,
+                            recalls=recalls,
+                            cfg=cfg,
+                            eval_now=eval_now,
+                            summary=(
+                                old_summary if old_summary is not None else ctx.summary
+                            ),
+                            reflection=(
+                                old_reflection
+                                if old_reflection is not None
+                                else ctx.reflection
+                            ),
+                        )
+                        dead_code_disabled["summary_reextract"][qid] = (
+                            assembled_stale_summary.messages[0]["content"]
+                        )
+                finally:
+                    residue = await cleanup_eval_session(cfg, session_id)
+                    cleanup_residues[dialogue.dialogue_id] = residue
+                    if any(residue.values()):
+                        raise RuntimeError(
+                            f"eval session {session_id} 清理不完整：{residue}"
+                        )
+
+            vocab_enabled, vocab_disabled = _vocab_probe(profile)
+            for key, output in vocab_enabled.items():
+                dead_code_enabled["vocab_interception"][f"probe:{key}"] = output
+            for key, output in vocab_disabled.items():
+                dead_code_disabled["vocab_interception"][f"probe:{key}"] = output
+
+        # ---------- 聚合指标 ----------
+        extraction_metrics = compute_extraction_metrics(
+            extraction_expected, extraction_actual
+        )
+        fact_query_results = [
+            item for item in query_results if item["target_kind"] == "fact"
+        ]
+        chunk_query_results = [
+            item for item in query_results if item["target_kind"] == "chunk"
+        ]
+        profile_path = compute_retrieval_metrics(
+            [item["modes"]["normal"]["profile_rank"] for item in fact_query_results]
+        )
+        chunk_path = compute_retrieval_metrics(
+            [item["modes"]["normal"]["chunk_rank"] for item in chunk_query_results]
+        )
+        profile_presence_rate = _rate(
+            sum(
+                1
+                for item in fact_query_results
+                if item["modes"]["normal"]["profile_present"]
+            ),
+            len(fact_query_results),
+        )
+        modes_report: dict[str, Any] = {}
+        for mode_name in ("full", "pinned_only"):
+            acceptance: dict[str, list[dict[str, Any]]] = {}
+            for label, ids in (
+                ("验收1", ACCEPTANCE_1_QUERY_IDS),
+                ("验收3", ACCEPTANCE_3_QUERY_IDS),
+            ):
+                entries = []
+                for item in query_results:
+                    if item["query_id"] not in ids:
+                        continue
+                    rank = item["modes"][mode_name]["any_rank"]
+                    entries.append(
+                        {
+                            "query_id": item["query_id"],
+                            "query": item["query"],
+                            "rank": rank,
+                            "hit@1": rank == 1,
+                            "hit@k": rank is not None and rank <= 5,
+                        }
+                    )
+                acceptance[label] = entries
+            modes_report[mode_name] = {
+                "retrieval_any": compute_retrieval_metrics(
+                    [item["modes"][mode_name]["any_rank"] for item in query_results]
+                ),
+                "chunk_path": compute_retrieval_metrics(
+                    [
+                        item["modes"][mode_name]["chunk_rank"]
+                        for item in chunk_query_results
+                    ]
+                ),
+                "profile_path": compute_retrieval_metrics(
+                    [
+                        item["modes"][mode_name]["profile_rank"]
+                        for item in fact_query_results
+                    ]
+                ),
+                "acceptance": acceptance,
+            }
+
+        selected_recalls = [
+            recall for item in query_results for recall in item["recalls"]
+        ]
+        dense_miss = sum(
+            1 for recall in selected_recalls if recall.get("dense_cosine") is None
+        )
+        v40 = compute_false_memory_rate(dense_miss, len(selected_recalls))
+        v42 = compute_v42_parse_hit_rate(query_labels, eval_now, split=split)
+        regressions = evaluate_regression_assertions(query_results, dialogue_states)
+        mechanism_reports = {
+            name: dead_code_report(
+                name,
+                dead_code_enabled[name],
+                dead_code_disabled[name],
+                scope="probe_candidates"
+                if name == "vocab_interception"
+                else f"{split}_queries",
+            )
+            for name in DEAD_CODE_MECHANISMS
+        }
+        dead_code = {
+            "mechanisms": mechanism_reports,
+            "passed": all(
+                payload["ratio"] > 0 for payload in mechanism_reports.values()
+            ),
+        }
+        # persona / 非 eval 数据未被触碰断言
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT name, personality, style, relationship, deep_thinking "
+                "FROM persona WHERE id = 1"
+            )
+            row = await cur.fetchone()
+            persona_after = tuple(row) if row is not None else None
+        persona_unchanged = persona_after == persona_before
+        residual_clean = all(
+            not any(residue.values()) for residue in cleanup_residues.values()
+        )
+        passed = True
+        if split == "dev":
+            passed = (
+                all(payload["passed"] for payload in regressions.values())
+                and dead_code["passed"]
+                and residual_clean
+                and persona_unchanged
+            )
+        result: dict[str, Any] = {
+            "run_id": run_id,
+            "split": split,
+            "requested_no_profile_injection": no_profile_injection,
+            "evaluated_at": eval_now.isoformat(),
+            "config": {
+                "retrieve_cosine_floor": cfg.retrieve_cosine_floor,
+                "temp_cosine_floor": TEMP_COSINE_FLOOR,
+                "time_boost_alpha": cfg.time_boost_alpha,
+                "retrieve_top_k": cfg.retrieve_top_k,
+                "retrieve_candidates": cfg.retrieve_candidates,
+                "retrieve_fact_candidates": cfg.retrieve_fact_candidates,
+                "w_vec": cfg.w_vec,
+                "w_bm25": cfg.w_bm25,
+                "w_bm25_raw": cfg.w_bm25_raw,
+                "rrf_k": cfg.rrf_k,
+            },
+            "metrics": {
+                "extraction": extraction_metrics,
+                "false_memory": compute_false_memory_rate(
+                    false_memory_violations, false_memory_negative_cases
+                ),
+                "profile_path": profile_path,
+                "profile_presence_rate": profile_presence_rate,
+                "chunk_path": chunk_path,
+                "modes": modes_report,
+                "regressions": regressions,
+                "v40_dense_miss": {
+                    **v40,
+                    "dense_miss": dense_miss,
+                    "n": len(selected_recalls),
+                },
+                "v42_time_parse": v42,
+                "dead_code": dead_code,
+            },
+            "dialogues": list(dialogue_states.values()),
+            "queries": query_results,
+            "cleanup": cleanup_residues,
+            "persona_unchanged": persona_unchanged,
+            "passed": passed,
+        }
+        EVAL_RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+        raw_path = EVAL_RESULTS_DIR / f"{run_id}-{split}.json"
+        raw_path.write_text(
+            json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        result["raw_results_path"] = str(raw_path.relative_to(REPO_ROOT)).replace(
+            "\\", "/"
+        )
+        # raw json 也带上相对路径便于复现（重写一次）
+        raw_path.write_text(
+            json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        return result
+    finally:
+        set_shared_clients(None)
+        await close_app_clients(clients)
+        await close_pool()
+
+
 def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
-    parser = argparse.ArgumentParser(description="eval 语料与标注校验（T6.1）")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8")
+    parser = argparse.ArgumentParser(
+        description="eval 语料校验与记忆质量评测（T6.1/T6.2）"
+    )
     parser.add_argument(
         "--validate",
         action="store_true",
         help="加载 eval/corpus 与 eval/labels 并校验 schema、覆盖与统计",
     )
+    parser.add_argument(
+        "--run",
+        action="store_true",
+        help="真库/真 Milvus/真 LLM 跑评测并输出指标、回归断言与死代码对比",
+    )
+    parser.add_argument(
+        "--split",
+        choices=sorted(SPLITS),
+        default="dev",
+        help="评测切分（默认 dev；held-out 只报数不调参）",
+    )
+    parser.add_argument(
+        "--no-profile-injection",
+        choices=("full", "pinned-only"),
+        default=None,
+        help="指定时强调展示该 no-profile-injection 档结果（默认三档都计算并打印）",
+    )
     args = parser.parse_args(argv)
-    if not args.validate:
+    if not args.validate and not args.run:
         parser.print_help()
         return 2
-    try:
-        corpus = load_corpus()
-        fact_labels = load_fact_labels()
-        query_labels = load_query_labels()
-    except DatasetError as exc:
-        print(f"加载失败：{exc}")
-        return 1
-    errors = validate_dataset(corpus, fact_labels, query_labels)
-    stats = dataset_stats(corpus, fact_labels, query_labels)
-    print(format_report(stats, errors))
-    return 1 if errors else 0
+    exit_code = 0
+    if args.validate:
+        try:
+            corpus = load_corpus()
+            fact_labels = load_fact_labels()
+            query_labels = load_query_labels()
+        except DatasetError as exc:
+            print(f"加载失败：{exc}")
+            exit_code = 1
+        else:
+            errors = validate_dataset(corpus, fact_labels, query_labels)
+            stats = dataset_stats(corpus, fact_labels, query_labels)
+            print(format_report(stats, errors))
+            if errors:
+                exit_code = 1
+    if args.run and exit_code == 0:
+        import asyncio
+
+        from app.event_loop import use_selector_event_loop
+
+        use_selector_event_loop()
+        try:
+            result = asyncio.run(
+                run_eval(
+                    args.split,
+                    no_profile_injection=args.no_profile_injection,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 - CLI 友好退出
+            print(f"评测失败：{type(exc).__name__}: {exc}")
+            return 1
+        print(format_run_report(result))
+        if not result["passed"]:
+            exit_code = 1
+    return exit_code
 
 
 if __name__ == "__main__":

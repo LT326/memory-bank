@@ -258,3 +258,73 @@ DETAIL:  Only roles with the SUPERUSER attribute may change the SUPERUSER attrib
 - 部分索引语义成立：唯一性只在 `status='active'` 内生效，`retracted` / `superseded` 行不占用唯一槽位。
 - 重复确认走 upsert 而不是报错：同一 `id`、`confirm_count` 递增、`last_confirmed_at` 刷新、不新增行。
 - 附带：`alembic downgrade -1`（0003 → 0002）再 `upgrade head` 往返退出码均为 0，共享序列 `mb_entity_id` 不受影响。
+
+## §T6.2 评测运行、V42/V43 实测与死代码检测（T6.2）
+
+- 时间：2026-12-16；命令（工作目录 `backend`）：`uv run python ../eval/metrics.py --run --split dev`
+- 运行 ID：`20261216-154623`；原始分数与逐条判决：`data/eval/20261216-154623-dev.json`（`data/` 已忽略）
+- 隔离：每段对话独立建 `__eval__:<dialogue_id>:<run_id>` session，跑完单段即清理 PG（session 级联 + facts）与 Milvus 实体；运行要求库/集合为空（仅 persona），前后 persona 断言未变
+- 结果：**验收未全过（passed=False）**——7 条回归断言中 `soft_delete_chunk_annotation` FAIL，其余 6 条 PASS；按卡片失败处理停在 §C V78 等待裁决
+
+### 指标汇总（真实 LLM/PG/Milvus，带样本量）
+
+| 指标 | 数值 | 样本量 / 说明 |
+|---|---|---|
+| 抽取 micro precision / recall | 0.954 / 1.000 | n_expected=103, n_actual=108, tp=103, fp=5, fn=0 |
+| 抽取 macro precision / recall | 0.908 / 1.000 | n_dialogues=12（空-空对话按完美弃权计） |
+| 误记率 | 0.048 | violations=4 / n=83（75 空预期轮 + 8 被否定/替代旧事实） |
+| 检索 profile 档 hit@1 / hit@k(5) | 0.346 / 0.731 | n=26；目标 fact 进入档案段比例=0.962（25/26） |
+| 检索 chunk 档 hit@1 / hit@k(5) | 0.765 / 0.941 | n=17 |
+| no-profile full retrieval_any hit@1 / hit@k(5) | 0.884 / 0.977 | n=43；验收 1（3/3 hit@5，均 rank=1）；验收 3（3/3 hit@5，均 rank=1） |
+| no-profile pinned-only retrieval_any hit@1 / hit@k(5) | 0.884 / 0.977 | n=43；profile hit@1 / hit@k(5)=0.077 / 0.154（n=26）；验收 1/3 同为 3/3 hit@5 |
+| V40 无 dense 命中进入 top-5 占比 | 0.000 | 0 / 215 top-k 召回候选 |
+
+抽取 5 条 fp 明细：D02 `likes 苹果`（否定未撤回，旧事实残留）、D02 `dislikes 苹果`（否定句被误新增）、D02 `dislikes 苹果相关甜点`、D10 `dislikes 熬夜`（否定未撤回）、D11 `user.mother likes 桂花糕`（D11#8 标注为空预期轮，存在标注歧义 → §C V79）。
+误记 4 条明细：2 条 forbidden 旧事实仍 active（D02 likes 苹果、D10 dislikes 熬夜）+ 2 条空预期轮被抽取（D02#6 dislikes 苹果相关甜点、D11#8 likes 桂花糕）。
+
+### 回归断言（7 条）
+
+| tag | 结果 | 证据 |
+|---|---|---|
+| `soft_delete_chunk_annotation` | **FAIL** | 6 条中 4 条 PASS；`d02_apple_chunk` target_annotation=None（且 chunk_rank=None）；`d10_negation_chunk` chunk_rank=1 但 target_annotation=None |
+| `stale_summary_reflection` | PASS | D03 summary_versions=2、reflection_versions=2、latest_stale=False、forbidden 草莓不在 active |
+| `time_chat_regression` | PASS | `d05_movie` time_range 非空且 top1=chunk 第 10 轮 |
+| `dual_channel_midrank` | PASS | `d06_map` chunk_rank=1，dense 与 bm25 同时命中 |
+| `fact_81` | PASS | 阿甲 likes 下棋不在 profile 注入（in_profile=False），fact_rank=1 经 fact 索引召回 |
+| `scenario_chunk_quota` | PASS | `d07_hotpot` top-5 含 4 个 chunk，目标第 10 轮 chunk rank=1 |
+| `identifier_sparse_raw` | PASS（含 V43） | `d08_id_dash`/`d08_id_plain`/`d08_id_content` 最终 top-k hit@1（chunk_rank=1，dense_hit=True）；`d08_balatro` rank=1（要求 hit@5） |
+
+### V42 / V43 实测
+
+- **V42**：dev 时间表达式查询 5 条，确定性规则命中 4 条（`d01_time_sister` 前天、`d05_movie` 昨天、`d07_hotpot_time` 上周、`d11_time_mother` 上周），`d09_time_complex`（大概三周前）解析为 None 走改写/复杂路径；命中率 **4/5 = 0.800**（rule_tagged=4, llm_tagged=1）。
+- **V43**：订单号两种写法最终 top-k 均 **hit@1**（`SKU-20261208-A7`、`SKU20261208A7`，且 `d08_id_content` 也 hit@1）；目标候选 dense 路均命中（dense_hit=True）。冷门英文名 `Balatro` 也 rank=1。V43 断言通过，无需改冻结权重/RRF。
+
+### 死代码开/关差异比例（8 机制，均需 > 0）
+
+| 机制 | ratio | changed / n | 范围 |
+|---|---|---|---|
+| `cosine_floor`（临时阈值 0.99 vs None，正式值留 T6.3） | 1.000 | 43 / 43 | dev_queries |
+| `time_boost_alpha`（cfg 0.4 vs 0） | 0.047 | 2 / 43 | dev_queries |
+| `vocab_interception`（表外 predicate/subject 拦截开/关） | 0.500 | 2 / 4 | probe_candidates |
+| `stale_annotation`（召回标注开/关） | 0.140 | 6 / 43 | dev_queries |
+| `summary_reextract`（陈旧摘要强制全文重算开/关） | 0.047 | 2 / 43 | dev_queries |
+| `sparse_raw_path`（第三路开/关） | 0.023 | 1 / 43 | dev_queries |
+| `fact_quota`（fact 候选 3 vs 10） | 0.116 | 5 / 43 | dev_queries |
+| `fact_index_stage`（fact 索引开/关） | 0.860 | 37 / 43 | dev_queries |
+
+机制开关均在 eval 侧 monkeypatch/参数注入实现，不改生产接口；`vocab_interception` 用 4 条探针候选（2 合法 + 2 表外）测得变化 2/4。`sparse_raw_path` 仅 1 条查询改变，但满足「改变最终输出的比例 > 0」。
+
+### 清理与隔离
+
+- 12 段对话逐段清理，残留均为 `sessions=0 / turns=0 / messages=0 / chunks=0 / facts=0 / jobs=0 / summaries=0 / reflections=0 / milvus=0`；`persona_unchanged=True`。
+
+### 失败根因（`soft_delete_chunk_annotation`）
+
+单段复现（D02、D10，临时追踪抽取/分类/裁决）：
+1. **D02 T5** 用户「我再也不吃苹果了，苹果让我胃疼」→ 抽取候选 `(user, dislikes, 苹果, quote="我再也不吃苹果了")`；`classify_expression` 判 `complex`（`_NEGATION_PATTERNS` 只覆盖 `我现在/目前/已经?不(再)?{喜欢/吃/...}…了`，**不匹配「再也不」词序**）；批量 LLM 裁决选择 `ADD dislikes 苹果`，未对原 `likes 苹果` 执行 DELETE。结果：旧 `likes 苹果` 仍 active，又新增 `dislikes 苹果`；查询 `d02_apple_chunk`（苹果）top-5 被 3 条 fact 占满、第 1 轮 chunk 未进 top5（chunk_rank=None），无标注。
+2. **D10 T7** 用户「我现在不讨厌熬夜了，作息调整过来了」→ 抽取返回 `[]`（无候选进入消解，`dislikes 熬夜` 无从撤回）；查询 `d10_negation_chunk` 第 3 轮 chunk rank=1 但无 retracted fact 证据轮 → annotation=None。
+
+### 结论
+
+- 评测驱动、指标、隔离清理、8 个死代码机制、V42/V43 实测均正常并留有原始 JSON；**卡片验收不通过**（7 条回归要求全 PASS，当前 1 条 FAIL）。
+- 按卡片纪律不修改冻结设计/权重/打分公式，也暂不改生产抽取与裁决逻辑；已登记 §C **V78**（否定软删除回归失败及候选处置方案）与 **V79**（D02#6 / D11#8 标注歧义），停下等待裁决。
