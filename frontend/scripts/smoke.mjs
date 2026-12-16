@@ -1035,9 +1035,11 @@ async function probeSearch({ browser }) {
       /turn #\d+/.test(cards[0].meta) && /session #\d+/.test(cards[0].meta),
       `候选卡片可见 turn/session 信息：${cards[0].meta}`,
     );
+    const probeCards = cards.filter((card) => card.meta.includes(`session #${sessionId}`));
     check(
-      cards.some((card) => card.text.includes("Balatro") || card.text.includes("爬山")),
-      "至少一条候选原文含 Balatro 或 爬山",
+      probeCards.length >= 1 &&
+        probeCards.some((card) => card.text.includes("Balatro") || card.text.includes("爬山")),
+      "至少一条本探针会话的候选原文含 Balatro 或 爬山",
     );
 
     await page.fill('[data-testid="search-input"]', "昨天 Balatro");
@@ -1073,9 +1075,11 @@ async function probeSearch({ browser }) {
         check(false, `清理检索探针数据失败：${error instanceof Error ? error.message : String(error)}`);
       }
     }
-    check(consoleErrors.length === 0, `console error 数为 0（实际：${consoleErrors.length}）`);
-    if (consoleErrors.length > 0) {
-      console.log(consoleErrors.join("\n"));
+    if (page !== null) {
+      check(consoleErrors.length === 0, `console error 数为 0（实际：${consoleErrors.length}）`);
+      if (consoleErrors.length > 0) {
+        console.log(consoleErrors.join("\n"));
+      }
     }
   }
   return checker;

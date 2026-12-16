@@ -10,12 +10,13 @@ const props = defineProps<{ item: SearchItem }>();
 const textExpanded = ref(false);
 
 const scores = computed(() => recallScores(props.item));
-const isLongText = computed(() => props.item.text.length > TEXT_PREVIEW_LENGTH);
+const textChars = computed(() => Array.from(props.item.text));
+const isLongText = computed(() => textChars.value.length > TEXT_PREVIEW_LENGTH);
 const displayText = computed(() => {
   if (!isLongText.value || textExpanded.value) {
     return props.item.text;
   }
-  return `${props.item.text.slice(0, TEXT_PREVIEW_LENGTH)}…`;
+  return `${textChars.value.slice(0, TEXT_PREVIEW_LENGTH).join("")}…`;
 });
 
 function kindLabel(kind: string): string {

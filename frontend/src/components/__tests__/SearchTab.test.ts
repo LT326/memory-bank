@@ -138,6 +138,7 @@ describe("SearchTab", () => {
     expect(cards[0].text()).not.toContain("未过门槛");
     expect(cards[1].text()).toContain("未过门槛");
     expect(cards[1].text()).not.toContain("top-k 入选");
+    expect(cards[1].text()).not.toContain("时间窗内");
 
     expect(cards[0].get('[data-score="dense"]').text()).toBe("0.8123");
     expect(cards[0].get('[data-score="bm25"]').text()).toBe("3.1416");
