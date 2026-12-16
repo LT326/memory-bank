@@ -2,7 +2,7 @@ import { flushPromises, mount, type VueWrapper } from "@vue/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ReflectionResponse, ReflectionVersion } from "../../api/types";
-import { resetMemoryStore } from "../../state/memoryStore";
+import { resetMemoryStore, refreshReflection } from "../../state/memoryStore";
 import { resetSessionStore, sessionState } from "../../state/sessionStore";
 import { formatLocalDateTime } from "../../utils/format";
 import ReflectionTab from "../tabs/ReflectionTab.vue";
@@ -139,6 +139,33 @@ describe("ReflectionTab", () => {
     await historyItems[0].get('[data-testid="reflection-history-toggle"]').trigger("click");
     expect(historyItems[0].find('[data-testid="reflection-history-body"]').exists()).toBe(false);
     expect(historyItems[1].find('[data-testid="reflection-history-body"]').exists()).toBe(true);
+  });
+
+  it("其他会话的刷新错误不会串到当前会话面板", async () => {
+    sessionState.currentSessionId = 3;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string) => {
+        if (url.includes("session_id=8")) {
+          return Promise.resolve(mockResponse({ detail: "session not found" }, 404, "Not Found"));
+        }
+        return Promise.resolve(mockResponse(makeReflectionResponse()));
+      }),
+    );
+
+    wrapper = mount(ReflectionTab);
+    await flushPromises();
+    expect(wrapper.get('[data-testid="reflection-latest-version"]').text()).toBe("v3");
+
+    await refreshReflection(8);
+    await flushPromises();
+    expect(wrapper.find('[data-testid="reflection-error"]').exists()).toBe(false);
+    expect(wrapper.text()).not.toContain("会话不存在");
+
+    sessionState.currentSessionId = 8;
+    await wrapper.vm.$nextTick();
+    await flushPromises();
+    expect(wrapper.get('[data-testid="reflection-error"]').text()).toContain("会话不存在");
   });
 
   it("无版本时显示空态", async () => {

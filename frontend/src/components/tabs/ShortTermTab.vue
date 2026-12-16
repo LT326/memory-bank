@@ -17,6 +17,13 @@ const loading = computed(
   () =>
     memoryState.shortTermLoading && memoryState.shortTermSessionId === currentSessionId.value,
 );
+const error = computed(() => {
+  const id = currentSessionId.value;
+  if (id === null || memoryState.shortTermSessionId !== id) {
+    return null;
+  }
+  return memoryState.shortTermError;
+});
 
 function load(): void {
   const id = currentSessionId.value;
@@ -68,8 +75,8 @@ function roleLabel(role: string): string {
     </div>
 
     <template v-else>
-      <div v-if="memoryState.shortTermError" class="inline-error" data-testid="short-term-error">
-        <span>{{ memoryState.shortTermError }}</span>
+      <div v-if="error" class="inline-error" data-testid="short-term-error">
+        <span>{{ error }}</span>
         <button type="button" class="link-button" data-testid="short-term-retry" @click="load">
           重试
         </button>

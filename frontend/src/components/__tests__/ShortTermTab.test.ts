@@ -2,7 +2,7 @@ import { flushPromises, mount, type VueWrapper } from "@vue/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ShortTermResponse, SummaryItem, WindowMessage } from "../../api/types";
-import { resetMemoryStore } from "../../state/memoryStore";
+import { resetMemoryStore, refreshShortTerm } from "../../state/memoryStore";
 import { resetSessionStore, sessionState } from "../../state/sessionStore";
 import { formatLocalDateTime } from "../../utils/format";
 import ShortTermTab from "../tabs/ShortTermTab.vue";
@@ -186,6 +186,33 @@ describe("ShortTermTab", () => {
     expect(wrapper.find('[data-testid="short-term-error"]').exists()).toBe(false);
     expect(wrapper.get('[data-testid="short-term-version"]').text()).toBe("当前摘要版本 v2");
     expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("其他会话的刷新错误不会串到当前会话面板", async () => {
+    sessionState.currentSessionId = 7;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string) => {
+        if (url.includes("session_id=8")) {
+          return Promise.resolve(mockResponse({ detail: "session not found" }, 404, "Not Found"));
+        }
+        return Promise.resolve(mockResponse(makeShortTermResponse()));
+      }),
+    );
+
+    wrapper = mount(ShortTermTab);
+    await flushPromises();
+    expect(wrapper.get('[data-testid="short-term-version"]').text()).toBe("当前摘要版本 v2");
+
+    await refreshShortTerm(8);
+    await flushPromises();
+    expect(wrapper.find('[data-testid="short-term-error"]').exists()).toBe(false);
+    expect(wrapper.text()).not.toContain("会话不存在");
+
+    sessionState.currentSessionId = 8;
+    await wrapper.vm.$nextTick();
+    await flushPromises();
+    expect(wrapper.get('[data-testid="short-term-error"]').text()).toContain("会话不存在");
   });
 
   it("加载中显示指示，切换会话重新请求，刷新按钮复用当前会话", async () => {

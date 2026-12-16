@@ -17,6 +17,13 @@ const loading = computed(
   () =>
     memoryState.reflectionLoading && memoryState.reflectionSessionId === currentSessionId.value,
 );
+const error = computed(() => {
+  const id = currentSessionId.value;
+  if (id === null || memoryState.reflectionSessionId !== id) {
+    return null;
+  }
+  return memoryState.reflectionError;
+});
 const latest = computed(() => data.value?.latest ?? null);
 const historyVersions = computed(() => {
   const versions = data.value?.versions ?? [];
@@ -81,8 +88,8 @@ function isExpanded(id: number): boolean {
     </div>
 
     <template v-else>
-      <div v-if="memoryState.reflectionError" class="inline-error" data-testid="reflection-error">
-        <span>{{ memoryState.reflectionError }}</span>
+      <div v-if="error" class="inline-error" data-testid="reflection-error">
+        <span>{{ error }}</span>
         <button type="button" class="link-button" data-testid="reflection-retry" @click="load">
           重试
         </button>
