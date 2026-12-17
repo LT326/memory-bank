@@ -560,3 +560,19 @@ passed=True
   - `gh repo create LT326/memory-bank --public --description "Memory Bank：三层记忆 + 混合检索的长期陪伴型 AI（FastAPI / Vue3 / PostgreSQL / Milvus）"` → `https://github.com/LT326/memory-bank`
   - `git remote add origin https://github.com/LT326/memory-bank.git`；`git push -u origin main`（HTTPS + gh 凭据，未打印 token）
   - 校验：`gh repo view LT326/memory-bank --json nameWithOwner,visibility,defaultBranchRef,url` → `{"defaultBranchRef":{"name":"main"},"nameWithOwner":"LT326/memory-bank","url":"https://github.com/LT326/memory-bank","visibility":"PUBLIC"}`；推送 HEAD `b2d2f3dab38dc1040baf98e28a8db86ad57d5842` 与 `git ls-remote origin refs/heads/main` 一致（提交数 104）
+
+## §T7.2 backend CI job（T7.2）
+
+- 时间：2026-12-17；产出：`.github/workflows/ci.yml`（backend job）
+- 提交：`ec26fda` 初版 workflow；`45fa7ba` 所有 `uv run` 加 `--frozen`；`46ec4f6` 修复测试的 `.env` 依赖；文档证据见本提交
+- 版本 pin（V13 / V81）：`actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1`（v7.0.1）、`astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951`（v10.4.2）；setup-uv `version: "0.12.13"`、`python-version: "3.12"`（runner 实际 `Using CPython 3.12.14`）；mypy 临时安装 `mypy==1.18.2`（不进 `uv.lock`）；触发 `push`(main)+`pull_request`，`permissions: contents: read`，`concurrency: ci-${{ github.workflow }}-${{ github.ref }}` `cancel-in-progress: true`，`ubuntu-latest`，`timeout-minutes: 10`
+- 本地预检（无 `.env` / 真实工作树）：
+  - `uv run --frozen ruff check .` → `All checks passed!`
+  - `uv run --frozen ruff format --check .` → `61 files already formatted`
+  - 临时移开仓库根 `.env`（跑完已还原）后 `uv run --frozen pytest -q` → `262 passed, 3 deselected in 3.26s`
+  - `uv run --with mypy==1.18.2 mypy app` → `Found 64 errors in 10 files (checked 19 source files)`、退出码 1（类型错误，advisory）；`mypy app scripts` 因 `backup` 模块重名退出 2（因此只纳入 `app`）
+- CI 运行记录：
+  - 首跑 `50039804578`（main@`45fa7ba`）→ **failure**：`Pytest` 步 `test_embed_texts_batches_and_preserves_order`（`tests/test_embedding.py:54`）触发 `Settings` 42 个字段缺失的 `ValidationError`——该测试未 mock `get_settings()`，本机因存在 `.env` 被掩盖；结果 `1 failed, 260 passed, 1 skipped, 3 deselected in 2.96s`。修复（`46ec4f6`）：仅在 `_patch_client` 中 monkeypatch `embedding.get_settings` 返回 `SimpleNamespace(embedding_batch_size=10, embedding_model="test-embedding", embedding_dim=4)`，不改生产代码；随后本机无 `.env` 复跑 `262 passed, 3 deselected`
+  - 绿跑 `50040212576`（main@`46ec4f6`）→ **success**，backend 31s 全绿（https://github.com/LT326/memory-bank/actions/runs/50040212576）：`Ruff check` `All checks passed!`、`Ruff format check` `61 files already formatted`、`mypy 1.18.2 (compiled: yes)`、`Found 64 errors in 10 files (checked 19 source files)`、`mypy advisory exit=1 (0=clean, 1=type errors, non-blocking)`、`261 passed, 1 skipped, 3 deselected in 3.14s`（1 skipped 为 runner UTC 时区下 `test_tz_aware_now_is_converted_to_local`）
+  - 变红演练 `50040450193`（draft PR #1，分支 `ci-red-probe`@`a2c4da1`，在 `backend/app/__init__.py` 加未使用 `import os`；本地 `ruff check` 报 `F401` 退出 1）→ **failure**：backend job conclusion=failure，唯一失败步骤 `Ruff check`（`Process completed with exit code 1`）。演练后已关闭 PR #1 并删除 `ci-red-probe` 远端/本地分支，GitHub 分支仅剩 `main`；main 最新绿跑保持 `50040212576`
+- 结论：T7.2 验收命令与期望输出全部满足；V13 关闭、V81 已裁决并落盘。
