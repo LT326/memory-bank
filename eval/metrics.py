@@ -1118,17 +1118,10 @@ def cosine_floor_candidates(
 
 
 def choose_cosine_floor(
-    relevant_scores: Sequence[float],
-    irrelevant_scores: Sequence[float],
-    *,
-    max_threshold: float | None = None,
+    relevant_scores: Sequence[float], irrelevant_scores: Sequence[float]
 ) -> float:
     """V72：以 dev 两类 dense 余弦分布选门槛（最大化 balanced accuracy，并列取更高阈值）。"""
     candidates = cosine_floor_candidates(relevant_scores, irrelevant_scores)
-    if max_threshold is not None:
-        candidates = [item for item in candidates if item[0] <= max_threshold + 1e-9]
-        if not candidates:
-            raise ValueError("max_threshold 过滤后无可用 COSINE_FLOOR 候选")
     return candidates[0][0]
 
 
@@ -3484,6 +3477,8 @@ async def calibrate_parameters(split: str = "dev") -> dict[str, Any]:
                 and _read_env_field(example_path, "TIME_BOOST_ALPHA") == alpha_text
             ),
         }
+    if red_lines_ok and not env_info.get("consistent", False):
+        red_lines_ok = False
     result: dict[str, Any] = {
         "run_id": data["run_id"],
         "split": split,
