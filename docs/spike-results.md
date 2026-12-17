@@ -488,7 +488,7 @@ dry-run：未删除任何文件
 
 - `select_retention`：最近 `BACKUP_KEEP_DAYS` 天内每天最后一份 ∪ 最近 `BACKUP_KEEP_RECENT` 次运行；同时间戳 dump/json 成对同进退；只处理匹配自身命名模式且时间戳合法文件，未知文件不删除；单测覆盖跨天/同日多份/N 小于日保留数/未知文件/非法时间戳/负参数
 - 原子写：临时文件 → fsync → `os.replace`；失败清理临时文件且不留半截目标；单测 mock `os.replace` 失败验证
-- JSON 读取一致性：同步 psycopg 连接 `connect_timeout=10`，事务开始先 `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY`，五条 SELECT 共享同一只读快照
+- JSON 读取一致性：同步 psycopg 连接 `connect_timeout=10`，事务首条语句 `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY`，五条 SELECT 共享同一只读快照（真实连接 `export_json` 临时导出验证通过）
 - 失败路径：docker 不可用/非零退出/空输出/JSON 连接或查询失败均抛 `BackupError`，CLI 非零退出；`BACKUP_KEEP_DAYS=0` 且 `BACKUP_KEEP_RECENT=0` 拒绝运行；lifespan 启动自动备份异常只 `logger.warning`（单测覆盖成功/失败），不阻塞服务启动；关停 cancel 任务（`to_thread` 线程不能强杀，但原子写保证不会留下半截文件）
 - 忽略检查：`git status --porcelain` 不出现 `data/backups/`；`git check-ignore -v data/backups/...` 命中 `.gitignore:22:data/`
 
