@@ -17,6 +17,8 @@ jobs:
     name: backend
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      MYPY_VERSION: "1.18.2"
     defaults:
       run:
         working-directory: backend
@@ -37,17 +39,17 @@ jobs:
       - name: Ruff format check
         run: uv run --frozen ruff format --check .
       - name: Verify mypy tool (fail if unavailable)
-        run: uv run --frozen --with mypy==1.18.2 mypy --version
+        run: uv run --frozen --with "mypy==${MYPY_VERSION}" mypy --version
       - name: Mypy (advisory)
         shell: bash
         run: |
           set +e
-          uv run --frozen --with mypy==1.18.2 mypy app > mypy.log 2>&1
+          uv run --frozen --with "mypy==${MYPY_VERSION}" mypy app > mypy.log 2>&1
           status=$?
           set -e
           cat mypy.log
           {
-            echo "### mypy advisory (mypy 1.18.2, target: app)"
+            echo "### mypy advisory (mypy ${MYPY_VERSION}, target: app)"
             echo '```'
             tail -n 20 mypy.log
             echo '```'
@@ -55,6 +57,10 @@ jobs:
           if [ "$status" -gt 1 ]; then
             echo "mypy failed to run (exit $status)"
             exit "$status"
+          fi
+          if [ "$status" -eq 1 ] && ! grep -Eq 'Found [0-9]+ errors?|Success: no issues found' mypy.log; then
+            echo "mypy did not produce a type-check summary (tool/runner failure)"
+            exit 1
           fi
           echo "mypy advisory exit=$status (0=clean, 1=type errors, non-blocking)"
       - name: Pytest
