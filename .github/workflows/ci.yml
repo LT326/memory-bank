@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: backend
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      # 版本 pin（§C V13）：action 固定到 commit SHA（注释写对应版本 tag），uv 固定到精确版本
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.12.13"
+          python-version: "3.12"
+          enable-cache: true
+      - name: Sync dependencies
+        run: uv sync --frozen
+      - name: Ruff check
+        run: uv run ruff check .
+      - name: Ruff format check
+        run: uv run ruff format --check .
+      - name: Verify mypy tool (fail if unavailable)
+        run: uv run --with mypy==1.18.2 mypy --version
+      - name: Mypy (advisory)
+        shell: bash
+        run: |
+          set +e
+          uv run --with mypy==1.18.2 mypy app > mypy.log 2>&1
+          status=$?
+          set -e
+          cat mypy.log
+          {
+            echo "### mypy advisory (mypy 1.18.2, target: app)"
+            echo '```'
+            tail -n 20 mypy.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$status" -gt 1 ]; then
+            echo "mypy failed to run (exit $status)"
+            exit "$status"
+          fi
+          echo "mypy advisory exit=$status (0=clean, 1=type errors, non-blocking)"
+      - name: Pytest
+        run: uv run pytest -q
