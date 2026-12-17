@@ -196,9 +196,10 @@ def test_dump_postgres_failure_paths(tmp_path, monkeypatch):
 
 
 class _FakeCursor:
-    def __init__(self, rows_by_table):
+    def __init__(self, rows_by_table, executed=None):
         self.rows_by_table = rows_by_table
         self.current = []
+        self.executed = executed if executed is not None else []
 
     def __enter__(self):
         return self
@@ -207,6 +208,7 @@ class _FakeCursor:
         return False
 
     def execute(self, sql):
+        self.executed.append(sql)
         for marker, rows in self.rows_by_table.items():
             if marker in sql:
                 self.current = list(rows)
@@ -221,6 +223,7 @@ class _FakeConn:
     def __init__(self, rows_by_table):
         self.rows_by_table = rows_by_table
         self.closed = False
+        self.executed: list[str] = []
 
     def __enter__(self):
         return self
@@ -229,7 +232,7 @@ class _FakeConn:
         return False
 
     def cursor(self):
-        return _FakeCursor(self.rows_by_table)
+        return _FakeCursor(self.rows_by_table, self.executed)
 
     def close(self):
         self.closed = True
@@ -286,9 +289,20 @@ def _export_fixture_rows():
 
 def test_export_json_writes_four_keys_and_nested_messages(tmp_path, monkeypatch):
     fake_conn = _FakeConn(_export_fixture_rows())
-    monkeypatch.setattr(backup.psycopg, "connect", lambda _dns, **_kwargs: fake_conn)
+    connect_calls: list[tuple[str, dict]] = []
+
+    def fake_connect(dns, **kwargs):
+        connect_calls.append((dns, kwargs))
+        return fake_conn
+
+    monkeypatch.setattr(backup.psycopg, "connect", fake_connect)
     dest = tmp_path / "memory-bank-20261217-120000.json"
     counts = backup.export_json(dest, _cfg(tmp_path))
+    assert connect_calls and connect_calls[0][1].get("connect_timeout") == 10
+    assert fake_conn.executed[0] == (
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+    )
+    assert fake_conn.executed[1].startswith("SELECT id, subject, predicate")
     assert counts == {"facts": 2, "turns": 1, "summaries": 1, "reflections": 1}
     payload = json.loads(dest.read_text(encoding="utf-8"))
     assert set(payload) == {

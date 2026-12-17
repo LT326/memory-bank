@@ -302,6 +302,7 @@ def _fetch_export_tables(cfg: Settings) -> dict[str, list[dict[str, Any]]]:
         raise BackupError(f"JSON 导出连接失败：{type(exc).__name__}") from exc
     try:
         with conn, conn.cursor() as cur:
+            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             cur.execute(f"SELECT {', '.join(FACT_COLUMNS)} FROM facts ORDER BY id")
             facts = _rows_as_dicts(cur.fetchall(), FACT_COLUMNS)
             cur.execute(f"SELECT {', '.join(TURN_COLUMNS)} FROM turns ORDER BY id")
