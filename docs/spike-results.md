@@ -334,25 +334,25 @@ DETAIL:  Only roles with the SUPERUSER attribute may change the SUPERUSER attrib
 
 ## §S7 dense 余弦分布（T6.3，dev 查询候选池）
 
-- 时间：2026-12-17；运行 ID `20261217-131013`；命令（`backend/`）：`uv run python ../eval/metrics.py --calibrate --split dev`
-- 原始结果：`data/eval/20261217-131013-calibrate-dev.json`
-- 采集口径：仅 `split="dev"` 的 43 条查询；按标注判定候选相关/不相关；`dense_cosine=None` 单列 `dense=miss` 不计入分布
+- 时间：2026-12-17；最终标定运行 ID `20261217-131610`；命令（`backend/`）：`uv run python ../eval/metrics.py --calibrate --split dev`
+- 原始结果：`data/eval/20261217-131610-calibrate-dev.json`
+- 采集口径（V72）：仅 `split="dev"` 的 43 条查询；按标注判定候选相关/不相关；`dense_cosine=None` 单列 `dense=miss` 不计入分布
 
 | 样本 | n | min | median | max |
 |---|---|---|---|---|
 | 相关 | 70 | 0.3416 | 0.6644 | 0.8411 |
-| 不相关 | 401 | 0.1263 | 0.3600 | 0.8970 |
+| 不相关 | 401 | 0.1263 | 0.3613 | 0.8970 |
 
 - `dense=miss`：总计 7（相关 0 / 不相关 7）
-- 分界候选区：`min_相关=0.3416`、`max_不相关=0.8970`，两类**高度重叠**
-- 按 V72 规则（最大化 balanced accuracy、并列取更高阈值、四舍五入 2 位）选出：**`RETRIEVE_COSINE_FLOOR = 0.53`**
-- 该阈值与硬回归冲突（见 §T6.3），**未写入** `.env` / `.env.example`，停在 §C V72 等待裁决
+- 分界候选区：`min_相关=0.3416`、`max_不相关=0.8970`，两类**重叠**
+- 朴素规则（仅最大化 balanced accuracy、并列取高）首轮选出 `0.53`，与硬回归/α 死代码断言冲突（见下方首轮冲突记录）；按用户裁决 V72(a) 改为**可行性约束下最大化 balanced accuracy**：要求 7 条回归 + V43 PASS 且 floor/α 开/关差异比例均 > 0；80 个候选中被约束否决 32 个较高阈值（如 0.55/0.53 因 `soft_delete_chunk_annotation` 失败 + `alpha_diff_ratio_zero` 被否，0.56 还触发 `identifier_sparse_raw` 失败），最终选出 **`RETRIEVE_COSINE_FLOOR = 0.34`**（balanced accuracy=0.7219）
+- 已写回：`.env` 与 `.env.example` 同步为 `RETRIEVE_COSINE_FLOOR=0.34`、`TIME_BOOST_ALPHA=0.4`（字段值一致）
 
-## §T6.3 COSINE_FLOOR 与 α 标定（标定冲突，未写回配置）
+## §T6.3 COSINE_FLOOR 与 α 标定
 
-- 运行 ID `20261217-131013`；`status=conflict`；`.env` 与 `.env.example` 保持原值（floor 留空、alpha=0.4）
-
-### α 网格（floor 暂按 0.53 评估）
+- 最终标定运行 ID `20261217-131610`；`status=ok`；原始结果 `data/eval/20261217-131610-calibrate-dev.json`
+- 选定：`RETRIEVE_COSINE_FLOOR=0.34`（旧值留空）、`TIME_BOOST_ALPHA=0.4`（旧值 0.4，并列优先保持当前值）
+- α 网格（floor=0.34）：
 
 | α | 时间类 hit@1 | hit@k(5) | n | time_chat_regression |
 |---|---|---|---|---|
@@ -360,23 +360,40 @@ DETAIL:  Only roles with the SUPERUSER attribute may change the SUPERUSER attrib
 | 0.4 | 1.000 | 1.000 | 5 | PASS |
 | 0.5 | 1.000 | 1.000 | 5 | PASS |
 
-- 按规则取 hit@1 最高且回归 PASS；三者并列，并列优先保持当前值 → **选定 α=0.4（旧值=0.4）**
-
-### 标定参数下的红线验证
+### 标定参数红线验证（floor=0.34 / alpha=0.4）
 
 | 检查 | 结果 |
 |---|---|
-| 7 条回归断言 | **FAIL**：`soft_delete_chunk_annotation` 6 条中 2 条失败（`d02_apple_chunk`、`d09_old_city` target_annotation=None）；其余 6 条 PASS |
-| COSINE_FLOOR 开/关差异比例 | 0.953（> 0） |
-| TIME_BOOST_ALPHA 开/关差异比例（0.4 vs 0） | **0.000**（FAIL：43 条 dev 查询最终 top-k pk 列表全部相同） |
-| 标定前后 top-k 变化比例 | 0.953 |
-| V40 标定后 dense=miss 进入 top-5 | 4/112 = 0.036 |
+| 7 条回归断言 | 全部 PASS（含 `soft_delete_chunk_annotation` 6/6、`identifier_sparse_raw` 含 V43） |
+| COSINE_FLOOR 开/关差异比例 | 0.535（23/43 > 0） |
+| TIME_BOOST_ALPHA 开/关差异比例 | 0.047（2/43 > 0） |
+| 标定前后 top-k 变化比例 | 0.535 |
+| V40 标定后 dense=miss 进入 top-5 | 2/186 = 0.011 |
 | V42 时间解析命中率 | 4/5 = 0.800 |
-| V43 订单号/标识符 | 两种订单号写法均 chunk_rank=1 / dense_hit=True（hit@1 PASS）；Balatro rank=1 |
-| 清理/隔离 | 全部残留 0；persona_unchanged=True；job_failure_count=0 |
+| V43 订单号/标识符 | `SKU-20261208-A7`、`SKU20261208A7`、`d08_id_content` 均 chunk_rank=1 / dense_hit=True（hit@1 PASS）；Balatro rank=1 |
+| 清理与隔离 | 残留全 0；persona_unchanged=True；job_failure_count=0 |
+| 配置写回 | `.env` 与 `.env.example` 字段值一致=True（只打印字段名与数值：floor 0.34、alpha 0.4） |
 
-### 冲突根因与待裁决（§C V72）
+### 首轮冲突与 V72(a) 修复记录
 
-1. **floor 0.53 误杀硬回归目标**：`d02_apple_chunk`（查询「苹果」）与 `d09_old_city`（查询「我搬到锦城之前住在哪里」）目标 chunk 的 dense 余弦低于 0.53，被门槛过滤出 top-5，导致 chunk 无标注/不在 top-5；balanced accuracy 最优阈值在两类重叠分布中牺牲了部分相关候选。
-2. **floor 0.53 下 α 机制变死代码**：T6.2 在 `floor=None` 时 α 开/关差异为 2/43（`d01_time_sister`、`d11_time_mother` 排序变化）；加入 0.53 门槛后差异降为 0/43，时间加分不再改变任何 dev 查询的最终 top-k。
-3. 因此标定结果**不写回配置**；待裁决方向：(a) 约束可行域后再最大化 balanced accuracy（要求所有回归/V43 PASS 且 α 开/关差异 > 0；例如 threshold ≤ 回归关键相关候选的最小余弦）——推荐；(b) 保持 floor 留空并记录门槛暂不启用；(c) 其他（改冻结设计/加豁免，不推荐）。
+- 首轮 `20261217-131013` 朴素规则选出 floor=0.53（`status=conflict`）：`soft_delete_chunk_annotation` 中 `d02_apple_chunk`/`d09_old_city` 目标 chunk 被 0.53 门槛滤出 top-5，且 floor=0.53 下 α 开/关差异比例为 0/43（T6.2 floor=None 时为 2/43）。按卡片未写回配置，登记 §C V72。
+- 用户裁决选 V72(a)：`eval/metrics.py` 新增 `cosine_floor_candidates()` 与可行域约束搜索（7 回归+V43 PASS、floor/α 开/关差异>0，再按 balanced accuracy 降序 / 阈值降序）；`--calibrate` 只选第一个可行阈值；复跑 `20261217-131610` `status=ok` 并写回配置。
+
+### 标定后复跑 `--run --split dev`（运行 `20261217-131950`）
+
+- 原始结果：`data/eval/20261217-131950-dev.json`；`passed=True`
+- 抽取：micro precision=1.000 / recall=0.991（n_expected=107, n_actual=106, tp=106, fp=0, fn=1）；macro precision=1.000 / recall=0.983（n=12）
+- 误记率：0/81 = 0.000
+- 检索 profile 档：hit@1=0.346 / hit@k(5)=0.731（n=26；进入档案段 0.962）；chunk 档：hit@1=0.765 / hit@k(5)=1.000（n=17）
+- no-profile-injection full / pinned-only：retrieval_any hit@1=0.884 / hit@k(5)=1.000（n=43）；验收 1、验收 3 均 3/3 hit@5（全部 rank=1）；pinned-only profile hit@1=0.077 / hit@k(5)=0.154（n=26）
+- 7 条回归断言全 PASS；V40 2/186=0.011；V42 4/5=0.800；V43 两种订单号写法 hit@1（dense_hit=True）
+- 死代码 8/8 > 0：cosine_floor 0.535（23/43）、time_boost_alpha 0.047（2/43）、vocab_interception 0.500（2/4）、stale_annotation 0.140（6/43）、summary_reextract 0.047（2/43）、sparse_raw_path 0.023（1/43）、fact_quota 0.116（5/43）、fact_index_stage 0.814（35/43）
+- 清理残留全 0；persona_unchanged=True；job_failure_count=0
+
+### 标定后 `--run --split heldout`（仅报数，不参与调参，运行 `20261217-132454`）
+
+- 原始结果：`data/eval/20261217-132454-heldout.json`
+- n=10 查询；抽取 micro precision=1.000 / recall=1.000（n_expected=5, n_actual=5, tp=5, fp=0, fn=0）；误记率 0/3
+- 检索 profile 档 hit@1=0.167 / hit@k(5)=1.000（n=6）；chunk 档 hit@1=0.750 / hit@k(5)=1.000（n=4）
+- full / pinned-only retrieval_any hit@1=0.800 / hit@k(5)=1.000（n=10）；V40 0/34；V42 1/1
+- 清理残留全 0；persona_unchanged=True；job_failure_count=0；heldout 不参与拟合与判定（LLM 抽取有轻微波动，另一次运行 `20261217-132348` 抽取 fp=1、profile hit@k=0.833、V40 0/36）

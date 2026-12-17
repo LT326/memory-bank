@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import itertools
 import json
 import sys
 from contextlib import asynccontextmanager
@@ -443,6 +444,18 @@ def test_choose_cosine_floor_separable_and_tie_higher():
         metrics.choose_cosine_floor([], [])
     assert metrics.choose_cosine_floor([], [0.4, 0.5]) == 0.51
     assert metrics.choose_cosine_floor([0.7], []) == 0.69
+
+
+def test_cosine_floor_candidates_order_and_max_threshold():
+    candidates = metrics.cosine_floor_candidates([0.7, 0.8], [0.4, 0.5])
+    assert candidates[0] == (0.7, pytest.approx(1.0))
+    for left, right in itertools.pairwise(candidates):
+        assert left[1] >= right[1] - 1e-12
+        if abs(left[1] - right[1]) < 1e-12:
+            assert left[0] > right[0]
+    assert metrics.choose_cosine_floor([0.7, 0.8], [0.4, 0.5], max_threshold=0.6) == 0.6
+    with pytest.raises(ValueError):
+        metrics.choose_cosine_floor([0.8], [0.3], max_threshold=-0.1)
 
 
 def test_choose_alpha_prefers_hit_then_current_04_on_tie():

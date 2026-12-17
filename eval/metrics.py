@@ -1082,18 +1082,20 @@ def distribution_stats(scores: Sequence[float]) -> dict[str, Any]:
     }
 
 
-def choose_cosine_floor(
+def cosine_floor_candidates(
     relevant_scores: Sequence[float], irrelevant_scores: Sequence[float]
-) -> float:
-    """V72：以 dev 两类 dense 余弦分布选门槛（最大化 balanced accuracy，并列取更高阈值）。"""
+) -> list[tuple[float, float]]:
+    """返回按偏好排序的（阈值, balanced accuracy）候选：accuracy 降序，并列阈值降序。"""
     relevant = list(relevant_scores)
     irrelevant = list(irrelevant_scores)
     if not relevant and not irrelevant:
         raise ValueError("相关与不相关余弦样本均为空，无法标定 COSINE_FLOOR")
     if not irrelevant:
-        return round(max(0.0, min(relevant) - 0.01), 2)
+        threshold = round(max(0.0, min(relevant) - 0.01), 2)
+        return [(threshold, 1.0)]
     if not relevant:
-        return round(min(1.0, max(irrelevant) + 0.01), 2)
+        threshold = round(min(1.0, max(irrelevant) + 0.01), 2)
+        return [(threshold, 1.0)]
     values = sorted(set(relevant) | set(irrelevant))
     candidates: set[float] = set()
     rounded_values = {round(value, 2) for value in values}
@@ -1102,20 +1104,32 @@ def choose_cosine_floor(
     for left, right in itertools.pairwise(values):
         mid = round((left + right) / 2, 2)
         candidates.update({round(mid - 0.01, 2), mid, round(mid + 0.01, 2)})
-    best_key: tuple[float, float] | None = None
-    best_threshold = 0.0
-    for threshold in sorted(candidates):
-        threshold = min(1.0, max(0.0, float(threshold)))
+    scored: list[tuple[float, float]] = []
+    for raw_threshold in sorted(candidates):
+        threshold = min(1.0, max(0.0, float(raw_threshold)))
         kept_relevant = sum(1 for score in relevant if score >= threshold)
         blocked_irrelevant = sum(1 for score in irrelevant if score < threshold)
         balanced = 0.5 * (
             kept_relevant / len(relevant) + blocked_irrelevant / len(irrelevant)
         )
-        key = (balanced, threshold)
-        if best_key is None or key > best_key:
-            best_key = key
-            best_threshold = threshold
-    return round(best_threshold, 2)
+        scored.append((threshold, balanced))
+    scored.sort(key=lambda item: (-item[1], -item[0]))
+    return scored
+
+
+def choose_cosine_floor(
+    relevant_scores: Sequence[float],
+    irrelevant_scores: Sequence[float],
+    *,
+    max_threshold: float | None = None,
+) -> float:
+    """V72：以 dev 两类 dense 余弦分布选门槛（最大化 balanced accuracy，并列取更高阈值）。"""
+    candidates = cosine_floor_candidates(relevant_scores, irrelevant_scores)
+    if max_threshold is not None:
+        candidates = [item for item in candidates if item[0] <= max_threshold + 1e-9]
+        if not candidates:
+            raise ValueError("max_threshold 过滤后无可用 COSINE_FLOOR 候选")
+    return candidates[0][0]
 
 
 def choose_alpha(dev_results_by_alpha: dict[float, dict[str, Any]]) -> float:
@@ -2342,9 +2356,15 @@ def format_run_report(result: dict[str, Any]) -> str:
                 f"    {label}（{passed}/{len(acceptance_items)} hit@5）："
                 + "；".join(parts)
             )
-    lines.append("7 条回归断言：")
+    is_dev = result["split"] == "dev"
+    lines.append(
+        "7 条回归断言：" if is_dev else "7 条回归断言（heldout 仅报数，不判定）："
+    )
     for tag, payload in metrics["regressions"].items():
-        status = "PASS" if payload["passed"] else "FAIL"
+        if is_dev:
+            status = "PASS" if payload["passed"] else "FAIL"
+        else:
+            status = "INFO"
         detail = "；".join(
             f"{item['id']}:{item['detail']}" for item in payload["details"]
         )
@@ -2360,10 +2380,17 @@ def format_run_report(result: dict[str, Any]) -> str:
         f"（{v42['rule_hits']}/{v42['n']}；"
         f"rule_tagged={v42['rule_tagged']}, llm_tagged={v42['llm_tagged']}）"
     )
-    lines.append("死代码开/关差异比例（均需 > 0）：")
+    lines.append(
+        "死代码开/关差异比例（均需 > 0）："
+        if is_dev
+        else "死代码开/关差异比例（heldout 仅报数，不判定）："
+    )
     for name in DEAD_CODE_MECHANISMS:
         payload = metrics["dead_code"]["mechanisms"][name]
-        mark = "OK" if payload["ratio"] > 0 else "FAIL"
+        if is_dev:
+            mark = "OK" if payload["ratio"] > 0 else "FAIL"
+        else:
+            mark = "INFO"
         lines.append(
             f"  [{mark}] {name}：ratio={payload['ratio']:.3f}"
             f"（{payload['changed']}/{payload['n']}, scope={payload['scope']}）"
@@ -3243,7 +3270,7 @@ async def calibrate_parameters(split: str = "dev") -> dict[str, Any]:
     data = await export_cosine_distribution(split)
     relevant = data["relevant_scores"]
     irrelevant = data["irrelevant_scores"]
-    floor = choose_cosine_floor(relevant, irrelevant)
+    candidates = cosine_floor_candidates(relevant, irrelevant)
     cfg_snapshot = data["cfg_snapshot"]
     top_k = int(cfg_snapshot["retrieve_top_k"])
     old_floor = cfg_snapshot["retrieve_cosine_floor"]
@@ -3261,25 +3288,6 @@ async def calibrate_parameters(split: str = "dev") -> dict[str, Any]:
             for context in contexts.values()
         ]
 
-    alpha_grid = (0.3, 0.4, 0.5)
-    alpha_results: dict[float, dict[str, Any]] = {}
-    for alpha_candidate in alpha_grid:
-        grid_results = results_for(floor, alpha_candidate)
-        time_results = [item for item in grid_results if "time_expr" in item["tags"]]
-        time_metrics = compute_retrieval_metrics(
-            [item["any_rank"] for item in time_results]
-        )
-        alpha_results[alpha_candidate] = {
-            "time_hit_at_1": time_metrics["hit@1"],
-            "time_hit_at_k": time_metrics["hit@k"],
-            "time_query_count": time_metrics["n"],
-            "time_chat_regression_pass": _time_chat_regression_pass(grid_results),
-        }
-    alpha = choose_alpha(alpha_results)
-
-    calibrated_results = results_for(floor, alpha)
-    regressions = evaluate_regression_assertions(calibrated_results, states)
-
     def pk_outputs(
         floor_value: float | None, alpha_value: float
     ) -> dict[str, tuple[int, ...]]:
@@ -3291,12 +3299,100 @@ async def calibrate_parameters(split: str = "dev") -> dict[str, Any]:
             outputs[query_id] = tuple(int(recall["pk"]) for recall in result["recalls"])
         return outputs
 
-    calibrated_pks = pk_outputs(floor, alpha)
-    floor_diff_ratio = dead_code_diff_ratio(calibrated_pks, pk_outputs(None, alpha))
-    alpha_diff_ratio = dead_code_diff_ratio(calibrated_pks, pk_outputs(floor, 0.0))
-    before_after_ratio = dead_code_diff_ratio(
-        pk_outputs(old_floor, old_alpha), calibrated_pks
-    )
+    alpha_grid = (0.3, 0.4, 0.5)
+
+    def evaluate_threshold(floor_value: float) -> dict[str, Any]:
+        alpha_results_t: dict[float, dict[str, Any]] = {}
+        for alpha_candidate in alpha_grid:
+            grid_results = results_for(floor_value, alpha_candidate)
+            time_results = [
+                item for item in grid_results if "time_expr" in item["tags"]
+            ]
+            time_metrics = compute_retrieval_metrics(
+                [item["any_rank"] for item in time_results]
+            )
+            alpha_results_t[alpha_candidate] = {
+                "time_hit_at_1": time_metrics["hit@1"],
+                "time_hit_at_k": time_metrics["hit@k"],
+                "time_query_count": time_metrics["n"],
+                "time_chat_regression_pass": _time_chat_regression_pass(grid_results),
+            }
+        try:
+            alpha_t = choose_alpha(alpha_results_t)
+        except ValueError:
+            return {
+                "feasible": False,
+                "reasons": ["no_alpha_satisfies_time_chat_regression"],
+            }
+        calibrated_results_t = results_for(floor_value, alpha_t)
+        regressions_t = evaluate_regression_assertions(calibrated_results_t, states)
+        failed_tags = [
+            tag for tag, payload in regressions_t.items() if not payload["passed"]
+        ]
+        floor_pks = pk_outputs(floor_value, alpha_t)
+        floor_ratio = dead_code_diff_ratio(floor_pks, pk_outputs(None, alpha_t))
+        alpha_ratio = dead_code_diff_ratio(floor_pks, pk_outputs(floor_value, 0.0))
+        reasons: list[str] = []
+        if failed_tags:
+            reasons.append("failed_regressions:" + ",".join(failed_tags))
+        if floor_ratio <= 0:
+            reasons.append("floor_diff_ratio_zero")
+        if alpha_ratio <= 0:
+            reasons.append("alpha_diff_ratio_zero")
+        return {
+            "feasible": not reasons,
+            "reasons": reasons,
+            "alpha": alpha_t,
+            "alpha_results": alpha_results_t,
+            "results": calibrated_results_t,
+            "regressions": regressions_t,
+            "floor_diff_ratio": floor_ratio,
+            "alpha_diff_ratio": alpha_ratio,
+            "pks": floor_pks,
+        }
+
+    selected: dict[str, Any] | None = None
+    selected_floor: float | None = None
+    selected_balanced: float | None = None
+    infeasible_highlights: list[dict[str, Any]] = []
+    infeasible_total = 0
+    for candidate_floor, balanced in candidates:
+        evaluation = evaluate_threshold(candidate_floor)
+        if evaluation["feasible"]:
+            selected = evaluation
+            selected_floor = candidate_floor
+            selected_balanced = balanced
+            break
+        infeasible_total += 1
+        if len(infeasible_highlights) < 8:
+            infeasible_highlights.append(
+                {
+                    "floor": candidate_floor,
+                    "balanced_accuracy": round(balanced, 4),
+                    "reasons": evaluation["reasons"],
+                }
+            )
+    if selected is None:
+        floor: float | None = None
+        alpha: float | None = None
+        alpha_results: dict[float, dict[str, Any]] = {}
+        calibrated_results: list[dict[str, Any]] = []
+        regressions: dict[str, dict[str, Any]] = {}
+        floor_diff_ratio = 0.0
+        alpha_diff_ratio = 0.0
+        before_after_ratio = 0.0
+    else:
+        floor = selected_floor
+        alpha = selected["alpha"]
+        alpha_results = selected["alpha_results"]
+        calibrated_results = selected["results"]
+        regressions = selected["regressions"]
+        floor_diff_ratio = selected["floor_diff_ratio"]
+        alpha_diff_ratio = selected["alpha_diff_ratio"]
+        calibrated_pks = selected["pks"]
+        before_after_ratio = dead_code_diff_ratio(
+            pk_outputs(old_floor, old_alpha), calibrated_pks
+        )
     selected_recalls = [
         recall for item in calibrated_results for recall in item["recalls"]
     ]
@@ -3343,7 +3439,8 @@ async def calibrate_parameters(split: str = "dev") -> dict[str, Any]:
         )
     cleanup_ok = all(not any(residue.values()) for residue in data["cleanup"].values())
     red_lines_ok = (
-        all(payload["passed"] for payload in regressions.values())
+        selected is not None
+        and all(payload["passed"] for payload in regressions.values())
         and floor_diff_ratio > 0
         and alpha_diff_ratio > 0
         and cleanup_ok
@@ -3352,6 +3449,7 @@ async def calibrate_parameters(split: str = "dev") -> dict[str, Any]:
     )
     env_info: dict[str, Any] = {}
     if red_lines_ok:
+        assert floor is not None and alpha is not None
         env_path = REPO_ROOT / ".env"
         example_path = REPO_ROOT / ".env.example"
         floor_text = f"{floor:.2f}"
@@ -3398,6 +3496,14 @@ async def calibrate_parameters(split: str = "dev") -> dict[str, Any]:
         },
         "cosine_floor": floor,
         "alpha": alpha,
+        "selection_rule": (
+            "可行性约束下最大化 balanced accuracy（7 回归+V43 PASS 且 floor/alpha "
+            "开/关差异比例 > 0；并列取更高阈值）"
+        ),
+        "floor_balanced_accuracy": selected_balanced,
+        "floor_candidates_total": len(candidates),
+        "floor_candidates_infeasible": infeasible_total,
+        "infeasible_highlights": infeasible_highlights,
         "alpha_grid": {
             str(candidate): payload for candidate, payload in alpha_results.items()
         },
@@ -3434,6 +3540,18 @@ def format_calibration_report(result: dict[str, Any]) -> str:
         and irrelevant["n"] > 0
         and irrelevant["max"] >= relevant["min"]
     )
+    floor_selected = result.get("cosine_floor")
+    if floor_selected is None:
+        floor_line = "COSINE_FLOOR：无满足约束的可行阈值（status=conflict）"
+    else:
+        floor_line = (
+            f"COSINE_FLOOR 选定：{floor_selected:.2f}"
+            f"（旧值={result.get('floor_old')}；"
+            f"balanced_accuracy={result.get('floor_balanced_accuracy')}）；"
+            f"规则={result.get('selection_rule')}；"
+            f"候选总数={result.get('floor_candidates_total')}，"
+            f"被约束否决的高阈值数={result.get('floor_candidates_infeasible')}"
+        )
     lines = [
         f"=== T6.3 参数标定（split={result['split']}, run_id={result['run_id']}）===",
         "S7 dense 余弦分布（dev 候选，dense=miss 不入分布）：",
@@ -3449,13 +3567,14 @@ def format_calibration_report(result: dict[str, Any]) -> str:
             f"  分界候选区：min_相关={relevant['min']} / max_不相关={irrelevant['max']}；"
             f"两类重叠={overlap}；dense_miss={dist['dense_miss']}"
         ),
-        (
-            f"COSINE_FLOOR 选定：{result['cosine_floor']:.2f}"
-            f"（旧值={result['floor_old']}）；"
-            "规则=dev 上最大化 balanced accuracy，并列取更高阈值"
-        ),
-        "TIME_BOOST_ALPHA 网格：",
+        floor_line,
     ]
+    for item in result.get("infeasible_highlights", [])[:5]:
+        lines.append(
+            f"  否决 floor={item['floor']:.2f}（balanced={item['balanced_accuracy']}）："
+            f"{','.join(item['reasons'])}"
+        )
+    lines.append("TIME_BOOST_ALPHA 网格：")
     for alpha_text, payload in result["alpha_grid"].items():
         lines.append(
             f"  alpha={alpha_text}：time hit@1={payload['time_hit_at_1']:.3f} "
