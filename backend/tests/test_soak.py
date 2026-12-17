@@ -307,6 +307,48 @@ def test_cleanup_soak_sessions_coordinates_multiple_sessions(monkeypatch):
     }
 
 
+def test_usage_meter_noop_without_env_and_records_meta_with_env(tmp_path, monkeypatch):
+    from datetime import datetime as dt_cls
+    from datetime import timezone as tz_cls
+
+    from app import usage_meter
+
+    log_path = tmp_path / "usage.jsonl"
+    monkeypatch.delenv("EVAL_USAGE_LOG_PATH", raising=False)
+    usage_meter.record_usage(
+        "summarize",
+        "deepseek-flash",
+        {"prompt_tokens": 10, "completion_tokens": 5},
+        meta={"version": 1},
+    )
+    assert not log_path.exists()
+
+    monkeypatch.setenv("EVAL_USAGE_LOG_PATH", str(log_path))
+    stamp = dt_cls(2026, 12, 17, 12, 0, tzinfo=tz_cls(timedelta(hours=8)))
+    usage_meter.record_usage(
+        "summarize",
+        "deepseek-flash",
+        {"prompt_tokens": 10, "completion_tokens": 5},
+        at=stamp,
+        meta={"version": 2, "attempt": 1, "finish_reason": "stop"},
+    )
+    entries = [
+        json.loads(line)
+        for line in log_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(entries) == 1
+    assert entries[0]["kind"] == "summarize"
+    assert entries[0]["prompt_tokens"] == 10
+    assert entries[0]["completion_tokens"] == 5
+    assert entries[0]["meta"] == {
+        "version": 2,
+        "attempt": 1,
+        "finish_reason": "stop",
+    }
+    assert entries[0]["ts"].startswith("2026-12-17T12:00:00")
+
+
 def test_snapshot_injection_metrics():
     snapshot = {
         "messages": [

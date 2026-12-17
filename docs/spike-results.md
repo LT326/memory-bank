@@ -408,7 +408,7 @@ DETAIL:  Only roles with the SUPERUSER attribute may change the SUPERUSER attrib
 
 - 口径：`inject_tokens = estimate_tokens(system 各段) + estimate_tokens(date_reminder)`，由 `/api/debug/last-turn` 每轮快照计量；同步打印主聊天 `prompt_tokens`
 - 最终运行关键点：R01=96、R10=223、R30=391、R60=654，峰值 865；主聊天 `prompt_tokens` 97→751
-- 平台判据（V73）：31–45 段峰值 757 / 中位 439，46–60 段峰值 865 / 中位约 518；peak_growth=1.143、median_growth=1.177（均 ≤1.2）→ `growth_ok=True`
+- 平台判据（V73）：31–45 段峰值 757 / 中位 599，46–60 段峰值 865 / 中位 705；peak_growth=1.143、median_growth=1.177（均 ≤1.2）→ `growth_ok=True`
 - 上限固化：基线 `20261217-140824` 峰值 989 → `SOAK_INJECT_TOKEN_CAP = ceil(989 × 1.2) = 1187`；最终运行 `peak=865 ≤ 1187` → `cap_ok=True`
 
 ### 第 30 轮 kill/重启（不丢不重）

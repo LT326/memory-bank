@@ -7,7 +7,7 @@
 - 驱动真实后端进程（`python -m app.main`）与 HTTP `/api/chat`（关思考），按 T6.1 语料拼 60 轮；
 - 第 `kill_at` 轮在记忆任务 pending/running 时强杀后端并重启，验证 stage 幂等与 upsert 不丢不重；
 - 从 `/api/debug/last-turn` 快照计量注入 token（system 各段 + latest_reminder），校验上限与不膨胀；
-- 校验摘要版本长度（`estimate_tokens` 保守上界）与相邻版本字符 bigram 重合率；
+- 摘要长度按 V74(a) 用真实模型 completion_tokens 校验（保守 estimate_tokens 仅作诊断），并校验相邻版本字符 bigram 重合率；
 - 通过 `EVAL_USAGE_LOG_PATH`（仅压测开启的只读埋点，见 V75）统计主聊天 + 辅助调用成本；
 - 结束时清理 `__soak__:*` 会话的 PG + Milvus 残留并断言为 0。
 
@@ -891,7 +891,7 @@ async def _check_recovery_state(
 async def _collect_summary_snapshot(
     session_id: int,
     previous_versions: list[dict[str, Any]],
-    completion_by_version: dict[int, int],
+    completion_by_version: dict[int, int | None],
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
     versions = await _load_summary_versions(session_id)
     for item in versions:
@@ -1106,13 +1106,12 @@ async def run_soak(turns: int = 60, *, kill_at: int | None = 30) -> dict[str, An
     cleanup_results: dict[str, dict[str, int]] = {}
     rounds: list[dict[str, Any]] = []
     summary_versions: list[dict[str, Any]] = []
-    summary_completion_by_version: dict[int, int] = {}
+    summary_completion_by_version: dict[int, int | None] = {}
     usage_count = 0
     all_usage_entries: list[dict[str, Any]] = []
     failures: list[str] = []
     recovery: dict[str, Any] | None = None
     acceptance: dict[str, dict[str, Any]] = {}
-    turn_ids_by_index: dict[int, int] = {}
     kill_turn_index = kill_at if kill_at and kill_at > 0 else None
 
     def note_failure(message: str) -> None:
@@ -1163,7 +1162,6 @@ async def run_soak(turns: int = 60, *, kill_at: int | None = 30) -> dict[str, An
             turn_id = int(
                 done_payload.get("turn_id") or session_payload.get("turn_id") or 0
             )
-            turn_ids_by_index[index] = turn_id
             snapshot_code, snapshot = _http_json(
                 base_url, "GET", "/api/debug/last-turn"
             )
@@ -1192,6 +1190,11 @@ async def run_soak(turns: int = 60, *, kill_at: int | None = 30) -> dict[str, An
                     await asyncio.sleep(0.05)
                     jobs = _fetch_jobs(base_url, session_id)
                     killable = pending_or_running_turn_jobs(jobs, turn_id)
+                kill_hit = bool(killable)
+                if not kill_hit:
+                    note_failure(
+                        f"R{index} kill 时机未命中：turn {turn_id} 无 pending/running 任务"
+                    )
                 killed_states = [
                     {
                         "id": job.get("id"),
@@ -1217,6 +1220,7 @@ async def run_soak(turns: int = 60, *, kill_at: int | None = 30) -> dict[str, An
                 recovery = {
                     "turn_index": index,
                     "turn_id": turn_id,
+                    "kill_hit": kill_hit,
                     "killed_job_states": killed_states,
                     "restarted_ready": restarted_ready,
                     "jobs_done": ok,
@@ -1257,11 +1261,19 @@ async def run_soak(turns: int = 60, *, kill_at: int | None = 30) -> dict[str, An
                 meta = entry.get("meta") or {}
                 version = meta.get("version")
                 if isinstance(version, int):
-                    completion_tokens = int(entry.get("completion_tokens") or 0)
-                    summary_completion_by_version[version] = max(
-                        summary_completion_by_version.get(version, 0),
-                        completion_tokens,
-                    )
+                    raw_completion = entry.get("completion_tokens")
+                    if isinstance(raw_completion, bool) or not isinstance(
+                        raw_completion, (int, float)
+                    ):
+                        summary_completion_by_version.setdefault(version, None)
+                    else:
+                        completion_tokens = max(0, int(raw_completion))
+                        existing = summary_completion_by_version.get(version)
+                        summary_completion_by_version[version] = (
+                            completion_tokens
+                            if existing is None
+                            else max(existing, completion_tokens)
+                        )
             round_usage = _summarize_usage(new_entries)
             summary_versions, latest_summary = await _collect_summary_snapshot(
                 session_id, summary_versions, summary_completion_by_version
@@ -1448,8 +1460,6 @@ async def run_soak(turns: int = 60, *, kill_at: int | None = 30) -> dict[str, An
             pass
         await close_pool()
 
-    if not rounds:
-        rounds = []
     if "injection_curve" not in locals():
         injection_curve = evaluate_injection_curve(
             [int(round_info["inject_tokens"]) for round_info in rounds],
