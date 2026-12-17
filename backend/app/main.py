@@ -64,23 +64,40 @@ _SECRET_TOKEN_RE = re.compile(r"sk-[A-Za-z0-9_\-]+")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """应用生命周期：共享客户端 + 后台记忆 worker。"""
+    """应用生命周期：共享客户端 + 后台记忆 worker + 启动自动备份。"""
     cfg = get_settings()
     clients = make_app_clients(cfg)
     set_shared_clients(clients)
     app.state.clients = clients
     app.state.worker_task = asyncio.create_task(pipeline.run_worker())
+    app.state.backup_task = asyncio.create_task(_run_startup_backup(cfg))
     try:
         yield
     finally:
-        task = getattr(app.state, "worker_task", None)
-        if task is not None:
-            task.cancel()
-            with suppress(asyncio.CancelledError):
-                await task
+        for task_name in ("backup_task", "worker_task"):
+            task = getattr(app.state, task_name, None)
+            if task is not None:
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
         set_shared_clients(None)
         await close_app_clients(clients)
         await close_pool()
+
+
+async def _run_startup_backup(cfg: Settings) -> None:
+    """启动自动备份（V76）：后台任务，异常只告警，不影响服务启动。"""
+    from scripts import backup as backup_module
+
+    try:
+        report = await backup_module.run_backup(cfg=cfg, trigger="startup")
+        logger.info(
+            "startup backup: created=%d deleted=%d",
+            len(report.created_files),
+            len(report.deleted_files),
+        )
+    except Exception as exc:  # noqa: BLE001 - 自动备份失败不能拖垮服务
+        logger.warning("startup backup failed: %s", type(exc).__name__)
 
 
 app = FastAPI(title="Memory Bank", lifespan=lifespan)
