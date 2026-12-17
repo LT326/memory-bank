@@ -16,6 +16,7 @@ from typing import Any
 
 from openai import AsyncOpenAI
 
+from app import usage_meter
 from app.clients import (
     AppClients,
     async_client_ctx,
@@ -346,6 +347,9 @@ async def rewrite_queries(
                 # 只记异常类型，不记 prompt 原文（里面是用户对话）
                 logger.warning("rewrite 调用失败：%s", type(exc).__name__)
                 return []
+            usage_meter.record_usage(
+                "rewrite", cfg.deepseek_aux_model, getattr(response, "usage", None)
+            )
             if not response.choices:
                 continue
             choice = response.choices[0]

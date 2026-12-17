@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import time
 from collections.abc import AsyncIterator
@@ -29,7 +30,7 @@ from fastapi.responses import StreamingResponse
 from psycopg.errors import UniqueViolation
 from pydantic import BaseModel, StrictBool, field_validator
 
-from app import events, predicates, prompt
+from app import events, predicates, prompt, usage_meter
 from app.clients import (
     async_client_ctx,
     close_app_clients,
@@ -409,6 +410,8 @@ async def _chat_event_stream(
     }
     if not deep_thinking:
         kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
+    if os.environ.get("EVAL_USAGE_LOG_PATH"):
+        kwargs["stream_options"] = {"include_usage": True}
 
     started = time.monotonic()
     reasoning_started: float | None = None
@@ -460,6 +463,8 @@ async def _chat_event_stream(
         )
         return
 
+    if usage is not None:
+        usage_meter.record_usage("chat_main", cfg.deepseek_chat_model, usage)
     elapsed_ms = int((time.monotonic() - started) * 1000)
     if reasoning_started is not None and reasoning_ended is not None:
         reasoning_ms = max(0, int((reasoning_ended - reasoning_started) * 1000))

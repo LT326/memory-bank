@@ -17,6 +17,7 @@ from openai import AsyncOpenAI
 from psycopg import AsyncConnection
 from psycopg.errors import IntegrityError
 
+from app import usage_meter
 from app.clients import async_client_ctx, make_deepseek_client
 from app.config import get_settings
 from app.db import connection, transaction
@@ -251,6 +252,9 @@ async def _generate_summary(
             except Exception as exc:
                 logger.warning("summarize 调用失败：%s", type(exc).__name__)
                 raise SummarizeError("summarize LLM call failed") from exc
+            usage_meter.record_usage(
+                "summarize", cfg.deepseek_aux_model, getattr(response, "usage", None)
+            )
             if not response.choices:
                 continue
             choice = response.choices[0]

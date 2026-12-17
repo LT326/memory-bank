@@ -21,7 +21,7 @@ from typing import Literal
 from openai import AsyncOpenAI
 from psycopg import AsyncConnection
 
-from app import predicates
+from app import predicates, usage_meter
 from app.clients import (
     AppClients,
     async_client_ctx,
@@ -242,6 +242,9 @@ async def extract_facts(
                 if raise_on_failure:
                     raise ExtractError("extract LLM call failed") from exc
                 return []
+            usage_meter.record_usage(
+                "extract", cfg.deepseek_aux_model, getattr(response, "usage", None)
+            )
             if not response.choices:
                 continue
             choice = response.choices[0]
@@ -490,6 +493,9 @@ async def _arbitrate_batch(
             except Exception as exc:
                 logger.warning("resolve 裁决调用失败：%s", type(exc).__name__)
                 raise ResolveError("resolve LLM arbitration call failed") from exc
+            usage_meter.record_usage(
+                "resolve", cfg.deepseek_aux_model, getattr(response, "usage", None)
+            )
             if not response.choices:
                 continue
             choice = response.choices[0]

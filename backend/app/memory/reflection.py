@@ -19,7 +19,7 @@ from openai import AsyncOpenAI
 from psycopg import AsyncConnection
 from psycopg.errors import IntegrityError
 
-from app import predicates
+from app import predicates, usage_meter
 from app.clients import async_client_ctx, make_deepseek_client
 from app.config import get_settings
 from app.db import connection, transaction
@@ -233,6 +233,9 @@ async def _generate_reflection(
             except Exception as exc:
                 logger.warning("reflection 调用失败：%s", type(exc).__name__)
                 raise ReflectError("reflection LLM call failed") from exc
+            usage_meter.record_usage(
+                "reflect", cfg.deepseek_aux_model, getattr(response, "usage", None)
+            )
             if not response.choices:
                 continue
             choice = response.choices[0]
