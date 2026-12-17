@@ -453,43 +453,45 @@ DETAIL:  Only roles with the SUPERUSER attribute may change the SUPERUSER attrib
 - 时间：2026-12-17；命令（工作目录 `backend/`）：
   - `uv run python scripts/backup.py --trigger manual`
   - `uv run python scripts/backup.py --trigger manual --dry-run`
-  - `docker exec -i mb-postgres pg_restore --list < data/backups/<dump>`
+  - `docker exec -i mb-postgres pg_restore --list < data/backups/memory-bank-20261217-163318.dump`
 - 实现：`backend/scripts/backup.py`（`dump_postgres` / `export_json` / `select_retention` / `run_backup`）+ `app.main.lifespan` 后台启动备份 `_run_startup_backup`；13 个纯单测（`backend/tests/test_backup.py`）
 
-### 手动备份（首次）
+### 手动备份（真实输出，原样粘贴）
 
 ```
-=== 备份报告（trigger=manual, timestamp=20261217-162944）===
+=== 备份报告（trigger=manual, manual/startup, timestamp=20261217-163318）===
 备份目录：E:\Memory_Bank\data\backups
-  dump：...\memory-bank-20261217-162944.dump（25976 bytes）
-  json：...\memory-bank-20261217-162944.json（四键计数 {'facts': 0, 'turns': 0, 'summaries': 0, 'reflections': 0}）
-保留计划：keep=[memory-bank-20261217-162944.dump, memory-bank-20261217-162944.json] delete=[]
-已删除：[] 
+  dump：E:\Memory_Bank\data\backups\memory-bank-20261217-163318.dump（25976 bytes）
+  json：E:\Memory_Bank\data\backups\memory-bank-20261217-163318.json（四键计数 {'facts': 0, 'turns': 0, 'summaries': 0, 'reflections': 0}）
+保留计划：keep=['memory-bank-20261217-162944.dump', 'memory-bank-20261217-162944.json', 'memory-bank-20261217-163318.dump', 'memory-bank-20261217-163318.json'] delete=[]
+已删除：[]
 ```
 
 - dump：容器内 `mb-postgres` 管理员 `memory_bank` 执行 `pg_dump -U memory_bank -Fc memory_bank`，`pg_restore --list` 可读（Dump Version 1.15-0、Format CUSTOM、73 TOC entries、Dumped from/to 16.16）；`pg_restore` 退出码 0
-- JSON：顶层键 `exported_at/facts/reflections/schema_version/summaries/turns`；四键计数与当时库实际统计一致（当前库为空：facts/turns/summaries/reflections 均为 0，sessions=0）；`exported_at=2026-12-17T16:29:46+08:00`
-- 保留：首次仅 1 次运行、无删除；命名 `memory-bank-<YYYYmmdd-HHMMSS>.dump/json`
+- JSON：顶层键 `exported_at/facts/reflections/schema_version/summaries/turns`；四键计数与当时库实际统计一致（当前库为空：facts/turns/summaries/reflections 均为 0，sessions=0）；`exported_at=2026-12-17T16:33:19+08:00`
+- 保留：同一天已有 `162944` 一份，两个同时间戳 dump/json 成对保留；命名 `memory-bank-<YYYYmmdd-HHMMSS>.dump/json`
 
-### dry-run
+### dry-run（真实输出，原样粘贴）
 
 ```
-=== 备份报告（trigger=manual, DRY-RUN（未写入）, timestamp=20261217-162947）===
-  将创建：memory-bank-20261217-162947.dump
-  将创建：memory-bank-20261217-162947.json
-保留计划：keep=['memory-bank-20261217-162944.dump', 'memory-bank-20261217-162944.json', 'memory-bank-20261217-162947.dump', 'memory-bank-20261217-162947.json'] delete=[]
+=== 备份报告（trigger=manual, DRY-RUN（未写入）, timestamp=20261217-163320）===
+备份目录：E:\Memory_Bank\data\backups
+  将创建：memory-bank-20261217-163320.dump
+  将创建：memory-bank-20261217-163320.json
+保留计划：keep=['memory-bank-20261217-162944.dump', 'memory-bank-20261217-162944.json', 'memory-bank-20261217-163318.dump', 'memory-bank-20261217-163318.json', 'memory-bank-20261217-163320.dump', 'memory-bank-20261217-163320.json'] delete=[]
 dry-run：未删除任何文件
 ```
 
-- dry-run 不调用 dump/JSON、不写文件、不删除；计划文件计入保留评估
+- dry-run 不调用 dump/JSON、不写文件、不删除；计划文件计入保留评估；单测另覆盖“存在可删旧文件时 dry-run 不删除且只报告 delete 计划”
 
 ### 保留策略与安全
 
 - `select_retention`：最近 `BACKUP_KEEP_DAYS` 天内每天最后一份 ∪ 最近 `BACKUP_KEEP_RECENT` 次运行；同时间戳 dump/json 成对同进退；只处理匹配自身命名模式且时间戳合法文件，未知文件不删除；单测覆盖跨天/同日多份/N 小于日保留数/未知文件/非法时间戳/负参数
 - 原子写：临时文件 → fsync → `os.replace`；失败清理临时文件且不留半截目标；单测 mock `os.replace` 失败验证
-- 失败路径：docker 不可用/非零退出/空输出/JSON 连接或查询失败均抛 `BackupError`，CLI 非零退出；lifespan 启动自动备份异常只 `logger.warning`（单测覆盖成功/失败），不阻塞服务启动
+- JSON 读取一致性：同步 psycopg 连接 `connect_timeout=10`，事务开始先 `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY`，五条 SELECT 共享同一只读快照
+- 失败路径：docker 不可用/非零退出/空输出/JSON 连接或查询失败均抛 `BackupError`，CLI 非零退出；`BACKUP_KEEP_DAYS=0` 且 `BACKUP_KEEP_RECENT=0` 拒绝运行；lifespan 启动自动备份异常只 `logger.warning`（单测覆盖成功/失败），不阻塞服务启动；关停 cancel 任务（`to_thread` 线程不能强杀，但原子写保证不会留下半截文件）
 - 忽略检查：`git status --porcelain` 不出现 `data/backups/`；`git check-ignore -v data/backups/...` 命中 `.gitignore:22:data/`
 
 ### 结论
 
-- T6.5 验收命令与期望输出全部满足；备份 dump/JSON/保留策略/启动自动备份/V76 口径已落地，待独立审计。下一步 T6.6 恢复演练。
+- T6.5 验收命令与期望输出全部满足；备份 dump/JSON/保留策略/启动自动备份/V76 口径已落地，待独立审计复核（已修 §T6.5 逐字输出、REPEATABLE READ/READ ONLY、保留参数校验与 dry-run 不删除测试）。下一步 T6.6 恢复演练。

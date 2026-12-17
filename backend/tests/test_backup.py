@@ -108,6 +108,8 @@ def test_select_retention_same_day_and_keep_recent_smaller_than_days(tmp_path):
     )
     with pytest.raises(ValueError):
         backup.select_retention(files, now, keep_days=-1, keep_recent=1)
+    with pytest.raises(ValueError):
+        backup.select_retention(files, now, keep_days=1, keep_recent=-1)
 
 
 def test_atomic_write_success_and_failure_cleanup(tmp_path, monkeypatch):
@@ -284,7 +286,7 @@ def _export_fixture_rows():
 
 def test_export_json_writes_four_keys_and_nested_messages(tmp_path, monkeypatch):
     fake_conn = _FakeConn(_export_fixture_rows())
-    monkeypatch.setattr(backup.psycopg, "connect", lambda _dns: fake_conn)
+    monkeypatch.setattr(backup.psycopg, "connect", lambda _dns, **_kwargs: fake_conn)
     dest = tmp_path / "memory-bank-20261217-120000.json"
     counts = backup.export_json(dest, _cfg(tmp_path))
     assert counts == {"facts": 2, "turns": 1, "summaries": 1, "reflections": 1}
@@ -323,7 +325,7 @@ def test_export_json_connection_or_query_failure_raises(tmp_path, monkeypatch):
             raise RuntimeError("query failed")
 
     fake_conn = _FakeConn({})
-    monkeypatch.setattr(backup.psycopg, "connect", lambda _dns: fake_conn)
+    monkeypatch.setattr(backup.psycopg, "connect", lambda _dns, **_kwargs: fake_conn)
     monkeypatch.setattr(fake_conn, "cursor", lambda: BrokenCursor({}))
     with pytest.raises(backup.BackupError):
         backup.export_json(dest, _cfg(tmp_path))
@@ -407,6 +409,11 @@ def test_run_backup_applies_retention_and_preserves_unknown_files(
         )[1],
     )
     cfg = _cfg(tmp_path, backup_keep_days=1, backup_keep_recent=1)
+    dry = asyncio.run(backup.run_backup(cfg=cfg, dry_run=True))
+    assert old_dump.exists() and old_json.exists()
+    assert {old_dump.name, old_json.name} <= set(dry.retention.delete_names)
+    assert dry.deleted_files == ()
+
     report = asyncio.run(backup.run_backup(cfg=cfg))
     assert old_dump not in [path for path in tmp_path.iterdir()]
     assert old_json not in [path for path in tmp_path.iterdir()]
@@ -414,6 +421,12 @@ def test_run_backup_applies_retention_and_preserves_unknown_files(
     assert {old_dump.name, old_json.name} <= {
         path.name for path in report.deleted_files
     }
+    with pytest.raises(ValueError):
+        asyncio.run(
+            backup.run_backup(
+                cfg=_cfg(tmp_path, backup_keep_days=0, backup_keep_recent=0)
+            )
+        )
 
 
 def test_cli_parser_and_failure_exit(monkeypatch, capsys):

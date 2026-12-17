@@ -3,8 +3,8 @@
 - 启动入口必须是 `python -m app.main`：`main()` 在 uvicorn 创建事件循环前调用
   `use_selector_event_loop()`（§C V21）；直接 `uvicorn app.main:app` 在 Windows
   上事件循环策略来不及生效。只监听 `APP_HOST`（默认 127.0.0.1，风险 12）。
-- lifespan 持有共享客户端（§C V41）、后台常驻记忆 worker；关停时按序取消 worker、
-  关闭客户端、关闭连接池。
+- lifespan 持有共享客户端（§C V41）、后台常驻记忆 worker、启动自动备份后台任务（§C V76）；
+  关停时按序取消任务、关闭客户端、关闭连接池。
 - `POST /api/chat` 为 SSE：`session → recall → reasoning/content… → done`，失败发
   `error`（§C V54）；只有 `finish_reason == "stop"` 才写 assistant 消息并入队记忆任务
   （§C V62 / V25）。

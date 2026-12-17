@@ -296,7 +296,7 @@ def _rows_as_dicts(
 
 def _fetch_export_tables(cfg: Settings) -> dict[str, list[dict[str, Any]]]:
     try:
-        conn = psycopg.connect(_conninfo(cfg.database_url))
+        conn = psycopg.connect(_conninfo(cfg.database_url), connect_timeout=10)
     except Exception as exc:
         logger.warning("JSON 导出连接失败：%s", type(exc).__name__)
         raise BackupError(f"JSON 导出连接失败：{type(exc).__name__}") from exc
@@ -383,6 +383,10 @@ def _run_backup_sync(
 ) -> BackupReport:
     if trigger not in ("manual", "startup"):
         raise ValueError(f"未知 trigger：{trigger}")
+    if cfg.backup_keep_days < 0 or cfg.backup_keep_recent < 0:
+        raise ValueError("BACKUP_KEEP_DAYS 与 BACKUP_KEEP_RECENT 必须 >= 0")
+    if cfg.backup_keep_days == 0 and cfg.backup_keep_recent == 0:
+        raise ValueError("保留策略不能同时为 0（会立即删除新备份）")
     backup_dir = _resolve_backup_dir(cfg.backup_dir)
     now = datetime.now()
     timestamp = now.strftime(BACKUP_TIMESTAMP_FORMAT)
