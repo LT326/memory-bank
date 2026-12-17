@@ -543,3 +543,20 @@ passed=True
 ### 结论
 
 - T6.6 验收命令与期望输出满足（默认合成夹具 dump 38,825 bytes，恢复各表行数与备份前一致、alembic head=0007、chunk 111=111、fact 105=active 105、eval diff 0 且两份 JSON 逐字节相同、7 回归全 PASS、临时资源清理完成、正式库与正式 collection 前后零改动），审计 P1/P2 已修复，提交后复核。
+
+## §T7.1 公开仓库与推送前审计（T7.1）
+
+- 时间：2026-12-17；工作目录 `E:\Memory_Bank`
+- 用户确认：明确指示"开始7.1 你push吧 但是push前先审计一下 不要让我的信息泄露了"；另确认 `backend/app/main.py` 的用户阅读注释直接提交（`b2d2f3d docs(memory): add reading note for FastAPI app creation`，仅规范 `# ` 空格，内容不变）
+- 公开前审计（全部只读，未找到真实密钥/个人身份信息）：
+  - 跟踪文件与全历史文件名：仅 `.env.example` 命中 `.env` 检查；`git log --all --oneline -- .env` 为空；无 `data/`、`*.dump`、`.env`、私钥文件进入过历史；`.env` 与 `data/backups/*.dump` 均被 `.gitignore` 忽略
+  - git 身份：`git log --all --format='%an <%ae> | %cn <%ce>' | sort -u` 唯一为 `LT326 <LT326@users.noreply.github.com>`；仅 `refs/heads/main`，无标签
+  - 实际密钥比对（不打印值）：读取本地 `.env` 的 `DEEPSEEK_API_KEY` / `DASHSCOPE_API_KEY` / `POSTGRES_PASSWORD` / `MB_APP_PASSWORD` / `DATABASE_URL` 中口令，在全部 103 个提交的 462 个唯一 blob 中精确查找 → **NONE**（0 命中）
+  - 个人信息模式扫描（全部历史 blob）：无 `C:\Users\*` / `C:/Users/*` / `/home/*/` 本机用户路径、无主机名/用户名命中、无中国身份证号；邮箱仅 `test@example.com`（单测占位）与 `i@izs.me`（`package-lock.json` 的 npm 公开作者）；手机号仅 `13800138000`（单测占位，`uv.lock` 中 `17032264085` 为版本串误报）
+  - 密钥模式扫描：`sk-probe-invalid-key`（`smoke_test.py` 探针故意置无效 Key）与 `sk-secret-123456`（`test_health.py` 脱敏单测占位）、`.env.example` 的 `sk-your-deepseek-key`/`sk-your-dashscope-key`/`CHANGE_ME` 均为占位符；无真实 `sk-*`/GitHub token/AWS key/私钥/JWT/Bearer
+  - gitleaks v8.30.1（官方 windows_x64 版本，临时目录运行）`gitleaks git E:/Memory_Bank --log-opts="--all" --redact --verbose --report-format json --report-path ...`：`103 commits scanned. scanned ~2220641 bytes (2.22 MB) in 874ms`、`no leaks found`、退出码 0、报告 `[]`
+  - 已存在文档中的 `E:\Memory_Bank` 为项目通用的盘符/目录写法（无用户名、主机名或账号信息），保留不动
+- 建库与推送（用户确认后执行）：
+  - `gh repo create LT326/memory-bank --public --description "Memory Bank：三层记忆 + 混合检索的长期陪伴型 AI（FastAPI / Vue3 / PostgreSQL / Milvus）"` → `https://github.com/LT326/memory-bank`
+  - `git remote add origin https://github.com/LT326/memory-bank.git`；`git push -u origin main`（HTTPS + gh 凭据，未打印 token）
+  - 校验：`gh repo view LT326/memory-bank --json nameWithOwner,visibility,defaultBranchRef,url` → `{"defaultBranchRef":{"name":"main"},"nameWithOwner":"LT326/memory-bank","url":"https://github.com/LT326/memory-bank","visibility":"PUBLIC"}`；推送 HEAD `b2d2f3dab38dc1040baf98e28a8db86ad57d5842` 与 `git ls-remote origin refs/heads/main` 一致（提交数 104）
