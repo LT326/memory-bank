@@ -33,16 +33,16 @@ jobs:
       - name: Sync dependencies
         run: uv sync --frozen
       - name: Ruff check
-        run: uv run ruff check .
+        run: uv run --frozen ruff check .
       - name: Ruff format check
-        run: uv run ruff format --check .
+        run: uv run --frozen ruff format --check .
       - name: Verify mypy tool (fail if unavailable)
-        run: uv run --with mypy==1.18.2 mypy --version
+        run: uv run --frozen --with mypy==1.18.2 mypy --version
       - name: Mypy (advisory)
         shell: bash
         run: |
           set +e
-          uv run --with mypy==1.18.2 mypy app > mypy.log 2>&1
+          uv run --frozen --with mypy==1.18.2 mypy app > mypy.log 2>&1
           status=$?
           set -e
           cat mypy.log
@@ -58,4 +58,4 @@ jobs:
           fi
           echo "mypy advisory exit=$status (0=clean, 1=type errors, non-blocking)"
       - name: Pytest
-        run: uv run pytest -q
+        run: uv run --frozen pytest -q
