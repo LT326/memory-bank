@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 
@@ -44,6 +45,15 @@ class FakeClient:
 def _patch_client(monkeypatch: pytest.MonkeyPatch, drop: int = 0) -> FakeClient:
     client = FakeClient(drop)
     monkeypatch.setattr(embedding, "make_dashscope_client", lambda cfg: client)
+    monkeypatch.setattr(
+        embedding,
+        "get_settings",
+        lambda: SimpleNamespace(
+            embedding_batch_size=10,
+            embedding_model="test-embedding",
+            embedding_dim=4,
+        ),
+    )
     return client
 
 
