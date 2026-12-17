@@ -109,24 +109,65 @@ def test_injection_curve_cap_and_growth():
 
 def test_summary_bounds_ok_and_failures():
     versions = [
-        {"version": 1, "text": "话题：猫\n未决事项：无\n情绪基调：轻松"},
-        {"version": 2, "text": "话题：狗\n未决事项：吃饭\n情绪基调：平静"},
+        {
+            "version": 1,
+            "text": "话题：猫\n未决事项：无\n情绪基调：轻松",
+            "actual_completion_tokens": 120,
+        },
+        {
+            "version": 2,
+            "text": "话题：狗\n未决事项：吃饭\n情绪基调：平静",
+            "actual_completion_tokens": 80,
+        },
     ]
     report = soak.evaluate_summary_versions(versions, max_tokens=400, overlap_cap=0.9)
     assert report["passed"] and report["n_versions"] == 2
-    assert report["max_tokens"] <= 400
+    assert report["max_actual_completion_tokens"] == 120
 
-    too_long = [{"version": 1, "text": "字" * 401}]
-    assert not soak.evaluate_summary_versions(too_long, max_tokens=400)["passed"]
+    # V74(a)：保守估计可超过 400（仅诊断），真实 completion_tokens ≤ 400 即通过
+    conservative_over = [
+        {
+            "version": 1,
+            "text": "字" * 430,
+            "actual_completion_tokens": 350,
+        }
+    ]
+    report = soak.evaluate_summary_versions(
+        conservative_over, max_tokens=400, overlap_cap=0.9
+    )
+    assert report["passed"]
+    assert report["max_estimate_tokens_diagnostic"] == 430
+    assert report["max_actual_completion_tokens"] == 350
 
-    repeated = [{"version": i, "text": "完全相同"} for i in (1, 2, 3)]
+    too_long = [{"version": 1, "text": "短文本", "actual_completion_tokens": 401}]
+    report = soak.evaluate_summary_versions(too_long, max_tokens=400)
+    assert not report["passed"]
+    assert any("实际 completion_tokens" in issue for issue in report["issues"])
+
+    missing_actual = [{"version": 1, "text": "短文本"}]
+    report = soak.evaluate_summary_versions(missing_actual, max_tokens=400)
+    assert not report["passed"]
+    assert any("缺少实际 completion_tokens" in issue for issue in report["issues"])
+
+    repeated = [
+        {"version": i, "text": "完全相同", "actual_completion_tokens": 100}
+        for i in (1, 2, 3)
+    ]
     report = soak.evaluate_summary_versions(repeated, max_tokens=400, overlap_cap=0.9)
     assert not report["passed"]
     assert any("连续" in issue for issue in report["issues"])
 
     high_overlap = [
-        {"version": 1, "text": "话题：小红书旅行计划"},
-        {"version": 2, "text": "话题：小红书旅行计划呀"},
+        {
+            "version": 1,
+            "text": "话题：小红书旅行计划",
+            "actual_completion_tokens": 50,
+        },
+        {
+            "version": 2,
+            "text": "话题：小红书旅行计划呀",
+            "actual_completion_tokens": 60,
+        },
     ]
     report = soak.evaluate_summary_versions(
         high_overlap, max_tokens=400, overlap_cap=0.5

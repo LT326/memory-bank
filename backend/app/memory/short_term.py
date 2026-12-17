@@ -252,14 +252,31 @@ async def _generate_summary(
             except Exception as exc:
                 logger.warning("summarize 调用失败：%s", type(exc).__name__)
                 raise SummarizeError("summarize LLM call failed") from exc
-            usage_meter.record_usage(
-                "summarize", cfg.deepseek_aux_model, getattr(response, "usage", None)
-            )
             if not response.choices:
+                usage_meter.record_usage(
+                    "summarize",
+                    cfg.deepseek_aux_model,
+                    getattr(response, "usage", None),
+                    meta={
+                        "version": version,
+                        "attempt": attempt,
+                        "finish_reason": None,
+                    },
+                )
                 continue
             choice = response.choices[0]
             content = choice.message.content or ""
             usage = getattr(response, "usage", None)
+            usage_meter.record_usage(
+                "summarize",
+                cfg.deepseek_aux_model,
+                usage,
+                meta={
+                    "version": version,
+                    "attempt": attempt,
+                    "finish_reason": choice.finish_reason,
+                },
+            )
             details = getattr(usage, "completion_tokens_details", None)
             reasoning_tokens = (
                 getattr(details, "reasoning_tokens", None) if details else None

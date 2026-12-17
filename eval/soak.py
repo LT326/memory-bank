@@ -360,19 +360,33 @@ def evaluate_summary_versions(
     overlap_cap: float = SOAK_SUMMARY_OVERLAP_CAP,
     identical_max: int = SOAK_IDENTICAL_VERSION_MAX,
 ) -> dict[str, Any]:
+    """V74(a)：长度用真实模型 completion_tokens 判定；保守估计仅作诊断展示。"""
     ordered = sorted(versions, key=lambda item: int(item["version"]))
     issues: list[str] = []
-    lengths: list[int] = []
+    actual_lengths: list[int] = []
+    estimate_lengths: list[int] = []
     overlaps: list[float] = []
     previous_text: str | None = None
     identical_streak = 0
     details: list[dict[str, Any]] = []
     for item in ordered:
         text = str(item.get("text", ""))
-        length = estimate_tokens(text)
-        lengths.append(length)
-        if length > max_tokens:
-            issues.append(f"summary v{item['version']} 长度 {length} > {max_tokens}")
+        estimate_length = estimate_tokens(text)
+        estimate_lengths.append(estimate_length)
+        actual_tokens = item.get("actual_completion_tokens")
+        if actual_tokens is None:
+            issues.append(
+                f"summary v{item['version']} 缺少实际 completion_tokens（usage 埋点未匹配）"
+            )
+            actual_length = None
+        else:
+            actual_length = int(actual_tokens)
+            actual_lengths.append(actual_length)
+            if actual_length > max_tokens:
+                issues.append(
+                    f"summary v{item['version']} 实际 completion_tokens "
+                    f"{actual_length} > {max_tokens}"
+                )
         overlap = summary_overlap(previous_text or "", text) if previous_text else 0.0
         if previous_text is not None:
             overlaps.append(overlap)
@@ -391,7 +405,8 @@ def evaluate_summary_versions(
         details.append(
             {
                 "version": int(item["version"]),
-                "tokens": length,
+                "actual_completion_tokens": actual_length,
+                "estimate_tokens_diagnostic": estimate_length,
                 "overlap": overlap,
                 "stale": bool(item.get("stale", False)),
             }
@@ -399,8 +414,11 @@ def evaluate_summary_versions(
         previous_text = text
     return {
         "n_versions": len(ordered),
-        "max_tokens": max(lengths) if lengths else 0,
-        "min_tokens": min(lengths) if lengths else 0,
+        "max_actual_completion_tokens": max(actual_lengths) if actual_lengths else 0,
+        "min_actual_completion_tokens": min(actual_lengths) if actual_lengths else 0,
+        "max_estimate_tokens_diagnostic": max(estimate_lengths)
+        if estimate_lengths
+        else 0,
         "max_overlap": max(overlaps) if overlaps else 0.0,
         "identical_max": identical_max,
         "details": details,
@@ -871,16 +889,21 @@ async def _check_recovery_state(
 
 
 async def _collect_summary_snapshot(
-    session_id: int, previous_versions: list[dict[str, Any]]
+    session_id: int,
+    previous_versions: list[dict[str, Any]],
+    completion_by_version: dict[int, int],
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
     versions = await _load_summary_versions(session_id)
+    for item in versions:
+        item["actual_completion_tokens"] = completion_by_version.get(item["version"])
     if len(versions) > len(previous_versions):
         new_versions = versions[len(previous_versions) :]
         previous_text = previous_versions[-1]["text"] if previous_versions else ""
         latest = new_versions[-1]
         latest_info = {
             "version": latest["version"],
-            "tokens": estimate_tokens(latest["text"]),
+            "actual_completion_tokens": latest.get("actual_completion_tokens"),
+            "estimate_tokens_diagnostic": estimate_tokens(latest["text"]),
             "overlap": (
                 summary_overlap(previous_text, latest["text"]) if previous_text else 0.0
             ),
@@ -968,7 +991,10 @@ def format_soak_report(result: dict[str, Any]) -> str:
     for round_info in result["rounds"]:
         summary = round_info.get("summary")
         summary_text = (
-            f"summary=v{summary['version']}({summary['tokens']}t,ov={summary['overlap']:.3f})"
+            f"summary=v{summary['version']}("
+            f"actual={summary['actual_completion_tokens']}t,"
+            f"est={summary['estimate_tokens_diagnostic']}t,"
+            f"ov={summary['overlap']:.3f})"
             if summary
             else "summary=-"
         )
@@ -991,14 +1017,19 @@ def format_soak_report(result: dict[str, Any]) -> str:
     )
     summary_report = result["summary_bounds"]
     lines.append(
-        f"摘要界：versions={summary_report['n_versions']} "
-        f"max_tokens={summary_report['max_tokens']}（≤400） "
+        f"摘要界（V74(a)）：versions={summary_report['n_versions']} "
+        f"max_actual_completion_tokens="
+        f"{summary_report['max_actual_completion_tokens']}（≤400） "
+        f"max_estimate_tokens_diagnostic="
+        f"{summary_report['max_estimate_tokens_diagnostic']}（保守估计仅诊断） "
         f"max_bigram_overlap={summary_report['max_overlap']:.3f}"
         f"（≤{SOAK_SUMMARY_OVERLAP_CAP}） passed={summary_report['passed']}"
     )
     for detail in summary_report["details"]:
         lines.append(
-            f"  v{detail['version']}: tokens={detail['tokens']} "
+            f"  v{detail['version']}: actual_completion_tokens="
+            f"{detail['actual_completion_tokens']} "
+            f"estimate_diagnostic={detail['estimate_tokens_diagnostic']} "
             f"overlap={detail['overlap']:.3f} stale={detail['stale']}"
         )
     recovery = result.get("recovery") or {}
@@ -1075,6 +1106,7 @@ async def run_soak(turns: int = 60, *, kill_at: int | None = 30) -> dict[str, An
     cleanup_results: dict[str, dict[str, int]] = {}
     rounds: list[dict[str, Any]] = []
     summary_versions: list[dict[str, Any]] = []
+    summary_completion_by_version: dict[int, int] = {}
     usage_count = 0
     all_usage_entries: list[dict[str, Any]] = []
     failures: list[str] = []
@@ -1219,9 +1251,20 @@ async def run_soak(turns: int = 60, *, kill_at: int | None = 30) -> dict[str, An
 
             new_entries, usage_count = _read_usage_entries(usage_log_path, usage_count)
             all_usage_entries.extend(new_entries)
+            for entry in new_entries:
+                if entry.get("kind") != "summarize":
+                    continue
+                meta = entry.get("meta") or {}
+                version = meta.get("version")
+                if isinstance(version, int):
+                    completion_tokens = int(entry.get("completion_tokens") or 0)
+                    summary_completion_by_version[version] = max(
+                        summary_completion_by_version.get(version, 0),
+                        completion_tokens,
+                    )
             round_usage = _summarize_usage(new_entries)
             summary_versions, latest_summary = await _collect_summary_snapshot(
-                session_id, summary_versions
+                session_id, summary_versions, summary_completion_by_version
             )
             rounds.append(
                 {

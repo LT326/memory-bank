@@ -398,52 +398,52 @@ DETAIL:  Only roles with the SUPERUSER attribute may change the SUPERUSER attrib
 - full / pinned-only retrieval_any hit@1=0.800 / hit@k(5)=1.000（n=10）；V40 0/34；V42 1/1
 - 清理残留全 0；persona_unchanged=True；job_failure_count=0；heldout 不参与拟合与判定（LLM 抽取有轻微波动，另一次运行 `20261217-132348` 抽取 fp=1、profile hit@k=0.833、V40 0/36）
 
-## §T6.4 60 轮 soak 基线（T6.4，首跑，V74 待裁决）
+## §T6.4 60 轮 soak 压测（T6.4，最终通过运行）
 
 - 时间：2026-12-17；命令（`backend/`）：`uv run python ../eval/soak.py --turns 60 --kill-at 30`
-- 运行 ID `20261217-140824`；原始结果：`data/eval/20261217-140824-soak.json`
-- 结论：**基线未通过**——注入曲线（修正平台判据后）与 kill/重启、验收 1–5、成本、清理均通过；**摘要长度 v9=432 / v14=436（保守估计）>400，按卡片停下登记 §C V74 待裁决**；`SOAK_INJECT_TOKEN_CAP` 已按基线峰值固化 `1187`
+- 最终运行 ID `20261217-143451`；原始结果：`data/eval/20261217-143451-soak.json`；**passed=True**
+- 前序基线运行 `20261217-140824`（raw `data/eval/20261217-140824-soak.json`）：暴露摘要保守估计红线，登记 §C V74，按用户裁决选 (a) 修正后产出最终通过结果
 
 ### 注入 token 曲线（V6/V73）
 
-- 快照口径：`inject_tokens = estimate_tokens(system 各段) + estimate_tokens(date_reminder)`，由 `/api/debug/last-turn` 每轮快照计量；同时记录 `prompt_tokens`（主聊天 usage）
-- 基线关键点：R01=96、R10=286、R30=558、R41=989（峰值）、R60=934；主聊天 `prompt_tokens` 约 97→981
-- 分段构成（R41 峰值，字符数）：persona 45 + pinned_profile 42 + profile 109 + reflection 160 + summary 461 + recalls 227 + conflict_priority 50；profile/摘要/反思/召回均有上界，非无界增长（1–30 轮的较低峰值来自摘要/反思尚未进入稳态）
-- 平台判据（V73 修正）：31–45 段峰值 989 / 中位 839，46–60 段峰值 934 / 中位 830；peak_growth=0.944、median_growth=0.989（均 ≤1.2）→ `growth_ok=True`
-- 上限固化：`SOAK_INJECT_TOKEN_CAP = ceil(989 × 1.2) = 1187`，`cap_ok=True`
+- 口径：`inject_tokens = estimate_tokens(system 各段) + estimate_tokens(date_reminder)`，由 `/api/debug/last-turn` 每轮快照计量；同步打印主聊天 `prompt_tokens`
+- 最终运行关键点：R01=96、R10=223、R30=391、R60=654，峰值 865；主聊天 `prompt_tokens` 97→751
+- 平台判据（V73）：31–45 段峰值 757 / 中位 439，46–60 段峰值 865 / 中位约 518；peak_growth=1.143、median_growth=1.177（均 ≤1.2）→ `growth_ok=True`
+- 上限固化：基线 `20261217-140824` 峰值 989 → `SOAK_INJECT_TOKEN_CAP = ceil(989 × 1.2) = 1187`；最终运行 `peak=865 ≤ 1187` → `cap_ok=True`
 
 ### 第 30 轮 kill/重启（不丢不重）
 
-- 被杀时 job 状态：turn30 四个 stage（embed/extract/resolve/fact_index，job 5192–5195）均为 `pending`（chat done 后立即 kill）
-- 重启后端并等待队列排空：`recovery_seconds=10.44s`；所有 job 最终 `done`
-- 恢复一致性断言 PASS：PG chunks 无重复 `(turn_id, seq)`、PG chunks 数 = Milvus chunk 实体数、active facts 无重复三元组、Milvus fact 数 = PG active facts 数、single 谓词每 `(subject,predicate)` ≤1 条 active、turn30 预期事实（`likes 麻辣火锅`、`likes 牛油锅底`）均在 active 且未多抽
-- 第 31–60 轮继续正常完成，最终 history 轮数 = 60
+- 被杀时 job 状态：turn30 四个 stage（embed 5454 / extract 5455 / resolve 5456 / fact_index 5457）均为 `pending`；`_stop_backend` 强杀后同端口重启（`JOB_HEARTBEAT_TIMEOUT_SEC=120` 等待上限 240s）
+- 恢复耗时 `recovery_seconds=5.97s`；所有 job 最终 `done`，无 failed/partial
+- 恢复一致性断言 PASS：PG chunks 无重复 `(turn_id, seq)`、PG chunks 数 = Milvus chunk 实体数、active facts 无重复三元组、Milvus fact 数 = PG active facts 数、single 谓词每 `(subject,predicate)` ≤1 条 active、turn30 预期事实（`likes 麻辣火锅`、`likes 牛油锅底`）均在 active 且未多抽；第 31–60 轮继续完成，最终 history 轮数=60
 
-### 摘要长度与重复度（V74）
+### 摘要长度与重复度（V74(a)）
 
-- 共 14 版摘要：保守估计最大 **436（v14）**，v9=432，均 **> 400** → FAIL；其余 12 版 ≤ 368
-- 相邻版本字符 bigram 重合率最大 **0.868**（≤0.9）；无连续 3 版完全一致
-- 诊断：摘要调用已带 `max_tokens=SUMMARY_MAX_TOKENS(400)`（API 侧实际 completion tokens 受 400 限制），但 `estimate_tokens` 采用“CJK 1 字=1 token + ASCII 词”的保守上界，对中文会高估；按卡片基线超限规则不自行放宽，登记 §C V74 待裁决
+- 14 版摘要：**真实模型 `completion_tokens` 最大 214（≤400）**；保守 `estimate_tokens` 最大 297（仅诊断展示，不再判定失败）
+- 相邻版本字符 bigram 重合率最大 **0.878（≤0.9）**；无连续 3 版完全一致；全部版本 stale=False
+- 各版（version actual_completion_tokens / estimate_diagnostic / overlap）：v1 61/87/0.000、v2 85/123/0.513、v3 106/151/0.625、v4 60/76/0.545、v5 96/131/0.344、v6 60/81/0.397、v7 121/163/0.451、v8 85/116/0.278、v9 84/123/0.458、v10 151/203/0.204、v11 193/263/0.798、v12 214/297/0.878、v13 69/98/0.313、v14 92/128/0.535
+- V74(a) 实现：`usage_meter` 记录 summarize 调用 `meta.version`（`short_term._generate_summary`），`soak` 按版本号关联实际 `completion_tokens` 并断言 ≤ `SUMMARY_MAX_TOKENS(400)`；同时保留 `estimate_tokens` 诊断输出
 
 ### 验收 1–5 关键状态断言（全部 PASS）
 
-- 验收 1 跨轮记忆：required_active=7/7（林澄 / 猫毛 / 香蕉 / 麻辣火锅 / 牛油锅底 / 红茶 / 苦瓜），forbidden 旧事实（草莓 / 绿茶 / 花生）均不在 active
+- 验收 1 跨轮记忆：active required=7/7（林澄 / 猫毛 / 香蕉 / 麻辣火锅 / 牛油锅底 / 红茶 / 苦瓜），forbidden 旧事实（草莓 / 绿茶 / 花生）均不在 active
 - 验收 2 否定不复活：active 无 `likes 草莓`；manual search「草莓」命中带 `⚠️ 该轮部分信息已被用户后续否认/更新` 标注的 chunk（第 9 轮原文）
 - 验收 3 情景召回：search「雾港旧梦」命中电影 chunk、search「渝火巷」命中火锅店 chunk（均 top-k selected）
-- 验收 4 精准名词：`SKU-20261208-A7`、`SKU20261208A7`、`Balatro` 三种查询均命中对应 chunk（订单号带/不带连字符同一 chunk）
+- 验收 4 精准名词：`SKU-20261208-A7`、`SKU20261208A7`、`Balatro` 三种查询均命中对应 chunk（订单号两种写法命中同一 chunk）
 - 验收 5 快照：`/api/debug/last-turn` 返回 200 且含 messages/sections/recalls/queries/time_range/deep_thinking=false，system 含「林澄/猫毛/香蕉」
 
 ### 成本记账（V75）
 
-- 采集：`EVAL_USAGE_LOG_PATH` 仅压测开启的只读埋点（`app/usage_meter.py`，无环境变量时完全 no-op），覆盖 `chat_main` + `rewrite/extract/resolve/summarize/reflect`；主聊天流式请求在埋点开启时加 `stream_options.include_usage=true`
+- 采集：`EVAL_USAGE_LOG_PATH` 仅压测开启的只读埋点（`app/usage_meter.py`，未设置时生产 no-op），覆盖 `chat_main` + `rewrite/extract/resolve/summarize/reflect`；压测下主聊天流式请求加 `stream_options.include_usage=true`
 - 60 轮共 203 次调用：`rewrite=60, chat_main=60, extract=60, summarize=14, reflect=8, resolve=1`
-- token：prompt=97,101，completion=7,693；全部落在高峰时段（period=peak）
-- 费用（估算，假设单价 CNY/百万 token：输入 2.0、输出 8.0、缓存命中 0.5；闲时 00:30–08:30 北京时间 5 折；来源标注日期 2026-12-17）：**¥0.2289**
+- token：prompt=94,875，completion=6,681；全部落在高峰时段（period=peak）
+- 费用（估算，假设单价 CNY/百万 token：输入 2.0、输出 8.0、缓存命中 0.5；闲时 00:30–08:30 北京时间 5 折；来源标注日期 2026-12-17）：**¥0.2205**
 
 ### 清理与隔离
 
 - 内置 `finally` 清理 soak session：PG（session 级联 + facts）与 Milvus 实体残留全部为 0；`persona_unchanged=True`；仅使用 `__soak__:<run_id>` 会话，空库/空集合前置检查通过
 
-### 待裁决（§C V74）
+### 基线失败与 V74 修复记录
 
-- 基线摘要保守估计 432/436 >400；候选方案：(a) 摘要长度改用真实模型 `completion_tokens` 校验（API `max_tokens=400` 已强制），保守估计保留为诊断展示——推荐；(b) 调整 `estimate_tokens` 中文系数（如 ~0.65 token/字）后重算长度/注入 cap；(c) 改生产摘要生成做超限重试/截断。裁决后重跑完整 soak（cap 若因 estimator 改变则同步重算）与审计。
+- 首跑 `20261217-140824`：注入曲线（修正平台判据后）、kill/重启、验收 1–5、成本、清理均通过；但摘要保守估计 v9=432/v14=436 >400 触发 V74，按卡片停下未自行放宽。
+- 用户裁决选 V74(a)：摘要长度改用真实模型 `completion_tokens` 校验（API `max_tokens=400` 已强制），保守 `estimate_tokens` 仅作诊断展示；重跑 `20261217-143451` 全部通过。

@@ -49,6 +49,7 @@ def record_usage(
     usage: Any,
     *,
     at: datetime | None = None,
+    meta: dict[str, Any] | None = None,
 ) -> None:
     """记录一次调用 usage；未开启 EVAL_USAGE_LOG_PATH 时零开销直接返回。"""
     path = os.environ.get("EVAL_USAGE_LOG_PATH")
@@ -61,6 +62,8 @@ def record_usage(
         "model": model,
         **_usage_dict(usage),
     }
+    if meta:
+        entry["meta"] = meta
     line = json.dumps(entry, ensure_ascii=False)
     with _LOCK:
         try:
