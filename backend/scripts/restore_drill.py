@@ -7,7 +7,7 @@
 演练流程（默认不触碰正式库 memory_bank 与正式 Milvus collection）：
 1. 若未指定 `--dump`：在临时源库 `memory_bank_drill_<ts>_src` 中灌入 T6.1 dev 语料的
    确定性夹具（无 LLM：turns/messages/facts/summaries/reflections），用容器内 `pg_dump -Fc`
-   导出为 `BACKUP_DIR/memory-bank-<ts>.dump`；记录各表行数为“备份前记录”；
+   导出为 `BACKUP_DIR/drill/memory-bank-drill-<ts>.dump`；记录各表行数为“备份前记录”；
    （若指定 `--dump`：把该 dump 恢复到源副本库作为“备份对应的数据状态”。）
 2. 用临时 collection 从源库重建索引并跑确定性 eval 产出基线（存 `data/eval/`）。
 3. 创建临时目标库 `memory_bank_drill_<ts>_dst`，`pg_restore` 恢复 dump；校验

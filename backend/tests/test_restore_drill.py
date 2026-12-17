@@ -426,3 +426,45 @@ def test_run_restore_drill_exception_path_still_cleans_and_reports(
     err = capsys.readouterr().err
     assert "异常路径清理结果" in err
     assert created[0] in err
+
+
+def test_run_restore_drill_exception_path_reports_cleanup_failure(
+    monkeypatch, tmp_path, capsys
+):
+    import asyncio
+
+    from app import config as app_config
+
+    snapshot = {
+        "counts": {"persona": 1},
+        "live_collection_entities": 0,
+        "eval_or_drill_sessions": 0,
+    }
+    cfg = SimpleNamespace(
+        database_url="postgresql+psycopg://mb_app:p@127.0.0.1:15432/memory_bank",
+        milvus_collection="memory_bank_chunks",
+        backup_dir=str(tmp_path),
+    )
+    monkeypatch.setattr(app_config, "get_settings", lambda: cfg)
+    monkeypatch.setattr(restore_drill, "_snapshot_formal", lambda _cfg: snapshot)
+    monkeypatch.setattr(
+        restore_drill.backup_module, "_resolve_backup_dir", lambda _d: tmp_path
+    )
+    monkeypatch.setattr(restore_drill.eval_metrics, "EVAL_RESULTS_DIR", tmp_path)
+    monkeypatch.setattr(restore_drill, "_create_database", lambda _cfg, _name: None)
+
+    def fail_drop(*args, **kwargs):
+        raise restore_drill.DrillError("drop boom")
+
+    monkeypatch.setattr(restore_drill, "_drop_database", fail_drop)
+
+    def fail_alembic(_url):
+        raise restore_drill.DrillError("alembic boom")
+
+    monkeypatch.setattr(restore_drill, "_run_alembic_upgrade", fail_alembic)
+    with pytest.raises(restore_drill.DrillError, match="alembic boom"):
+        asyncio.run(restore_drill.run_restore_drill())
+    err = capsys.readouterr().err
+    assert "异常路径清理结果" in err
+    assert "error:DrillError" in err
+    assert "异常路径清理失败" in err

@@ -503,7 +503,7 @@ dry-run：未删除任何文件
   - `uv run python scripts/restore_drill.py`
   - `uv run python scripts/restore_drill.py --dump ../data/backups/drill/memory-bank-drill-20261217-170025.dump`（额外验证 `--dump` 分支）
   - `uv run pytest -q`
-- 实现：`backend/scripts/restore_drill.py`（`run_restore_drill` / `DrillReport` / `evaluate_passed` / `diff_json` / `compare_table_counts` / `cleanup_temp_resources` / 确定性夹具与只读确定性 eval）+ `backend/tests/test_restore_drill.py`（17 个纯单测，mock 外部依赖，不读 `.env`/不连服务）
+- 实现：`backend/scripts/restore_drill.py`（`run_restore_drill` / `DrillReport` / `evaluate_passed` / `diff_json` / `compare_table_counts` / `cleanup_temp_resources` / 确定性夹具与只读确定性 eval）+ `backend/tests/test_restore_drill.py`（18 个纯单测，mock 外部依赖，不读 `.env`/不连服务）
 
 ### 默认演练真实输出（run_id=20261217-170025，原样粘贴）
 
@@ -532,7 +532,7 @@ passed=True
 - **确定性 eval（V70 沿用）**：`--eval-only --eval-now <固定时间>` 子进程只读，不调任何 LLM（仅检索 query 向量化调用 DashScope embedding）；输出含表计数、facts/chunks/summaries/reflections 全量状态、逐对话 active facts、43 条 dev query 的召回明细/profile 名次、7 回归断言与汇总指标。为与 T6.2 逐对话隔离状态等价，检索时按 query 所属对话 `session_id` 过滤 Milvus（`_search_path` 的 eval 局部包装），profile 仍读全库 active，`dialogue_states.active_facts` 取证据轮属于该对话的 active facts。基线（temp 源库 + base collection）与恢复后（temp 目标库 + rest collection）逐字段 `diff_json` = 0（两份 JSON 182,263 bytes 逐字节相同）；本次确定性指标摘要：抽取 micro P=1.0/R=.9813（n_expected=107, n_actual=105）、profile hit@1=.0385（1/26）、hit@k=.1538（4/26）、chunk hit@1=.7647/hit@k=1.0（n=17）、V40 dense_miss=1/185、V42 时间解析 4/5=.8；绝对指标因合成全局夹具（profile 全库 active、105 条）与 T6.2 隔离实跑不同，仅用于基线 vs 恢复一致性比对。
 - **隔离与清理**：临时库 `memory_bank_drill_<ts>_src/_dst` 由管理员 `memory_bank` 创建（OWNER `mb_app`），`_create_database`/`_drop_database` 强制校验 `memory_bank_drill_` 前缀且拒绝正式库；临时 collection `memory_bank_chunks_drill_<ts>_base/_rest` 按 `init_milvus` 同 schema 创建；`scripts/rebuild.py --only index` 通过子进程环境变量 `DATABASE_URL`/`MILVUS_COLLECTION` 指向临时资源重建 chunks + active facts；`finally` 先删临时 collection 再 `DROP DATABASE ... WITH (FORCE)`，异常路径仍清理并把清理结果/失败与正式快照输出到 stderr 与 logger。实际清理 4 项全 `dropped`；演练后复查 `pg_database` 无 `memory_bank_drill_%`、Milvus 仅 `memory_bank_chunks`、正式库 `__eval__/__drill__` session 计数 0。
 - **正式零改动**：演练前后 `_snapshot_formal` 快照完全相等（9 表行数 sessions/turns/messages/chunks/facts/summaries/reflections/memory_jobs 全 0、persona=1；正式 collection 实体 0；`__eval__/__drill__` 0），`formal_unchanged=True`。
-- **单测与全量回归**：`tests/test_restore_drill.py` 17 passed（命名、dump 选择/时间戳校验、行数比对、JSON diff、清理顺序与失败继续、live collection 拒绝删除、快照 mock 零改动守卫生效、`evaluate_passed` 聚合、`_run_rebuild` 环境变量覆盖与失败、数据库前缀/正式库拒绝守卫、异常路径仍清理并输出、报告格式化）；全量 `uv run pytest -q`：261 passed, 3 deselected。
+- **单测与全量回归**：`tests/test_restore_drill.py` 18 passed（命名、dump 选择/时间戳校验、行数比对、JSON diff、清理顺序与失败继续、live collection 拒绝删除、快照 mock 零改动守卫生效、`evaluate_passed` 聚合、`_run_rebuild` 环境变量覆盖与失败、数据库前缀/正式库拒绝守卫、异常路径仍清理并输出（含清理失败分支）、报告格式化）；全量 `uv run pytest -q`：262 passed, 3 deselected。
 
 ### 审计修复（独立审计 P1/P2）
 
