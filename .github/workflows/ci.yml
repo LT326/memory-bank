@@ -84,13 +84,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cd "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/bin"
+          cd "$RUNNER_TEMP/bin"
           curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o gitleaks.tar.gz
           echo "${GITLEAKS_SHA256}  gitleaks.tar.gz" | sha256sum -c -
           tar -xzf gitleaks.tar.gz gitleaks
           chmod +x gitleaks
           rm -f gitleaks.tar.gz
-          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: Gitleaks (full history)
         run: gitleaks git --redact --verbose --log-opts="--all"
       - name: Set up uv
@@ -118,7 +119,8 @@ jobs:
         working-directory: backend
         run: |
           # V82 风险接受（2026-12-17 用户裁决）：orjson==3.13.0 是 pymilvus==2.6.18 的传递依赖，
-          # 上游最新版本仍为 3.13.0、4 个 PYSEC 均无修复版本；显式列出，待上游修复后移除并复核。
+          # 上游最新版本仍为 3.13.0、4 个 PYSEC 均无修复版本；本地 Milvus、数据自产，风险可接受。
+          # 显式列出这 4 个 PYSEC，待上游修复后移除并复核。
           uv run --frozen --with "pip-audit==${PIP_AUDIT_VERSION}" pip-audit \
             -r "$RUNNER_TEMP/requirements-audit.txt" \
             --no-deps --disable-pip --vulnerability-service osv \

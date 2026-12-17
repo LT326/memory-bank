@@ -593,3 +593,4 @@ passed=True
   - 首跑 `50076263562`（main@`824a536`）：backend 27s 全绿，security 4s **failure**——`Install gitleaks` 步 `install: 'gitleaks' and '/home/runner/work/_temp/gitleaks' are the same file`（解压后已同目录再 install）；修复 `575430a`（改为 `chmod +x gitleaks`、移除 install）
   - 绿跑 `50076511279`（main@`575430a`）→ **success**：backend 33s 全绿；security 22s 全绿，日志：gitleaks `113 commits scanned`、`no leaks found`；bandit `1.9.4`、`Code scanned: Total lines of code: 14192`、`Low: 23 / Medium: 0 / High: 0`；pip-audit `2.10.1`、`No known vulnerabilities found, 4 ignored`
 - 结论：T7.3 验收命令与期望输出满足；V82 已裁决并落盘（含 orjson 风险接受记录）。
+- 审计收尾（非阻塞建议，已合并入下一次提交）：gitleaks 解压目录改为 `$RUNNER_TEMP/bin` 且只将该子目录加入 `GITHUB_PATH`；workflow 注释补齐"本地 Milvus、数据自产"风险理由；V82 追加 B608 后续项与 win32 环境标记说明。另记：`gitleaks` 日志显示 `113 commits scanned` 而仓库有 114 个提交，差 1 为纯重命名/无内容 diff 的 `bc63871`（gitleaks 只统计有内容变更的提交），非漏扫。
