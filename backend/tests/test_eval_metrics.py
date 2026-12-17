@@ -417,6 +417,162 @@ def test_metrics_are_json_serializable():
     assert json.loads(encoded)["dead_code"]["ratio"] == 1.0
 
 
+def test_distribution_stats():
+    assert metrics.distribution_stats([]) == {
+        "n": 0,
+        "min": None,
+        "median": None,
+        "max": None,
+    }
+    stats = metrics.distribution_stats([0.4, 0.8, 0.6, 0.2])
+    assert stats == {
+        "n": 4,
+        "min": 0.2,
+        "median": pytest.approx(0.5),
+        "max": 0.8,
+    }
+
+
+def test_choose_cosine_floor_separable_and_tie_higher():
+    floor = metrics.choose_cosine_floor([0.7, 0.8], [0.4, 0.5])
+    assert floor == 0.7
+    # 并列 balanced accuracy 时取更高（更保守）阈值
+    overlap_floor = metrics.choose_cosine_floor([0.8, 0.55], [0.6, 0.3])
+    assert overlap_floor == 0.8
+    with pytest.raises(ValueError):
+        metrics.choose_cosine_floor([], [])
+    assert metrics.choose_cosine_floor([], [0.4, 0.5]) == 0.51
+    assert metrics.choose_cosine_floor([0.7], []) == 0.69
+
+
+def test_choose_alpha_prefers_hit_then_current_04_on_tie():
+    grid = {
+        0.3: {"time_hit_at_1": 0.5, "time_chat_regression_pass": True},
+        0.4: {"time_hit_at_1": 0.75, "time_chat_regression_pass": True},
+        0.5: {"time_hit_at_1": 0.75, "time_chat_regression_pass": True},
+    }
+    assert metrics.choose_alpha(grid) == 0.4
+    grid[0.5]["time_hit_at_1"] = 1.0
+    assert metrics.choose_alpha(grid) == 0.5
+    grid[0.5]["time_chat_regression_pass"] = False
+    assert metrics.choose_alpha(grid) == 0.4
+    with pytest.raises(ValueError):
+        metrics.choose_alpha(
+            {0.3: {"time_hit_at_1": 1.0, "time_chat_regression_pass": False}}
+        )
+
+
+def _candidate(
+    pk: int,
+    *,
+    kind: str = "chunk",
+    rrf: float = 0.02,
+    dense: float | None = 0.7,
+    turn_index: int = 1,
+    created_at: int = 100,
+    text: str = "片段",
+) -> dict:
+    return {
+        "pk": pk,
+        "kind": kind,
+        "turn_id": pk,
+        "turn_index": turn_index,
+        "text": text,
+        "created_at": created_at,
+        "rrf": rrf,
+        "dense_cosine": dense,
+        "bm25": 1.0,
+        "paths": ["dense", "sparse"],
+        "annotation": None,
+        "in_time_range": False,
+        "final": rrf,
+        "kept_by_floor": True,
+    }
+
+
+def test_select_topk_floor_alpha_and_time_order():
+    items = [
+        _candidate(1, rrf=0.03, dense=0.8, created_at=100),
+        _candidate(2, rrf=0.025, dense=0.4, created_at=200),
+        _candidate(3, rrf=0.025, dense=None, created_at=150),
+        _candidate(4, rrf=0.02, dense=0.9, created_at=300),
+    ]
+    kept = metrics.select_topk_from_items(
+        items, floor=0.5, alpha=0.0, time_range=None, top_k=5
+    )
+    assert [item["pk"] for item in kept] == [1, 3, 4]
+    assert all(item["kept_by_floor"] for item in kept)
+
+    boosted = metrics.select_topk_from_items(
+        items, floor=None, alpha=0.5, time_range=(140, 160), top_k=2
+    )
+    # pk3 in_range (created 150) -> 0.025*1.5=0.0375 排第 1
+    assert boosted[0]["pk"] == 3
+    assert boosted[0]["in_time_range"] is True
+    assert boosted[0]["final"] == pytest.approx(0.0375)
+    assert len(boosted) == 2
+
+
+def test_recompute_query_result_ranks_chunk_and_fact():
+    chunk_ctx = {
+        "query_id": "q_chunk",
+        "dialogue_id": "D",
+        "split": "dev",
+        "query": "q",
+        "target_kind": "chunk",
+        "expected_turn_ids": [2],
+        "expected_fact": None,
+        "tags": [],
+        "time_range": None,
+        "profile_rank": None,
+        "profile_present": False,
+        "candidates": [
+            _candidate(1, kind="fact", text="用户 喜欢 苹果", turn_index=1),
+            _candidate(2, kind="chunk", turn_index=2),
+        ],
+    }
+    chunk_result = metrics.recompute_query_result(
+        chunk_ctx, floor=None, alpha=0.0, top_k=5
+    )
+    assert chunk_result["chunk_rank"] == 2
+    assert chunk_result["any_rank"] == 2
+
+    rendered = metrics.predicates.render_fact("user", "likes", "香蕉")
+    fact_ctx = {
+        **chunk_ctx,
+        "query_id": "q_fact",
+        "target_kind": "fact",
+        "expected_turn_ids": [1],
+        "expected_fact": {"subject": "user", "predicate": "likes", "object": "香蕉"},
+        "profile_rank": 3,
+        "profile_present": True,
+        "candidates": [
+            _candidate(1, kind="fact", text=rendered, turn_index=1),
+            _candidate(2, kind="chunk", turn_index=2),
+        ],
+    }
+    fact_result = metrics.recompute_query_result(
+        fact_ctx, floor=None, alpha=0.0, top_k=5
+    )
+    assert fact_result["any_rank"] == 1
+    assert fact_result["profile_rank"] == 3
+
+
+def test_update_env_field_preserves_other_lines(tmp_path):
+    env = tmp_path / ".env"
+    env.write_text(
+        "SECRET=keepme\nRETRIEVE_COSINE_FLOOR=\nTIME_BOOST_ALPHA=0.4\n",
+        encoding="utf-8",
+    )
+    old, replaced = metrics._update_env_field(env, "RETRIEVE_COSINE_FLOOR", "0.62")
+    assert old == "" and replaced is True
+    assert metrics._read_env_field(env, "RETRIEVE_COSINE_FLOOR") == "0.62"
+    text = env.read_text(encoding="utf-8")
+    assert "SECRET=keepme" in text
+    assert "TIME_BOOST_ALPHA=0.4" in text
+    assert text.count("RETRIEVE_COSINE_FLOOR=") == 1
+
+
 def test_false_memory_violations_only_count_active():
     rows = [
         (1, "user", "likes", "苹果", "active", 10),

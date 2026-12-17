@@ -331,3 +331,52 @@ DETAIL:  Only roles with the SUPERUSER attribute may change the SUPERUSER attrib
 
 - T6.2 评测驱动、指标、隔离清理、8 个死代码机制、V42/V43 实测全部通过并留有原始 JSON；V78 已按用户裁决修复并复跑通过。
 - §C V79 已关闭：T6.1 标注与 D11#8 语料已按用户裁决更新，最终运行 `20261216-162221` 剩余 fp/fn 为 LLM 抽取波动本身。
+
+## §S7 dense 余弦分布（T6.3，dev 查询候选池）
+
+- 时间：2026-12-17；运行 ID `20261217-131013`；命令（`backend/`）：`uv run python ../eval/metrics.py --calibrate --split dev`
+- 原始结果：`data/eval/20261217-131013-calibrate-dev.json`
+- 采集口径：仅 `split="dev"` 的 43 条查询；按标注判定候选相关/不相关；`dense_cosine=None` 单列 `dense=miss` 不计入分布
+
+| 样本 | n | min | median | max |
+|---|---|---|---|---|
+| 相关 | 70 | 0.3416 | 0.6644 | 0.8411 |
+| 不相关 | 401 | 0.1263 | 0.3600 | 0.8970 |
+
+- `dense=miss`：总计 7（相关 0 / 不相关 7）
+- 分界候选区：`min_相关=0.3416`、`max_不相关=0.8970`，两类**高度重叠**
+- 按 V72 规则（最大化 balanced accuracy、并列取更高阈值、四舍五入 2 位）选出：**`RETRIEVE_COSINE_FLOOR = 0.53`**
+- 该阈值与硬回归冲突（见 §T6.3），**未写入** `.env` / `.env.example`，停在 §C V72 等待裁决
+
+## §T6.3 COSINE_FLOOR 与 α 标定（标定冲突，未写回配置）
+
+- 运行 ID `20261217-131013`；`status=conflict`；`.env` 与 `.env.example` 保持原值（floor 留空、alpha=0.4）
+
+### α 网格（floor 暂按 0.53 评估）
+
+| α | 时间类 hit@1 | hit@k(5) | n | time_chat_regression |
+|---|---|---|---|---|
+| 0.3 | 1.000 | 1.000 | 5 | PASS |
+| 0.4 | 1.000 | 1.000 | 5 | PASS |
+| 0.5 | 1.000 | 1.000 | 5 | PASS |
+
+- 按规则取 hit@1 最高且回归 PASS；三者并列，并列优先保持当前值 → **选定 α=0.4（旧值=0.4）**
+
+### 标定参数下的红线验证
+
+| 检查 | 结果 |
+|---|---|
+| 7 条回归断言 | **FAIL**：`soft_delete_chunk_annotation` 6 条中 2 条失败（`d02_apple_chunk`、`d09_old_city` target_annotation=None）；其余 6 条 PASS |
+| COSINE_FLOOR 开/关差异比例 | 0.953（> 0） |
+| TIME_BOOST_ALPHA 开/关差异比例（0.4 vs 0） | **0.000**（FAIL：43 条 dev 查询最终 top-k pk 列表全部相同） |
+| 标定前后 top-k 变化比例 | 0.953 |
+| V40 标定后 dense=miss 进入 top-5 | 4/112 = 0.036 |
+| V42 时间解析命中率 | 4/5 = 0.800 |
+| V43 订单号/标识符 | 两种订单号写法均 chunk_rank=1 / dense_hit=True（hit@1 PASS）；Balatro rank=1 |
+| 清理/隔离 | 全部残留 0；persona_unchanged=True；job_failure_count=0 |
+
+### 冲突根因与待裁决（§C V72）
+
+1. **floor 0.53 误杀硬回归目标**：`d02_apple_chunk`（查询「苹果」）与 `d09_old_city`（查询「我搬到锦城之前住在哪里」）目标 chunk 的 dense 余弦低于 0.53，被门槛过滤出 top-5，导致 chunk 无标注/不在 top-5；balanced accuracy 最优阈值在两类重叠分布中牺牲了部分相关候选。
+2. **floor 0.53 下 α 机制变死代码**：T6.2 在 `floor=None` 时 α 开/关差异为 2/43（`d01_time_sister`、`d11_time_mother` 排序变化）；加入 0.53 门槛后差异降为 0/43，时间加分不再改变任何 dev 查询的最终 top-k。
+3. 因此标定结果**不写回配置**；待裁决方向：(a) 约束可行域后再最大化 balanced accuracy（要求所有回归/V43 PASS 且 α 开/关差异 > 0；例如 threshold ≤ 回归关键相关候选的最小余弦）——推荐；(b) 保持 floor 留空并记录门槛暂不启用；(c) 其他（改冻结设计/加豁免，不推荐）。

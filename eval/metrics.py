@@ -31,8 +31,10 @@ precision/recall、误记率、profile/chunk 两路径 hit@1/hit@k、no-profile-
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import re
+import statistics
 import sys
 from collections import Counter, defaultdict
 from collections.abc import Sequence
@@ -1067,6 +1069,202 @@ def dead_code_report(
     }
 
 
+def distribution_stats(scores: Sequence[float]) -> dict[str, Any]:
+    values = list(scores)
+    if not values:
+        return {"n": 0, "min": None, "median": None, "max": None}
+    ordered = sorted(values)
+    return {
+        "n": len(ordered),
+        "min": ordered[0],
+        "median": statistics.median(ordered),
+        "max": ordered[-1],
+    }
+
+
+def choose_cosine_floor(
+    relevant_scores: Sequence[float], irrelevant_scores: Sequence[float]
+) -> float:
+    """V72：以 dev 两类 dense 余弦分布选门槛（最大化 balanced accuracy，并列取更高阈值）。"""
+    relevant = list(relevant_scores)
+    irrelevant = list(irrelevant_scores)
+    if not relevant and not irrelevant:
+        raise ValueError("相关与不相关余弦样本均为空，无法标定 COSINE_FLOOR")
+    if not irrelevant:
+        return round(max(0.0, min(relevant) - 0.01), 2)
+    if not relevant:
+        return round(min(1.0, max(irrelevant) + 0.01), 2)
+    values = sorted(set(relevant) | set(irrelevant))
+    candidates: set[float] = set()
+    rounded_values = {round(value, 2) for value in values}
+    for value in rounded_values:
+        candidates.update({round(value - 0.01, 2), value, round(value + 0.01, 2)})
+    for left, right in itertools.pairwise(values):
+        mid = round((left + right) / 2, 2)
+        candidates.update({round(mid - 0.01, 2), mid, round(mid + 0.01, 2)})
+    best_key: tuple[float, float] | None = None
+    best_threshold = 0.0
+    for threshold in sorted(candidates):
+        threshold = min(1.0, max(0.0, float(threshold)))
+        kept_relevant = sum(1 for score in relevant if score >= threshold)
+        blocked_irrelevant = sum(1 for score in irrelevant if score < threshold)
+        balanced = 0.5 * (
+            kept_relevant / len(relevant) + blocked_irrelevant / len(irrelevant)
+        )
+        key = (balanced, threshold)
+        if best_key is None or key > best_key:
+            best_key = key
+            best_threshold = threshold
+    return round(best_threshold, 2)
+
+
+def choose_alpha(dev_results_by_alpha: dict[float, dict[str, Any]]) -> float:
+    """V72：在 time_chat_regression 仍 PASS 的 α 中取时间类 hit@1 最高者；并列优先保持 0.4。"""
+    eligible = [
+        (float(alpha), data)
+        for alpha, data in dev_results_by_alpha.items()
+        if data.get("time_chat_regression_pass")
+    ]
+    if not eligible:
+        raise ValueError("没有满足 time_chat_regression 的 TIME_BOOST_ALPHA 候选")
+
+    def rank(item: tuple[float, dict[str, Any]]) -> tuple[float, int, float]:
+        alpha, data = item
+        return (
+            float(data.get("time_hit_at_1", 0.0)),
+            1 if abs(alpha - 0.4) < 1e-9 else 0,
+            alpha,
+        )
+
+    return max(eligible, key=rank)[0]
+
+
+def select_topk_from_items(
+    items: Sequence[dict[str, Any]],
+    *,
+    floor: float | None,
+    alpha: float,
+    time_range: tuple[int, int] | None,
+    top_k: int,
+) -> list[dict[str, Any]]:
+    """按给定 floor/α 对候选池重排并取 top-k（与 episodic.retrieve 的口径一致）。"""
+    kept: list[dict[str, Any]] = []
+    for item in items:
+        dense_cosine = item.get("dense_cosine")
+        if floor is not None and dense_cosine is not None and dense_cosine < floor:
+            continue
+        created_at = int(item.get("created_at", 0))
+        in_range = bool(
+            time_range is not None and time_range[0] <= created_at <= time_range[1]
+        )
+        copy = dict(item)
+        copy["kept_by_floor"] = True
+        copy["in_time_range"] = in_range
+        copy["final"] = float(item.get("rrf", 0.0)) * (
+            1.0 + alpha * (1.0 if in_range else 0.0)
+        )
+        kept.append(copy)
+    if time_range is None:
+        kept.sort(key=lambda recall: (-recall["final"], -int(recall["created_at"])))
+    else:
+        center = (time_range[0] + time_range[1]) / 2
+        kept.sort(
+            key=lambda recall: (
+                -recall["final"],
+                abs(int(recall["created_at"]) - center),
+            )
+        )
+    return kept[:top_k]
+
+
+def recompute_query_result(
+    query_ctx: dict[str, Any],
+    *,
+    floor: float | None,
+    alpha: float,
+    top_k: int,
+) -> dict[str, Any]:
+    """从候选池按给定配置重算单条查询结果（供标定验证，不访问 DB/Milvus）。"""
+    time_range_raw = query_ctx.get("time_range")
+    time_range = (
+        (int(time_range_raw[0]), int(time_range_raw[1]))
+        if time_range_raw is not None
+        else None
+    )
+    recalls = select_topk_from_items(
+        query_ctx.get("candidates", []),
+        floor=floor,
+        alpha=alpha,
+        time_range=time_range,
+        top_k=top_k,
+    )
+    expected_turns = set(query_ctx.get("expected_turn_ids") or [])
+    expected_fact = query_ctx.get("expected_fact")
+    rendered = (
+        predicates.render_fact(
+            expected_fact["subject"],
+            expected_fact["predicate"],
+            expected_fact["object"],
+        )
+        if expected_fact
+        else None
+    )
+    chunk_rank = None
+    any_rank = None
+    for index, recall in enumerate(recalls, start=1):
+        if recall.get("kind") == "chunk" and recall.get("turn_index") in expected_turns:
+            if chunk_rank is None:
+                chunk_rank = index
+            if any_rank is None:
+                any_rank = index
+        elif (
+            recall.get("kind") == "fact"
+            and rendered is not None
+            and recall.get("text") == rendered
+            and any_rank is None
+        ):
+            any_rank = index
+    return {
+        "query_id": query_ctx["query_id"],
+        "dialogue_id": query_ctx["dialogue_id"],
+        "split": query_ctx["split"],
+        "query": query_ctx["query"],
+        "target_kind": query_ctx["target_kind"],
+        "expected_turn_ids": list(query_ctx.get("expected_turn_ids") or []),
+        "expected_fact": expected_fact,
+        "tags": list(query_ctx.get("tags") or []),
+        "time_range": list(time_range) if time_range is not None else None,
+        "recalls": recalls,
+        "chunk_rank": chunk_rank,
+        "any_rank": any_rank,
+        "profile_rank": query_ctx.get("profile_rank"),
+        "profile_present": bool(query_ctx.get("profile_present")),
+    }
+
+
+def _time_chat_regression_pass(query_results: Sequence[dict[str, Any]]) -> bool:
+    tagged = [
+        item
+        for item in query_results
+        if item.get("split") == "dev"
+        and "time_chat_regression" in (item.get("tags") or [])
+    ]
+    if not tagged:
+        return False
+    for item in tagged:
+        recalls = item.get("recalls") or []
+        if item.get("time_range") is None or not recalls:
+            return False
+        top1 = recalls[0]
+        expected_turns = set(item.get("expected_turn_ids") or [])
+        if not (
+            top1.get("kind") == "chunk"
+            and _recall_dialogue_turn_index(top1) in expected_turns
+        ):
+            return False
+    return True
+
+
 def compute_v42_parse_hit_rate(
     query_labels: Sequence[QueryLabel], now: datetime, *, split: str = "dev"
 ) -> dict[str, Any]:
@@ -1985,6 +2183,31 @@ async def cleanup_eval_session(cfg: Any, session_id: int) -> dict[str, int]:
             close()
 
 
+async def _seed_dialogue_turns(
+    session_id: int, dialogue: Dialogue, eval_now: datetime
+) -> tuple[dict[int, int], list[dict[str, Any]]]:
+    """逐轮写入 turn/messages → 入队 → drain worker（生产链路）。"""
+    from app.memory import jobs, pipeline
+
+    turn_ids_by_index: dict[int, int] = {}
+    offsets = dialogue.turn_day_offsets
+    for turn in dialogue.turns:
+        offset = offsets[turn.turn_index - 1] if offsets is not None else 0
+        created_at = datetime.combine(
+            eval_now.date() + timedelta(days=offset), time(12, 0)
+        ).astimezone()
+        turn_id = await _insert_eval_turn(
+            session_id, turn.turn_index, turn.user, turn.assistant, created_at
+        )
+        turn_ids_by_index[turn.turn_index] = turn_id
+        await jobs.enqueue_turn_jobs(turn_id)
+        await jobs.enqueue_due_cross_turn_jobs(session_id, trigger_turn_id=turn_id)
+        await pipeline.run_worker(drain=True)
+        await _assert_jobs_drained(session_id)
+    job_failures = (await _assert_jobs_drained(session_id))["failed"]
+    return turn_ids_by_index, job_failures
+
+
 async def _prepare_eval_state(cfg: Any) -> dict[str, Any]:
     """清理历史 __eval__ 残留并断言正式库/集合为空；返回原 persona 快照。"""
     from app.clients import make_milvus_client
@@ -2177,7 +2400,7 @@ async def run_eval(
     )
     from app.config import get_settings
     from app.db import close_pool, connection
-    from app.memory import episodic, jobs, pipeline, profile
+    from app.memory import episodic, profile
 
     cfg = get_settings()
     corpus = load_corpus()
@@ -2223,32 +2446,11 @@ async def run_eval(
                     f"{EVAL_TITLE_PREFIX}:{dialogue.dialogue_id}:{run_id}"
                 )
                 try:
-                    turn_ids_by_index: dict[int, int] = {}
-                    offsets = dialogue.turn_day_offsets
-                    for turn in dialogue.turns:
-                        offset = (
-                            offsets[turn.turn_index - 1] if offsets is not None else 0
-                        )
-                        created_at = datetime.combine(
-                            eval_now.date() + timedelta(days=offset), time(12, 0)
-                        ).astimezone()
-                        turn_id = await _insert_eval_turn(
-                            session_id,
-                            turn.turn_index,
-                            turn.user,
-                            turn.assistant,
-                            created_at,
-                        )
-                        turn_ids_by_index[turn.turn_index] = turn_id
-                        await jobs.enqueue_turn_jobs(turn_id)
-                        await jobs.enqueue_due_cross_turn_jobs(
-                            session_id, trigger_turn_id=turn_id
-                        )
-                        await pipeline.run_worker(drain=True)
-                        await _assert_jobs_drained(session_id)
-                    job_failures[dialogue.dialogue_id] = (
-                        await _assert_jobs_drained(session_id)
-                    )["failed"]
+                    (
+                        turn_ids_by_index,
+                        dialogue_job_failures,
+                    ) = await _seed_dialogue_turns(session_id, dialogue, eval_now)
+                    job_failures[dialogue.dialogue_id] = dialogue_job_failures
                     turn_index_by_id = {
                         turn_id: turn_index
                         for turn_index, turn_id in turn_ids_by_index.items()
@@ -2752,13 +2954,575 @@ async def run_eval(
         await close_pool()
 
 
+def _read_env_field(path: Path, field: str) -> str | None:
+    if not path.exists():
+        return None
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        if key.strip() == field:
+            return value.strip()
+    return None
+
+
+def _update_env_field(path: Path, field: str, value: str) -> tuple[str | None, bool]:
+    if not path.exists():
+        return None, False
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    pattern = re.compile(rf"^{re.escape(field)}=(.*)$")
+    old_value: str | None = None
+    replaced = False
+    new_lines: list[str] = []
+    for raw_line in lines:
+        stripped = raw_line.rstrip("\r\n")
+        ending = raw_line[len(stripped) :]
+        match = pattern.match(stripped)
+        if match:
+            old_value = match.group(1).strip()
+            new_lines.append(f"{field}={value}{ending or '\n'}")
+            replaced = True
+        else:
+            new_lines.append(raw_line)
+    if not replaced:
+        if new_lines and not new_lines[-1].endswith(("\n", "\r")):
+            new_lines.append("\n")
+        new_lines.append(f"{field}={value}\n")
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        handle.write("".join(new_lines))
+    return old_value, True
+
+
+async def export_cosine_distribution(split: str = "dev") -> dict[str, Any]:
+    """V72/S7：只在 dev 上采集候选 dense 余弦分布与标定所需候选池（真库/真 LLM）。"""
+    if split != "dev":
+        raise ValueError("S7/参数标定只允许 dev，禁止使用 held-out 调参")
+    from app import prompt
+    from app.clients import close_app_clients, make_app_clients, set_shared_clients
+    from app.config import get_settings
+    from app.db import close_pool, connection
+    from app.memory import episodic
+
+    cfg = get_settings()
+    corpus = load_corpus()
+    fact_labels = load_fact_labels()
+    query_labels = load_query_labels()
+    eval_now = datetime.now().astimezone()
+    run_id = eval_now.strftime("%Y%m%d-%H%M%S")
+    labels_by_dialogue: dict[str, list[FactLabel]] = defaultdict(list)
+    for label in fact_labels:
+        labels_by_dialogue[label.dialogue_id].append(label)
+    queries_by_dialogue: dict[str, list[QueryLabel]] = defaultdict(list)
+    for query in query_labels:
+        if query.split == split:
+            queries_by_dialogue[query.dialogue_id].append(query)
+    selected_dialogues = [d for d in corpus if d.split == split]
+
+    clients = make_app_clients(cfg)
+    set_shared_clients(clients)
+    embedding_cache: dict[str, list[float]] = {}
+    cfg_pool = cfg.model_copy(
+        update={"retrieve_cosine_floor": None, "time_boost_alpha": 0.0}
+    )
+    prepared = await _prepare_eval_state(cfg)
+    persona_before = prepared["persona_snapshot"]
+    relevant_scores: list[float] = []
+    irrelevant_scores: list[float] = []
+    dense_miss = {"total": 0, "relevant": 0, "irrelevant": 0}
+    query_contexts: dict[str, dict[str, Any]] = {}
+    dialogue_states: dict[str, dict[str, Any]] = {}
+    cleanup_residues: dict[str, dict[str, int]] = {}
+    job_failures_all: list[dict[str, Any]] = []
+    try:
+        with _cached_episodic_embeddings(embedding_cache):
+            for dialogue in selected_dialogues:
+                session_id = await _create_eval_session(
+                    f"{EVAL_TITLE_PREFIX}:{dialogue.dialogue_id}:{run_id}"
+                )
+                try:
+                    turn_ids_by_index, job_failures = await _seed_dialogue_turns(
+                        session_id, dialogue, eval_now
+                    )
+                    job_failures_all.extend(job_failures)
+                    turn_index_by_id = {
+                        turn_id: turn_index
+                        for turn_index, turn_id in turn_ids_by_index.items()
+                    }
+                    async with connection() as conn, conn.cursor() as cur:
+                        await cur.execute(
+                            "SELECT id, subject, predicate, object, status, "
+                            "evidence_turn_id FROM facts ORDER BY id"
+                        )
+                        fact_rows_all = await cur.fetchall()
+                        await cur.execute(
+                            "SELECT max(version), "
+                            "bool_or(stale) FILTER (WHERE version = "
+                            "(SELECT max(version) FROM summaries s2 "
+                            "WHERE s2.session_id = s.session_id)) "
+                            "FROM summaries s WHERE session_id = %s",
+                            (session_id,),
+                        )
+                        summary_agg = await cur.fetchone()
+                        await cur.execute(
+                            "SELECT max(version), "
+                            "bool_or(stale) FILTER (WHERE version = "
+                            "(SELECT max(version) FROM reflections r2 "
+                            "WHERE r2.session_id = r.session_id)) "
+                            "FROM reflections r WHERE session_id = %s",
+                            (session_id,),
+                        )
+                        reflection_agg = await cur.fetchone()
+                    active_facts = {
+                        (row[1], row[2], row[3])
+                        for row in fact_rows_all
+                        if row[4] == "active"
+                    }
+                    forbidden_triples = {
+                        (f.subject, f.predicate, f.object)
+                        for label in labels_by_dialogue.get(dialogue.dialogue_id, [])
+                        for f in label.forbidden_facts
+                    }
+                    dialogue_states[dialogue.dialogue_id] = {
+                        "dialogue_id": dialogue.dialogue_id,
+                        "session_id": session_id,
+                        "active_facts": [list(t) for t in sorted(active_facts)],
+                        "forbidden_facts": [list(t) for t in sorted(forbidden_triples)],
+                        "summary_versions": int(summary_agg[0] or 0),
+                        "latest_summary_stale": bool(summary_agg[1] or False),
+                        "reflection_versions": int(reflection_agg[0] or 0),
+                        "latest_reflection_stale": bool(reflection_agg[1] or False),
+                        "job_failures": job_failures,
+                    }
+                    persona = await prompt.load_persona()
+                    persona_text = prompt.render_persona(persona)
+                    recent_turns = [
+                        f"user: {turn.user}\nassistant: {turn.assistant}"
+                        for turn in dialogue.turns[-cfg.rewrite_context_turns :]
+                    ]
+                    for query in queries_by_dialogue.get(dialogue.dialogue_id, []):
+                        rewritten: list[str] | None = None
+                        if "time_expr_llm" in query.tags:
+                            rewritten = await episodic.rewrite_queries(
+                                query.query, recent_turns
+                            )
+                            eval_queries = rewritten or [query.query]
+                        else:
+                            eval_queries = [query.query]
+                        time_range = parse_time_window(query.query, eval_now)
+                        debug = await episodic.debug_search(
+                            eval_queries, time_range=time_range, cfg=cfg_pool
+                        )
+                        candidates: list[dict[str, Any]] = []
+                        for raw_item in debug["items"]:
+                            item = dict(raw_item)
+                            item.pop("selected", None)
+                            item["turn_index"] = turn_index_by_id.get(
+                                int(item["turn_id"])
+                            )
+                            candidates.append(item)
+                        expected_turns = set(query.expected_turn_ids)
+                        expected_fact = (
+                            {
+                                "subject": query.expected_fact.subject,
+                                "predicate": query.expected_fact.predicate,
+                                "object": query.expected_fact.object,
+                            }
+                            if query.expected_fact is not None
+                            else None
+                        )
+                        expected_rendered = (
+                            predicates.render_fact(
+                                expected_fact["subject"],
+                                expected_fact["predicate"],
+                                expected_fact["object"],
+                            )
+                            if expected_fact
+                            else None
+                        )
+                        for candidate in candidates:
+                            relevant = bool(
+                                (
+                                    candidate.get("kind") == "chunk"
+                                    and candidate.get("turn_index") in expected_turns
+                                )
+                                or (
+                                    candidate.get("kind") == "fact"
+                                    and expected_rendered is not None
+                                    and candidate.get("text") == expected_rendered
+                                )
+                            )
+                            dense_cosine = candidate.get("dense_cosine")
+                            if dense_cosine is None:
+                                dense_miss["total"] += 1
+                                dense_miss[
+                                    "relevant" if relevant else "irrelevant"
+                                ] += 1
+                            elif relevant:
+                                relevant_scores.append(float(dense_cosine))
+                            else:
+                                irrelevant_scores.append(float(dense_cosine))
+                        pr_empty = await prompt.build_prompt(
+                            session_id,
+                            0,
+                            query.query,
+                            recalls=[],
+                            persona_text=persona_text,
+                            now=eval_now,
+                            cfg=cfg,
+                        )
+                        profile_rank = _profile_rank(
+                            pr_empty.sections, expected_rendered
+                        )
+                        query_contexts[query.query_id] = {
+                            "query_id": query.query_id,
+                            "dialogue_id": query.dialogue_id,
+                            "split": query.split,
+                            "query": query.query,
+                            "target_kind": query.target_kind,
+                            "expected_turn_ids": list(query.expected_turn_ids),
+                            "expected_fact": expected_fact,
+                            "tags": list(query.tags),
+                            "time_range": (
+                                list(time_range) if time_range is not None else None
+                            ),
+                            "profile_rank": profile_rank,
+                            "profile_present": profile_rank is not None,
+                            "candidates": candidates,
+                        }
+                finally:
+                    residue = await cleanup_eval_session(cfg, session_id)
+                    cleanup_residues[dialogue.dialogue_id] = residue
+                    if any(residue.values()):
+                        raise RuntimeError(
+                            f"calibration session {session_id} 清理不完整：{residue}"
+                        )
+        async with connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT name, personality, style, relationship, deep_thinking "
+                "FROM persona WHERE id = 1"
+            )
+            row = await cur.fetchone()
+            persona_after = tuple(row) if row is not None else None
+        return {
+            "run_id": run_id,
+            "split": split,
+            "eval_now": eval_now.isoformat(),
+            "relevant_scores": relevant_scores,
+            "irrelevant_scores": irrelevant_scores,
+            "relevant_stats": distribution_stats(relevant_scores),
+            "irrelevant_stats": distribution_stats(irrelevant_scores),
+            "dense_miss": dense_miss,
+            "query_contexts": query_contexts,
+            "dialogue_states": dialogue_states,
+            "cleanup": cleanup_residues,
+            "persona_unchanged": persona_after == persona_before,
+            "job_failure_count": len(job_failures_all),
+            "cfg_snapshot": {
+                "retrieve_cosine_floor": cfg.retrieve_cosine_floor,
+                "time_boost_alpha": cfg.time_boost_alpha,
+                "retrieve_top_k": cfg.retrieve_top_k,
+                "retrieve_candidates": cfg.retrieve_candidates,
+                "retrieve_fact_candidates": cfg.retrieve_fact_candidates,
+                "w_vec": cfg.w_vec,
+                "w_bm25": cfg.w_bm25,
+                "w_bm25_raw": cfg.w_bm25_raw,
+                "rrf_k": cfg.rrf_k,
+            },
+        }
+    finally:
+        set_shared_clients(None)
+        await close_app_clients(clients)
+        await close_pool()
+
+
+async def calibrate_parameters(split: str = "dev") -> dict[str, Any]:
+    """T6.3：S7 分布 → floor/α 选择 → 回归与死代码复核 → 写 .env/.env.example。"""
+    if split != "dev":
+        raise ValueError("参数标定只允许 dev，禁止使用 held-out 调参")
+    data = await export_cosine_distribution(split)
+    relevant = data["relevant_scores"]
+    irrelevant = data["irrelevant_scores"]
+    floor = choose_cosine_floor(relevant, irrelevant)
+    cfg_snapshot = data["cfg_snapshot"]
+    top_k = int(cfg_snapshot["retrieve_top_k"])
+    old_floor = cfg_snapshot["retrieve_cosine_floor"]
+    old_alpha = float(cfg_snapshot["time_boost_alpha"])
+    contexts: dict[str, dict[str, Any]] = data["query_contexts"]
+    states: dict[str, dict[str, Any]] = data["dialogue_states"]
+
+    def results_for(
+        floor_value: float | None, alpha_value: float
+    ) -> list[dict[str, Any]]:
+        return [
+            recompute_query_result(
+                context, floor=floor_value, alpha=alpha_value, top_k=top_k
+            )
+            for context in contexts.values()
+        ]
+
+    alpha_grid = (0.3, 0.4, 0.5)
+    alpha_results: dict[float, dict[str, Any]] = {}
+    for alpha_candidate in alpha_grid:
+        grid_results = results_for(floor, alpha_candidate)
+        time_results = [item for item in grid_results if "time_expr" in item["tags"]]
+        time_metrics = compute_retrieval_metrics(
+            [item["any_rank"] for item in time_results]
+        )
+        alpha_results[alpha_candidate] = {
+            "time_hit_at_1": time_metrics["hit@1"],
+            "time_hit_at_k": time_metrics["hit@k"],
+            "time_query_count": time_metrics["n"],
+            "time_chat_regression_pass": _time_chat_regression_pass(grid_results),
+        }
+    alpha = choose_alpha(alpha_results)
+
+    calibrated_results = results_for(floor, alpha)
+    regressions = evaluate_regression_assertions(calibrated_results, states)
+
+    def pk_outputs(
+        floor_value: float | None, alpha_value: float
+    ) -> dict[str, tuple[int, ...]]:
+        outputs: dict[str, tuple[int, ...]] = {}
+        for query_id, context in contexts.items():
+            result = recompute_query_result(
+                context, floor=floor_value, alpha=alpha_value, top_k=top_k
+            )
+            outputs[query_id] = tuple(int(recall["pk"]) for recall in result["recalls"])
+        return outputs
+
+    calibrated_pks = pk_outputs(floor, alpha)
+    floor_diff_ratio = dead_code_diff_ratio(calibrated_pks, pk_outputs(None, alpha))
+    alpha_diff_ratio = dead_code_diff_ratio(calibrated_pks, pk_outputs(floor, 0.0))
+    before_after_ratio = dead_code_diff_ratio(
+        pk_outputs(old_floor, old_alpha), calibrated_pks
+    )
+    selected_recalls = [
+        recall for item in calibrated_results for recall in item["recalls"]
+    ]
+    dense_miss_selected = sum(
+        1 for recall in selected_recalls if recall.get("dense_cosine") is None
+    )
+    v40 = {
+        "dense_miss": dense_miss_selected,
+        "n": len(selected_recalls),
+        "rate": _rate(dense_miss_selected, len(selected_recalls)),
+    }
+    eval_now = datetime.fromisoformat(data["eval_now"])
+    query_labels = load_query_labels()
+    v42 = compute_v42_parse_hit_rate(query_labels, eval_now, split=split)
+    v43: list[dict[str, Any]] = []
+    for item in calibrated_results:
+        if "identifier_sparse_raw" not in item["tags"]:
+            continue
+        expected_turns = set(item["expected_turn_ids"])
+        target_recall = next(
+            (
+                recall
+                for recall in item["recalls"]
+                if recall.get("kind") == "chunk"
+                and recall.get("turn_index") in expected_turns
+            ),
+            None,
+        )
+        dense_hit = bool(
+            target_recall is not None
+            and (
+                target_recall.get("dense_cosine") is not None
+                or "dense" in (target_recall.get("paths") or [])
+            )
+        )
+        v43.append(
+            {
+                "query_id": item["query_id"],
+                "query": item["query"],
+                "chunk_rank": item["chunk_rank"],
+                "dense_hit": dense_hit,
+                "requirement": "hit@1" if "sku" in item["query"].lower() else "hit@5",
+            }
+        )
+    cleanup_ok = all(not any(residue.values()) for residue in data["cleanup"].values())
+    red_lines_ok = (
+        all(payload["passed"] for payload in regressions.values())
+        and floor_diff_ratio > 0
+        and alpha_diff_ratio > 0
+        and cleanup_ok
+        and data["persona_unchanged"]
+        and data["job_failure_count"] == 0
+    )
+    env_info: dict[str, Any] = {}
+    if red_lines_ok:
+        env_path = REPO_ROOT / ".env"
+        example_path = REPO_ROOT / ".env.example"
+        floor_text = f"{floor:.2f}"
+        alpha_text = f"{alpha:.1f}"
+        env_floor_old, _ = _update_env_field(
+            env_path, "RETRIEVE_COSINE_FLOOR", floor_text
+        )
+        env_alpha_old, _ = _update_env_field(env_path, "TIME_BOOST_ALPHA", alpha_text)
+        example_floor_old, _ = _update_env_field(
+            example_path, "RETRIEVE_COSINE_FLOOR", floor_text
+        )
+        example_alpha_old, _ = _update_env_field(
+            example_path, "TIME_BOOST_ALPHA", alpha_text
+        )
+        env_info = {
+            "fields": {
+                "RETRIEVE_COSINE_FLOOR": {
+                    "value": floor_text,
+                    "env_old": env_floor_old,
+                    "env_example_old": example_floor_old,
+                },
+                "TIME_BOOST_ALPHA": {
+                    "value": alpha_text,
+                    "env_old": env_alpha_old,
+                    "env_example_old": example_alpha_old,
+                },
+            },
+            "consistent": (
+                _read_env_field(env_path, "RETRIEVE_COSINE_FLOOR") == floor_text
+                and _read_env_field(example_path, "RETRIEVE_COSINE_FLOOR") == floor_text
+                and _read_env_field(env_path, "TIME_BOOST_ALPHA") == alpha_text
+                and _read_env_field(example_path, "TIME_BOOST_ALPHA") == alpha_text
+            ),
+        }
+    result: dict[str, Any] = {
+        "run_id": data["run_id"],
+        "split": split,
+        "evaluated_at": eval_now.isoformat(),
+        "status": "ok" if red_lines_ok else "conflict",
+        "cosine_distribution": {
+            "relevant": data["relevant_stats"],
+            "irrelevant": data["irrelevant_stats"],
+            "dense_miss": data["dense_miss"],
+        },
+        "cosine_floor": floor,
+        "alpha": alpha,
+        "alpha_grid": {
+            str(candidate): payload for candidate, payload in alpha_results.items()
+        },
+        "alpha_old": old_alpha,
+        "floor_old": old_floor,
+        "regressions": regressions,
+        "floor_diff_ratio": floor_diff_ratio,
+        "alpha_diff_ratio": alpha_diff_ratio,
+        "before_after_topk_change_ratio": before_after_ratio,
+        "v40_dense_miss": v40,
+        "v42_time_parse": v42,
+        "v43_identifier": v43,
+        "cleanup": data["cleanup"],
+        "persona_unchanged": data["persona_unchanged"],
+        "job_failure_count": data["job_failure_count"],
+        "env": env_info,
+        "query_count": len(contexts),
+    }
+    EVAL_RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    raw_rel = f"data/eval/{result['run_id']}-calibrate-{split}.json"
+    result["raw_results_path"] = raw_rel
+    (REPO_ROOT / raw_rel).write_text(
+        json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    return result
+
+
+def format_calibration_report(result: dict[str, Any]) -> str:
+    dist = result["cosine_distribution"]
+    relevant = dist["relevant"]
+    irrelevant = dist["irrelevant"]
+    overlap = (
+        relevant["n"] > 0
+        and irrelevant["n"] > 0
+        and irrelevant["max"] >= relevant["min"]
+    )
+    lines = [
+        f"=== T6.3 参数标定（split={result['split']}, run_id={result['run_id']}）===",
+        "S7 dense 余弦分布（dev 候选，dense=miss 不入分布）：",
+        (
+            f"  相关：n={relevant['n']} min={relevant['min']} "
+            f"median={relevant['median']} max={relevant['max']}"
+        ),
+        (
+            f"  不相关：n={irrelevant['n']} min={irrelevant['min']} "
+            f"median={irrelevant['median']} max={irrelevant['max']}"
+        ),
+        (
+            f"  分界候选区：min_相关={relevant['min']} / max_不相关={irrelevant['max']}；"
+            f"两类重叠={overlap}；dense_miss={dist['dense_miss']}"
+        ),
+        (
+            f"COSINE_FLOOR 选定：{result['cosine_floor']:.2f}"
+            f"（旧值={result['floor_old']}）；"
+            "规则=dev 上最大化 balanced accuracy，并列取更高阈值"
+        ),
+        "TIME_BOOST_ALPHA 网格：",
+    ]
+    for alpha_text, payload in result["alpha_grid"].items():
+        lines.append(
+            f"  alpha={alpha_text}：time hit@1={payload['time_hit_at_1']:.3f} "
+            f"hit@k(5)={payload['time_hit_at_k']:.3f} "
+            f"（n={payload['time_query_count']}）；"
+            f"time_chat_regression_pass={payload['time_chat_regression_pass']}"
+        )
+    lines.append(
+        f"TIME_BOOST_ALPHA 选定：{result['alpha']}（旧值={result['alpha_old']}）"
+    )
+    lines.append("7 条回归断言（标定参数下）：")
+    for tag, payload in result["regressions"].items():
+        status = "PASS" if payload["passed"] else "FAIL"
+        lines.append(f"  [{status}] {tag}（n={payload['n']}）")
+    lines.append(
+        f"死代码断言：floor 开/关差异比例={result['floor_diff_ratio']:.3f}；"
+        f"alpha 开/关差异比例={result['alpha_diff_ratio']:.3f}"
+    )
+    lines.append(
+        f"标定前后 top-k 变化比例={result['before_after_topk_change_ratio']:.3f}"
+    )
+    v40 = result["v40_dense_miss"]
+    lines.append(
+        f"V40 标定后 dense=miss 进入 top-5 占比：{v40['rate']:.3f}"
+        f"（{v40['dense_miss']}/{v40['n']}）"
+    )
+    v42 = result["v42_time_parse"]
+    lines.append(
+        f"V42 时间表达式解析命中率：{v42['rate']:.3f}（{v42['rule_hits']}/{v42['n']}）"
+    )
+    lines.append("V43 订单号/标识符查询：")
+    for item in result["v43_identifier"]:
+        lines.append(
+            f"  {item['query_id']} {item['query']!r}：chunk_rank={item['chunk_rank']} "
+            f"requirement={item['requirement']} dense_hit={item['dense_hit']}"
+        )
+    cleanup_total = sum(
+        value for residue in result["cleanup"].values() for value in residue.values()
+    )
+    lines.append(
+        f"清理残留判定={cleanup_total}；persona_unchanged={result['persona_unchanged']}；"
+        f"job_failure_count={result['job_failure_count']}"
+    )
+    if result["env"]:
+        fields = result["env"]["fields"]
+        lines.append(
+            "配置写回：.env / .env.example 字段一致="
+            f"{result['env']['consistent']}；"
+            + "，".join(
+                f"{field}={payload['value']}（env旧={payload['env_old']!r}, "
+                f"example旧={payload['env_example_old']!r}）"
+                for field, payload in fields.items()
+            )
+        )
+    else:
+        lines.append("配置未写回（红线未通过，按 V72 停下登记）")
+    lines.append(f"status={result['status']}；raw={result['raw_results_path']}")
+    return "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     if hasattr(sys.stderr, "reconfigure"):
         sys.stderr.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(
-        description="eval 语料校验与记忆质量评测（T6.1/T6.2）"
+        description="eval 语料校验、记忆质量评测与参数标定（T6.1/T6.2/T6.3）"
     )
     parser.add_argument(
         "--validate",
@@ -2769,6 +3533,11 @@ def main(argv: list[str] | None = None) -> int:
         "--run",
         action="store_true",
         help="真库/真 Milvus/真 LLM 跑评测并输出指标、回归断言与死代码对比",
+    )
+    parser.add_argument(
+        "--calibrate",
+        action="store_true",
+        help="T6.3：dev 上导出 S7 余弦分布、标定 COSINE_FLOOR 与 TIME_BOOST_ALPHA 并写回配置",
     )
     parser.add_argument(
         "--split",
@@ -2783,9 +3552,11 @@ def main(argv: list[str] | None = None) -> int:
         help="指定时强调展示该 no-profile-injection 档结果（默认三档都计算并打印）",
     )
     args = parser.parse_args(argv)
-    if not args.validate and not args.run:
+    if not args.validate and not args.run and not args.calibrate:
         parser.print_help()
         return 2
+    if args.calibrate and args.run:
+        parser.error("--calibrate 与 --run 请分开执行（校准写回配置后再用 --run 复跑）")
     exit_code = 0
     if args.validate:
         try:
@@ -2801,6 +3572,19 @@ def main(argv: list[str] | None = None) -> int:
             print(format_report(stats, errors))
             if errors:
                 exit_code = 1
+    if args.calibrate and exit_code == 0:
+        import asyncio
+
+        from app.event_loop import use_selector_event_loop
+
+        use_selector_event_loop()
+        try:
+            calibration = asyncio.run(calibrate_parameters(args.split))
+        except Exception as exc:  # noqa: BLE001 - CLI 友好退出
+            print(f"标定失败：{type(exc).__name__}: {exc}")
+            return 1
+        print(format_calibration_report(calibration))
+        return 0 if calibration["status"] == "ok" else 1
     if args.run and exit_code == 0:
         import asyncio
 
