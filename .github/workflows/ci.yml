@@ -88,8 +88,8 @@ jobs:
           curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o gitleaks.tar.gz
           echo "${GITLEAKS_SHA256}  gitleaks.tar.gz" | sha256sum -c -
           tar -xzf gitleaks.tar.gz gitleaks
-          install -m 0755 gitleaks "$RUNNER_TEMP/gitleaks"
-          rm -f gitleaks gitleaks.tar.gz
+          chmod +x gitleaks
+          rm -f gitleaks.tar.gz
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
       - name: Gitleaks (full history)
         run: gitleaks git --redact --verbose --log-opts="--all"
