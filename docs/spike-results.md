@@ -501,39 +501,45 @@ dry-run：未删除任何文件
 - 时间：2026-12-17；命令（工作目录 `backend/`）：
   - `uv run pytest tests/test_restore_drill.py -q`
   - `uv run python scripts/restore_drill.py`
-  - `uv run python scripts/restore_drill.py --dump ../data/backups/memory-bank-20261217-165021.dump`（额外验证 `--dump` 分支）
+  - `uv run python scripts/restore_drill.py --dump ../data/backups/drill/memory-bank-drill-20261217-170025.dump`（额外验证 `--dump` 分支）
   - `uv run pytest -q`
-- 实现：`backend/scripts/restore_drill.py`（`run_restore_drill` / `DrillReport` / `diff_json` / `compare_table_counts` / `cleanup_temp_resources` / 确定性夹具与只读确定性 eval）+ `backend/tests/test_restore_drill.py`（12 个纯单测，mock 全部外部依赖）
+- 实现：`backend/scripts/restore_drill.py`（`run_restore_drill` / `DrillReport` / `evaluate_passed` / `diff_json` / `compare_table_counts` / `cleanup_temp_resources` / 确定性夹具与只读确定性 eval）+ `backend/tests/test_restore_drill.py`（17 个纯单测，mock 外部依赖，不读 `.env`/不连服务）
 
-### 默认演练真实输出（run_id=20261217-165021，原样粘贴）
+### 默认演练真实输出（run_id=20261217-170025，原样粘贴）
 
 ```
-=== T6.6 恢复演练（run_id=20261217-165021）===
-dump：E:\Memory_Bank\data\backups\memory-bank-20261217-165021.dump（38827 bytes；合成夹具备份=True）
-临时源库=memory_bank_drill_20261217165021_src；临时目标库=memory_bank_drill_20261217165021_dst；临时 collection：memory_bank_chunks_drill_20261217165021_base / memory_bank_chunks_drill_20261217165021_rest
+=== T6.6 恢复演练（run_id=20261217-170025）===
+dump：E:\Memory_Bank\data\backups\drill\memory-bank-drill-20261217-170025.dump（38825 bytes；合成夹具备份=True）
+临时源库=memory_bank_drill_20261217170025_src；临时目标库=memory_bank_drill_20261217170025_dst；临时 collection：memory_bank_chunks_drill_20261217170025_base / memory_bank_chunks_drill_20261217170025_rest
 备份前各表行数：{'sessions': 12, 'turns': 111, 'messages': 222, 'chunks': 111, 'facts': 113, 'summaries': 2, 'reflections': 2, 'memory_jobs': 0, 'persona': 1}
 恢复后各表行数：{'sessions': 12, 'turns': 111, 'messages': 222, 'chunks': 111, 'facts': 113, 'summaries': 2, 'reflections': 2, 'memory_jobs': 0, 'persona': 1}
 alembic：head=0007, 源=0007, 恢复=0007
 重建（源）：{'chunks': 111, 'active_facts': 105, 'milvus': {'chunks': 111, 'facts': 105, 'total': 216}}
 重建（恢复）：{'chunks': 111, 'active_facts': 105, 'milvus': {'chunks': 111, 'facts': 105, 'total': 216}}
-eval 基线：data\eval\20261217-165021-restore-drill-baseline.json
-eval 恢复：data\eval\20261217-165021-restore-drill-restored.json
+eval 基线：data\eval\20261217-170025-restore-drill-baseline.json
+eval 恢复：data\eval\20261217-170025-restore-drill-restored.json
 eval diff 条数：0
 回归断言：soft_delete_chunk_annotation=PASS，stale_summary_reflection=PASS，time_chat_regression=PASS，dual_channel_midrank=PASS，fact_81=PASS，scenario_chunk_quota=PASS，identifier_sparse_raw=PASS
 里程碑检查：counts_equal=True，alembic_head_equal=True，chunks_milvus_equal_pg=True，facts_milvus_equal_active=True，facts_only_active_subset=True
 正式库/正式 collection 前后一致：True；before={'counts': {'sessions': 0, 'turns': 0, 'messages': 0, 'chunks': 0, 'facts': 0, 'summaries': 0, 'reflections': 0, 'memory_jobs': 0, 'persona': 1}, 'live_collection_entities': 0, 'eval_or_drill_sessions': 0} after={'counts': {'sessions': 0, 'turns': 0, 'messages': 0, 'chunks': 0, 'facts': 0, 'summaries': 0, 'reflections': 0, 'memory_jobs': 0, 'persona': 1}, 'live_collection_entities': 0, 'eval_or_drill_sessions': 0}
-清理（kept_temp=False）：{'collection:memory_bank_chunks_drill_20261217165021_base': 'dropped', 'collection:memory_bank_chunks_drill_20261217165021_rest': 'dropped', 'db:memory_bank_drill_20261217165021_src': 'dropped', 'db:memory_bank_drill_20261217165021_dst': 'dropped'}
+清理（kept_temp=False）：{'collection:memory_bank_chunks_drill_20261217170025_base': 'dropped', 'collection:memory_bank_chunks_drill_20261217170025_rest': 'dropped', 'db:memory_bank_drill_20261217170025_src': 'dropped', 'db:memory_bank_drill_20261217170025_dst': 'dropped'}
 passed=True
 ```
 
 ### 夹具、eval 与隔离口径（V77）
 
-- **为何默认合成夹具 dump**：本地正式库为空（只有 persona），最新正式备份没有任何对话/facts，无法验证恢复后检索与回归；而真实 LLM 抽取/摘要不可逐字节重复。默认从 T6.1 dev 语料+标注确定性灌入临时源库（无 LLM）：12 sessions、111 turns/messages/chunks、113 facts（105 active、8 retracted/superseded）、D03 summaries/reflections 各 2 版；每轮 `created_at` 随 `turn_index` 递增（分钟级）。容器 `mb-postgres` 内 `pg_dump -U memory_bank -Fc` 导出到 `data/backups/memory-bank-20261217-165021.dump`（38,827 bytes），随后 `pg_restore --exit-on-error` 恢复到临时目标库；`--dump` 分支先恢复到临时源副本，再恢复目标并比较（`--dump ...165021.dump` run `20261217-165237` 同样 `passed=True`、diff 0）。
-- **确定性 eval（V70 沿用）**：`--eval-only --eval-now <固定时间>` 子进程只读，不调任何 LLM；输出含表计数、facts/chunks/summaries/reflections 全量状态、逐对话 active facts、43 条 dev query 的召回明细/profile 名次、7 回归断言与汇总指标。为与 T6.2 逐对话隔离状态等价，检索时按 query 所属对话 `session_id` 过滤 Milvus（`_search_path` 的 eval 局部包装），profile 仍读全库 active。基线（temp 源库 + base collection）与恢复后（temp 目标库 + rest collection）逐字段 `diff_json` = 0；本次确定性指标摘要：抽取 micro P=1.0/R=.9813（n_expected=107, n_actual=105）、profile hit@1=.1538（n=26, hit@k=4/26）、chunk hit@1=.7647/hit@k=1.0（n=17）、V40 dense_miss=1/185、V42 时间解析 4/5=.8；绝对指标因合成全局夹具（profile 全库 active、105 条）与 T6.2 隔离实跑不同，仅用于基线 vs 恢复一致性比对。
-- **隔离与清理**：临时库 `memory_bank_drill_<ts>_src/_dst` 由管理员 `memory_bank` 创建（OWNER `mb_app`），临时 collection `memory_bank_chunks_drill_<ts>_base/_rest` 按 `init_milvus` 同 schema 创建；`scripts/rebuild.py --only index` 通过子进程环境变量 `DATABASE_URL`/`MILVUS_COLLECTION` 指向临时资源重建 chunks + active facts；`finally` 先删临时 collection 再 `DROP DATABASE ... WITH (FORCE)`。实际清理 4 项全 `dropped`；演练后复查 `pg_database` 无 `memory_bank_drill_%`、Milvus 仅 `memory_bank_chunks`、正式库 `__eval__/__drill__` session 计数 0。
+- **为何默认合成夹具 dump**：本地正式库为空（只有 persona），最新正式备份没有任何对话/facts，无法验证恢复后检索与回归；而真实 LLM 抽取/摘要不可逐字节重复。默认从 T6.1 dev 语料+标注确定性灌入临时源库（无 LLM）：12 sessions、111 turns/messages、113 facts（105 active、8 retracted/superseded）、D03 summaries/reflections 各 2 版；每轮 `created_at` 随 `turn_index` 递增（分钟级）；**chunks 不在夹具 INSERT，由 `rebuild --only index` 从 turns/messages 生成 111 条**。容器 `mb-postgres` 内 `pg_dump -U memory_bank -Fc` 导出到 `data/backups/drill/memory-bank-drill-20261217-170025.dump`（38,825 bytes，独立 `drill/` 子目录、`memory-bank-drill-` 前缀，不匹配正式备份保留/最新 dump 规则），随后 `pg_restore --exit-on-error` 恢复到临时目标库；`--dump` 分支先恢复到临时源副本，再恢复目标并比较（`--dump ...170025.dump` run `20261217-170159` 同样 `passed=True`、diff 0）。
+- **确定性 eval（V70 沿用）**：`--eval-only --eval-now <固定时间>` 子进程只读，不调任何 LLM（仅检索 query 向量化调用 DashScope embedding）；输出含表计数、facts/chunks/summaries/reflections 全量状态、逐对话 active facts、43 条 dev query 的召回明细/profile 名次、7 回归断言与汇总指标。为与 T6.2 逐对话隔离状态等价，检索时按 query 所属对话 `session_id` 过滤 Milvus（`_search_path` 的 eval 局部包装），profile 仍读全库 active，`dialogue_states.active_facts` 取证据轮属于该对话的 active facts。基线（temp 源库 + base collection）与恢复后（temp 目标库 + rest collection）逐字段 `diff_json` = 0（两份 JSON 182,263 bytes 逐字节相同）；本次确定性指标摘要：抽取 micro P=1.0/R=.9813（n_expected=107, n_actual=105）、profile hit@1=.0385（1/26）、hit@k=.1538（4/26）、chunk hit@1=.7647/hit@k=1.0（n=17）、V40 dense_miss=1/185、V42 时间解析 4/5=.8；绝对指标因合成全局夹具（profile 全库 active、105 条）与 T6.2 隔离实跑不同，仅用于基线 vs 恢复一致性比对。
+- **隔离与清理**：临时库 `memory_bank_drill_<ts>_src/_dst` 由管理员 `memory_bank` 创建（OWNER `mb_app`），`_create_database`/`_drop_database` 强制校验 `memory_bank_drill_` 前缀且拒绝正式库；临时 collection `memory_bank_chunks_drill_<ts>_base/_rest` 按 `init_milvus` 同 schema 创建；`scripts/rebuild.py --only index` 通过子进程环境变量 `DATABASE_URL`/`MILVUS_COLLECTION` 指向临时资源重建 chunks + active facts；`finally` 先删临时 collection 再 `DROP DATABASE ... WITH (FORCE)`，异常路径仍清理并把清理结果/失败与正式快照输出到 stderr 与 logger。实际清理 4 项全 `dropped`；演练后复查 `pg_database` 无 `memory_bank_drill_%`、Milvus 仅 `memory_bank_chunks`、正式库 `__eval__/__drill__` session 计数 0。
 - **正式零改动**：演练前后 `_snapshot_formal` 快照完全相等（9 表行数 sessions/turns/messages/chunks/facts/summaries/reflections/memory_jobs 全 0、persona=1；正式 collection 实体 0；`__eval__/__drill__` 0），`formal_unchanged=True`。
-- **单测与全量回归**：`tests/test_restore_drill.py` 12 passed（命名、dump 选择/时间戳校验、行数比对、JSON diff、清理顺序与失败继续、live collection 拒绝删除、快照 mock 零改动守卫、报告格式化）；全量 `uv run pytest -q`：256 passed, 3 deselected。
+- **单测与全量回归**：`tests/test_restore_drill.py` 17 passed（命名、dump 选择/时间戳校验、行数比对、JSON diff、清理顺序与失败继续、live collection 拒绝删除、快照 mock 零改动守卫生效、`evaluate_passed` 聚合、`_run_rebuild` 环境变量覆盖与失败、数据库前缀/正式库拒绝守卫、异常路径仍清理并输出、报告格式化）；全量 `uv run pytest -q`：261 passed, 3 deselected。
+
+### 审计修复（独立审计 P1/P2）
+
+- P1-1：默认合成 dump 从 `BACKUP_DIR/memory-bank-<ts>.dump` 改为 `BACKUP_DIR/drill/memory-bank-drill-<ts>.dump`，避免被正式备份保留策略计为每日最后一份/占用最近 N 次名额或被 `select_latest_dump` 选中；清理了旧残留 3 个合成 dump，`data/backups` 顶层仅剩正式备份 `162944`/`163318` 的 dump+json 对。
+- P1-2：异常路径在 `finally` 输出清理结果/失败与正式快照到 stderr，并用 `logger.warning` 记录清理失败；新增单测覆盖。
+- P2：修正文档 hit@1 数值（.0385，hit@k=.1538）；文档明确 chunks 由 rebuild 生成、eval 仅调用 embedding；`dialogue_states.active_facts` 改为按对话证据轮归属；`_snapshot_formal` 库名不再硬编码；`_create_database`/`_drop_database` 加前缀与正式库守卫；补齐 `evaluate_passed`/env 覆盖/异常清理/守卫单测。
 
 ### 结论
 
-- T6.6 验收命令与期望输出满足（默认合成夹具 dump 38,827 bytes，恢复各表行数与备份前一致、alembic head=0007、chunk 111=111、fact 105=active 105、eval diff 0、7 回归全 PASS、临时资源清理完成、正式库与正式 collection 前后零改动），待独立审计复核。
+- T6.6 验收命令与期望输出满足（默认合成夹具 dump 38,825 bytes，恢复各表行数与备份前一致、alembic head=0007、chunk 111=111、fact 105=active 105、eval diff 0 且两份 JSON 逐字节相同、7 回归全 PASS、临时资源清理完成、正式库与正式 collection 前后零改动），审计 P1/P2 已修复，提交后复核。

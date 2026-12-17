@@ -141,6 +141,11 @@ def _with_dbname(url: str, dbname: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc, dbname, parts.query, parts.fragment))
 
 
+def _database_name_from_url(url: str) -> str:
+    path = urlsplit(url).path.lstrip("/")
+    return path.split("/")[0] or "memory_bank"
+
+
 def make_temp_names(run_id: str) -> dict[str, str]:
     compact = run_id.replace("-", "")
     return {
@@ -242,7 +247,23 @@ def _alembic_head() -> str:
     return str(head)
 
 
+def cleanup_failures(cleanup: dict[str, str]) -> dict[str, str]:
+    return {
+        key: value for key, value in cleanup.items() if value not in ("dropped", "kept")
+    }
+
+
+def _ensure_temp_database_name(dbname: str, *, live_db: str | None = None) -> None:
+    if not dbname.startswith("memory_bank_drill_"):
+        raise DrillError(f"拒绝操作非演练临时库：{dbname}")
+    if live_db is not None and dbname == live_db:
+        raise DrillError(f"拒绝操作正式库：{dbname}")
+
+
 def _create_database(cfg: Any, dbname: str) -> None:
+    _ensure_temp_database_name(
+        dbname, live_db=_database_name_from_url(cfg.database_url)
+    )
     with _admin_connect(cfg) as conn, conn.cursor() as cur:
         cur.execute(
             psycopg.sql.SQL("CREATE DATABASE {} OWNER {}").format(
@@ -251,7 +272,9 @@ def _create_database(cfg: Any, dbname: str) -> None:
         )
 
 
-def _drop_database(cfg: Any, dbname: str) -> None:
+def _drop_database(cfg: Any, dbname: str, *, live_db: str | None = None) -> None:
+    protected = live_db or _database_name_from_url(cfg.database_url)
+    _ensure_temp_database_name(dbname, live_db=protected)
     with _admin_connect(cfg) as conn, conn.cursor() as cur:
         cur.execute(
             psycopg.sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(
@@ -440,7 +463,10 @@ def _snapshot_formal(cfg: Any) -> dict[str, Any]:
     from app.clients import make_milvus_client
 
     counts: dict[str, int] = {}
-    with _admin_connect(cfg, "memory_bank") as conn, conn.cursor() as cur:
+    with (
+        _admin_connect(cfg, _database_name_from_url(cfg.database_url)) as conn,
+        conn.cursor() as cur,
+    ):
         for table in DRILL_TABLES:
             cur.execute(f"SELECT count(*) FROM {table}")
             counts[table] = int((cur.fetchone() or (0,))[0])
@@ -748,12 +774,10 @@ async def _deterministic_eval(eval_now_iso: str) -> dict[str, Any]:
         active_by_dialogue: dict[str, set[tuple[str, str, str]]] = {
             dialogue_id: set() for dialogue_id in expected_by_dialogue
         }
-        all_active_facts: set[tuple[str, str, str]] = set()
         for row in facts_rows:
             if row[4] != "active":
                 continue
             triple = (row[1], row[2], row[3])
-            all_active_facts.add(triple)
             dialogue_id = turn_to_dialogue.get(int(row[5]))
             if dialogue_id is not None:
                 active_by_dialogue.setdefault(dialogue_id, set()).add(triple)
@@ -784,7 +808,10 @@ async def _deterministic_eval(eval_now_iso: str) -> dict[str, Any]:
             dialogue_states[dialogue.dialogue_id] = {
                 "dialogue_id": dialogue.dialogue_id,
                 "session_id": session_id,
-                "active_facts": [list(t) for t in sorted(all_active_facts)],
+                "active_facts": [
+                    list(t)
+                    for t in sorted(active_by_dialogue.get(dialogue.dialogue_id, set()))
+                ],
                 "forbidden_facts": [list(t) for t in sorted(forbidden)],
                 "summary_versions": max((int(r[2]) for r in summary_rows), default=0),
                 "latest_summary_stale": bool(summary_rows[-1][8])
@@ -981,6 +1008,30 @@ async def _deterministic_eval(eval_now_iso: str) -> dict[str, Any]:
         await close_pool()
 
 
+def evaluate_passed(
+    *,
+    milestone_checks: dict[str, bool],
+    eval_diff: Sequence[str],
+    regressions: dict[str, Any],
+    formal_unchanged: bool,
+    cleanup_ok: bool,
+    formal_eval_or_drill_sessions: Any,
+) -> bool:
+    return (
+        bool(milestone_checks.get("counts_equal"))
+        and bool(milestone_checks.get("alembic_head_equal"))
+        and bool(milestone_checks.get("chunks_milvus_equal_pg"))
+        and bool(milestone_checks.get("facts_milvus_equal_active"))
+        and bool(milestone_checks.get("facts_only_active_subset"))
+        and not eval_diff
+        and bool(regressions)
+        and all(bool(payload.get("passed")) for payload in regressions.values())
+        and formal_unchanged
+        and cleanup_ok
+        and formal_eval_or_drill_sessions == 0
+    )
+
+
 async def run_restore_drill(
     dump_path: Path | None = None, *, keep_temp: bool = False
 ) -> DrillReport:
@@ -1013,8 +1064,10 @@ async def run_restore_drill(
     def drop_collection(name: str) -> None:
         _drop_collection(cfg, name, live_collection)
 
+    live_db = _database_name_from_url(cfg.database_url)
+
     def drop_database(name: str) -> None:
-        _drop_database(cfg, name)
+        _drop_database(cfg, name, live_db=live_db)
 
     try:
         if dump_path is None:
@@ -1034,8 +1087,9 @@ async def run_restore_drill(
             baseline_eval = _run_eval_subprocess(
                 source_url, baseline_collection, eval_now_iso, baseline_path
             )
-            backup_dir.mkdir(parents=True, exist_ok=True)
-            dump_file = backup_dir / f"memory-bank-{run_id}.dump"
+            drill_backup_dir = backup_dir / "drill"
+            drill_backup_dir.mkdir(parents=True, exist_ok=True)
+            dump_file = drill_backup_dir / f"memory-bank-drill-{run_id}.dump"
             dump_bytes_count = _dump_database(cfg, source_db, dump_file)
             dump_bytes = dump_file.read_bytes()
             used_dump_path = dump_file
@@ -1164,22 +1218,28 @@ async def run_restore_drill(
         formal_unchanged = formal_after == formal_before
         if not formal_unchanged:
             notes.append("正式库/正式 collection 前后快照不一致")
-        if report is not None:
-            passed = (
-                bool(report.milestone_checks.get("counts_equal"))
-                and bool(report.milestone_checks.get("alembic_head_equal"))
-                and bool(report.milestone_checks.get("chunks_milvus_equal_pg"))
-                and bool(report.milestone_checks.get("facts_milvus_equal_active"))
-                and bool(report.milestone_checks.get("facts_only_active_subset"))
-                and not report.eval_diff
-                and bool(report.regressions)
-                and all(
-                    bool(payload.get("passed"))
-                    for payload in report.regressions.values()
-                )
-                and formal_unchanged
-                and kept_cleanup_ok
-                and formal_before.get("eval_or_drill_sessions") == 0
+        failures = cleanup_failures(cleanup)
+        if failures:
+            logger.warning("恢复演练临时资源清理失败：%s", failures)
+        if report is None:
+            print(f"异常路径清理结果：{cleanup}", file=sys.stderr)
+            if failures:
+                print(f"异常路径清理失败：{failures}", file=sys.stderr)
+            print(
+                f"异常路径正式库/正式 collection 前后一致：{formal_unchanged}；"
+                f"before={formal_before} after={formal_after}",
+                file=sys.stderr,
+            )
+        else:
+            passed = evaluate_passed(
+                milestone_checks=report.milestone_checks,
+                eval_diff=report.eval_diff,
+                regressions=report.regressions,
+                formal_unchanged=formal_unchanged,
+                cleanup_ok=kept_cleanup_ok,
+                formal_eval_or_drill_sessions=formal_before.get(
+                    "eval_or_drill_sessions"
+                ),
             )
             report = replace(
                 report,
@@ -1191,7 +1251,6 @@ async def run_restore_drill(
             )
     if report is None:
         raise DrillError("演练未生成报告")
-    # 附在 report 上的 milestone_checks 保留在 asdict 输出中（dataclass 动态字段不参与构造）
     return report
 
 
@@ -1252,7 +1311,9 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description="T6.6 恢复演练")
     parser.add_argument(
-        "--dump", default=None, help="指定备份 dump（默认合成夹具备份）"
+        "--dump",
+        default=None,
+        help="指定备份 dump（默认合成夹具 dump 至 BACKUP_DIR/drill/）",
     )
     parser.add_argument(
         "--keep-temp", action="store_true", help="保留临时库/临时 collection"

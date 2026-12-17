@@ -167,6 +167,7 @@ def test_with_dbname_and_conninfo_for_url_preserve_credentials_and_scheme():
 
 def test_snapshot_formal_counts_tables_and_live_collection(monkeypatch):
     executed: list[str] = []
+    state = {"count": 7, "entities": 2}
 
     class FakeCursor:
         def __enter__(self):
@@ -181,7 +182,7 @@ def test_snapshot_formal_counts_tables_and_live_collection(monkeypatch):
         def fetchone(self):
             if "sessions" in executed[-1] and "starts_with" in executed[-1]:
                 return (0,)
-            return (7,)
+            return (state["count"],)
 
     class FakeConn:
         def __enter__(self):
@@ -195,7 +196,7 @@ def test_snapshot_formal_counts_tables_and_live_collection(monkeypatch):
 
     class FakeClient:
         def query(self, **kwargs):
-            return [{"pk": 1}, {"pk": 2}]
+            return [{"pk": index} for index in range(state["entities"])]
 
         def close(self) -> None:
             return None
@@ -204,17 +205,19 @@ def test_snapshot_formal_counts_tables_and_live_collection(monkeypatch):
         restore_drill, "_admin_connect", lambda _cfg, _db="postgres": FakeConn()
     )
     monkeypatch.setattr("app.clients.make_milvus_client", lambda _cfg: FakeClient())
-    before = restore_drill._snapshot_formal(
-        SimpleNamespace(milvus_collection="memory_bank_chunks")
+    cfg = SimpleNamespace(
+        milvus_collection="memory_bank_chunks",
+        database_url="postgresql+psycopg://u:p@127.0.0.1:15432/memory_bank",
     )
+    before = restore_drill._snapshot_formal(cfg)
     assert before["counts"] == {table: 7 for table in restore_drill.DRILL_TABLES}
     assert before["live_collection_entities"] == 2
     assert before["eval_or_drill_sessions"] == 0
     assert any("starts_with" in sql for sql in executed)
-    after = restore_drill._snapshot_formal(
-        SimpleNamespace(milvus_collection="memory_bank_chunks")
-    )
-    assert after == before
+    state["entities"] = 3
+    after = restore_drill._snapshot_formal(cfg)
+    assert after != before
+    assert after["live_collection_entities"] == 3
 
 
 def test_alembic_version_missing_returns_none_without_raising(monkeypatch):
@@ -277,3 +280,149 @@ def test_parse_dump_timestamp_rejects_invalid_and_orders(monkeypatch, tmp_path):
     assert restore_drill.backup_module._parse_backup_timestamp(valid) == datetime(
         2026, 12, 17, 12, 0, 0
     )
+
+
+def test_database_guards_refuse_non_drill_and_live_before_connect(monkeypatch):
+    called: list[str] = []
+
+    def fake_admin(*args, **kwargs):
+        called.append("admin")
+        raise AssertionError("不应连接")
+
+    monkeypatch.setattr(restore_drill, "_admin_connect", fake_admin)
+    cfg = SimpleNamespace(
+        database_url="postgresql+psycopg://mb_app:p@127.0.0.1:15432/memory_bank"
+    )
+    for name in ("memory_bank", "postgres", "other_db", "memory_bank_drill"):
+        with pytest.raises(restore_drill.DrillError):
+            restore_drill._create_database(cfg, name)
+        with pytest.raises(restore_drill.DrillError):
+            restore_drill._drop_database(cfg, name)
+    with pytest.raises(restore_drill.DrillError):
+        restore_drill._drop_database(
+            cfg, "memory_bank_drill_live", live_db="memory_bank_drill_live"
+        )
+    assert called == []
+    assert restore_drill._database_name_from_url(cfg.database_url) == "memory_bank"
+
+
+def test_run_rebuild_passes_env_overrides_and_raises_on_failure(monkeypatch):
+    calls: list[tuple] = []
+
+    def ok_run(command, *, env_overrides=None, timeout_sec=600.0):
+        calls.append((list(command), dict(env_overrides or {}), timeout_sec))
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(restore_drill, "_run_subprocess", ok_run)
+    restore_drill._run_rebuild(
+        "postgresql://mb_app:p@127.0.0.1:15432/memory_bank_drill_1_src",
+        "memory_bank_chunks_drill_1_base",
+    )
+    command, env, timeout = calls[0]
+    assert command[1:] == ["scripts/rebuild.py", "--only", "index"]
+    assert env == {
+        "DATABASE_URL": "postgresql://mb_app:p@127.0.0.1:15432/memory_bank_drill_1_src",
+        "MILVUS_COLLECTION": "memory_bank_chunks_drill_1_base",
+    }
+    assert timeout == 900
+
+    monkeypatch.setattr(
+        restore_drill,
+        "_run_subprocess",
+        lambda *a, **k: SimpleNamespace(returncode=1, stdout="out", stderr="boom"),
+    )
+    with pytest.raises(restore_drill.DrillError):
+        restore_drill._run_rebuild("postgresql://u:p@h/d", "c")
+
+
+def test_evaluate_passed_requires_every_condition():
+    kwargs = {
+        "milestone_checks": {
+            "counts_equal": True,
+            "alembic_head_equal": True,
+            "chunks_milvus_equal_pg": True,
+            "facts_milvus_equal_active": True,
+            "facts_only_active_subset": True,
+        },
+        "eval_diff": [],
+        "regressions": {"fact_81": {"passed": True}},
+        "formal_unchanged": True,
+        "cleanup_ok": True,
+        "formal_eval_or_drill_sessions": 0,
+    }
+    assert restore_drill.evaluate_passed(**kwargs) is True
+    assert restore_drill.evaluate_passed(**{**kwargs, "eval_diff": ["x"]}) is False
+    assert (
+        restore_drill.evaluate_passed(
+            **{**kwargs, "regressions": {"fact_81": {"passed": False}}}
+        )
+        is False
+    )
+    assert (
+        restore_drill.evaluate_passed(**{**kwargs, "formal_unchanged": False}) is False
+    )
+    assert restore_drill.evaluate_passed(**{**kwargs, "cleanup_ok": False}) is False
+    assert (
+        restore_drill.evaluate_passed(**{**kwargs, "formal_eval_or_drill_sessions": 1})
+        is False
+    )
+    for key in kwargs["milestone_checks"]:
+        checks = {**kwargs["milestone_checks"], key: False}
+        assert (
+            restore_drill.evaluate_passed(**{**kwargs, "milestone_checks": checks})
+            is False
+        )
+
+
+def test_cleanup_failures_lists_only_errors():
+    assert restore_drill.cleanup_failures({}) == {}
+    assert restore_drill.cleanup_failures(
+        {"collection:a": "dropped", "db:b": "kept", "db:c": "error:DrillError"}
+    ) == {"db:c": "error:DrillError"}
+
+
+def test_run_restore_drill_exception_path_still_cleans_and_reports(
+    monkeypatch, tmp_path, capsys
+):
+    import asyncio
+
+    from app import config as app_config
+
+    snapshot = {
+        "counts": {"persona": 1},
+        "live_collection_entities": 0,
+        "eval_or_drill_sessions": 0,
+    }
+    cfg = SimpleNamespace(
+        database_url="postgresql+psycopg://mb_app:p@127.0.0.1:15432/memory_bank",
+        milvus_collection="memory_bank_chunks",
+        backup_dir=str(tmp_path),
+    )
+    monkeypatch.setattr(app_config, "get_settings", lambda: cfg)
+    monkeypatch.setattr(restore_drill, "_snapshot_formal", lambda _cfg: snapshot)
+    monkeypatch.setattr(
+        restore_drill.backup_module, "_resolve_backup_dir", lambda _d: tmp_path
+    )
+    monkeypatch.setattr(restore_drill.eval_metrics, "EVAL_RESULTS_DIR", tmp_path)
+    created: list[str] = []
+    dropped: list[str] = []
+
+    def fake_create(_cfg, name):
+        created.append(name)
+
+    monkeypatch.setattr(restore_drill, "_create_database", fake_create)
+    monkeypatch.setattr(
+        restore_drill, "_drop_database", lambda _cfg, name, **kw: dropped.append(name)
+    )
+
+    def fail_alembic(_url):
+        raise restore_drill.DrillError("alembic boom")
+
+    monkeypatch.setattr(restore_drill, "_run_alembic_upgrade", fail_alembic)
+    with pytest.raises(restore_drill.DrillError, match="alembic boom"):
+        asyncio.run(restore_drill.run_restore_drill())
+    assert len(created) == 1
+    assert dropped == created
+    err = capsys.readouterr().err
+    assert "异常路径清理结果" in err
+    assert created[0] in err
