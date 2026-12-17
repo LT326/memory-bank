@@ -577,3 +577,19 @@ passed=True
   - 变红演练 `50040450193`（draft PR #1，分支 `ci-red-probe`@`a2c4da1`，在 `backend/app/__init__.py` 加未使用 `import os`；本地 `ruff check` 报 `F401` 退出 1）→ **failure**：backend job conclusion=failure，唯一失败步骤 `Ruff check`（`Process completed with exit code 1`）。演练后已关闭 PR #1 并删除 `ci-red-probe` 远端/本地分支，GitHub 分支仅剩 `main`；main 最新绿跑保持 `50040212576`
 - 结论：T7.2 验收命令与期望输出全部满足；V13 关闭、V81 已裁决并落盘。
 - 独立审计加固（`220e7f2`，非阻塞建议）：job 级 `env.MYPY_VERSION: "1.18.2"` 统一三处版本引用；advisory 步骤在退出码 1 时追加校验 `mypy.log` 含 `Found N errors` 或 `Success: no issues found`，避免 `uv run --with` 自身失败（实测 exit 1）被误当类型错误放行。加固后 run `50041825689`（main@`220e7f2`）→ **success**，backend 32s 全绿。
+
+## §T7.3 security CI job（T7.3）
+
+- 时间：2026-12-17；产出：`.github/workflows/ci.yml` 新增 `security` job
+- 提交：`824a536` 新增 security job；`575430a` 修复 gitleaks 解压后同路径 install 失败；文档证据见本提交
+- 固定版本：gitleaks `8.30.1`（官方 `gitleaks_8.30.1_linux_x64.tar.gz`，SHA256 `551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb`，解压到 `$RUNNER_TEMP` 并加入 `GITHUB_PATH`）；bandit `1.9.4`；pip-audit `2.10.1`（均 `uv run --frozen --with ...` 临时安装，不污染 `uv.lock`）
+- gitleaks：`fetch-depth: 0` 全历史；`gitleaks git --redact --verbose --log-opts="--all"`；无 allowlist（本机 v8.30.1 与 CI 均 0 泄漏）
+- bandit：本地 `bandit -r app -ll` → Low 4 / Medium 7 / High 0；`bandit -r scripts -ll` → Low 19 / Medium 12 / High 0；Medium 全为 `B608:hardcoded_sql_expressions`。逐条审阅 `app/main.py:631/648/657/818`、`app/memory/jobs.py:352/397/430`、`scripts/backup.py:306/308/311/316/320`、`scripts/rebuild.py:83/183`、`scripts/restore_drill.py:290/471/747`、`scripts/smoke_test.py:4360/4634`：均为静态列名/表名/where 片段插值，用户值全部走 psycopg `%s` 参数绑定，属误报；故门禁用 `bandit -r app scripts -ll -s B608`（跳过项仅 B608，无 `# nosec`），本地与 CI 均 rc=0、0 issues（Low 23 不计入门禁）
+- pip-audit：
+  - 审计对象：`uv export --frozen --no-hashes --no-emit-project --all-groups -o "$RUNNER_TEMP/requirements-audit.txt"`（50 个 pinned 依赖，含 dev、不含项目自身）；命令 `pip-audit -r <file> --no-deps --disable-pip --vulnerability-service osv`
+  - 首次本地实测 **rc=1**：`Found 4 known vulnerabilities in 1 package` — `orjson 3.13.0`：`PYSEC-2026-4403`（别名 `CVE-2026-111182`/`GHSA-8w9h-qcf8-jg86`，loads hash collisions）、`PYSEC-2026-4404`（`CVE-2026-111186`/`GHSA-gxwc-9pfr-x84p`，dumps heap buffer overflow）、`PYSEC-2026-4405`（`CVE-2026-111189`/`GHSA-xx49-6mph-j9xm`，loads use-after-free）、`PYSEC-2026-4406`（`CVE-2026-120506`/`GHSA-x24x-6cph-g679`，dumps heap buffer overflow）；4 项 `fix_versions` 均空；`orjson` 是 `pymilvus 2.6.18` 的直接传递依赖；GitHub releases 最新仍为 `3.13.0`（2026-10-07）。按卡片停下登记 §C V82
+  - 用户裁决（2026-12-17）：选 (a) **显式忽略并记录**——workflow 中逐条 `--ignore-vuln PYSEC-2026-4403/4404/4405/4406` 并注释风险接受理由（本地 Milvus、数据自产、待上游修复后移除复核），不改冻结的 pymilvus 2.6 线、不静默忽略；本地复跑 rc=0：`No known vulnerabilities found, 4 ignored`
+- CI 运行：
+  - 首跑 `50076263562`（main@`824a536`）：backend 27s 全绿，security 4s **failure**——`Install gitleaks` 步 `install: 'gitleaks' and '/home/runner/work/_temp/gitleaks' are the same file`（解压后已同目录再 install）；修复 `575430a`（改为 `chmod +x gitleaks`、移除 install）
+  - 绿跑 `50076511279`（main@`575430a`）→ **success**：backend 33s 全绿；security 22s 全绿，日志：gitleaks `113 commits scanned`、`no leaks found`；bandit `1.9.4`、`Code scanned: Total lines of code: 14192`、`Low: 23 / Medium: 0 / High: 0`；pip-audit `2.10.1`、`No known vulnerabilities found, 4 ignored`
+- 结论：T7.3 验收命令与期望输出满足；V82 已裁决并落盘（含 orjson 风险接受记录）。
