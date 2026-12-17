@@ -4,10 +4,10 @@
   uv run python scripts/rebuild.py [--from-turn N] [--only facts|summary|index]
 
 - `--only index`：按 PG 原文重建 chunks（先按 turn 删 Milvus 旧 chunk 再 upsert）并重灌
-  active facts；把 stale 标记清零（T3.11 验收口径）。
-- `--only facts`：对 turn 范围重新抽取 + 消解 facts，并重灌 active fact 索引。
-- `--only summary`：对已有最新 summary/reflection 强制原文重算，生成新版本。
-- 不传 `--only`：facts → summary/reflection → Milvus 索引全量重跑。
+  active facts；不改 stale 标记。
+- `--only facts`：仅重灌 active facts 的 Milvus 索引（不清 chunks、不重放 LLM 抽取/消解）。
+- `--only summary`：对已有最新 summary/reflection 强制原文重算，生成新版本并清旧 stale。
+- 不传 `--only`：summary/reflection 重算 + chunks 与 active facts 索引全量重建。
 - `--from-turn N` 按全局 `turns.id >= N` 限定重建范围（facts/summary 也作用于该范围
   涉及的会话；index 的 facts 仍按全库 active 重灌以保证一致）。
 """

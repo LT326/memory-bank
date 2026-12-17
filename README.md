@@ -8,9 +8,9 @@
 
 - **短期记忆**：8 轮窗口 + 滚动摘要（每 4 轮触发、上限 400 token、溢出 5 次后全量重摘；stale 时强制从原文重算）。
 - **长期记忆（原子事实档案）**：`facts` 表以 `(subject, predicate, object)` 结构化存储，active 行有部分唯一索引；`single / multi / set` cardinality 规则 + LLM 裁决完成更新与冲突消解；旧事实软删除（`superseded` / `retracted`），可回答「你以前不是……吗」；每条事实带证据轮。
-- **情景记忆**：Milvus v2.6.27 中 chunk 与 fact 共用 `pk` 空间；双 BM25 字段（`chinese` 分词 + `text_raw` standard analyzer 承载订单号/冷门英文名）+ 1024 维 dense（COSINE）；三路加权 RRF → 余弦下限门槛（`0.34`）→ 时间有界乘性加分（`α=0.4`）→ 按 `kind` 分路配额（fact 每路 top-3）→ top-5。
+- **情景记忆**：Milvus v2.6.27 中 chunk 与 fact 共用 `pk` 空间；双 BM25 字段（`chinese` 分词 + `text_raw` standard analyzer 承载订单号/冷门英文名）+ 1024 维 dense（COSINE）；三路分路召回（每路按 `kind` 配额：chunk 候选 + fact 每路 top-3）→ 加权 RRF → 余弦下限门槛（`0.34`）→ 时间有界乘性加分（`α=0.4`）→ top-5。
 - **原文不复活被否认的旧事实**：软删除后，召回的旧原文 chunk 会实时反查 facts 并带上「⚠️ 该轮部分信息已被用户后续否认/更新」标注；摘要与反思画像通过 `stale` 标记 + 重算入队保证旧内容不复活。
-- **记忆反思画像**：每 10 轮基于全量原文生成/更新画像版本，支持 stale 重算与历史版本查看。
+- **记忆反思画像**：每 10 轮触发一次（增量 = 上一版画像 + 新原文；每 5 版或上一版 stale 时从全量原文重算），保留历史版本供查看。
 - **Prompt 组装**：七段式 system + 第 7.5 段 `latest_reminder`（注入当前日期，让模型理解「昨天 / 上周」）；冲突优先级写死 **档案 > 检索原文 > 摘要**。
 - **实时与可视化**：`/api/chat` POST SSE 逐字流式（`reasoning_content` 折叠为「思考中… / 已思考 X.X 秒」）；`/api/memory/events` SSE 推送 `memory_updated`；右侧面板五个 Tab（用户档案、短期记忆、情景检索、反思画像、人设设置）由事件驱动刷新。
 - **记忆流水线**：turn 级 stage（`embed → extract → resolve → fact_index`）幂等 + 心跳 + 重放；`memory_jobs` 双重部分唯一索引防重复入队；失败/部分失败可在面板一键重试。
@@ -147,7 +147,7 @@ curl http://127.0.0.1:8000/api/health
 - 语料全部为人工模板合成的中文对话（**不含任何真实聊天**），位于 `eval/corpus/dialogues.jsonl`；标注位于 `eval/labels/facts.jsonl`、`eval/labels/queries.jsonl`。
 - dev：12 段对话共 111 轮、43 条检索查询；held-out：1 段对话 6 轮、10 条查询，**不参与任何调参，仅报数**。
 - 抽取/消解/检索/摘要/反思均走真实链路（真 PostgreSQL + 真 Milvus + 真 DeepSeek + 真百炼）；评测会话使用 `__eval__:*` 前缀并在 `finally` 清理、断言残留 0，不触碰既有数据与原 persona。
-- 参数标定只使用 dev 切分（`--calibrate --split dev`）；所有最终运行日期均为 **2026-12-17**，原始 JSON 保存在本机 `data/eval/<run_id>-<split>.json`（`data/` 被忽略，未入库；摘要与完整明细见 [docs/spike-results.md](docs/spike-results.md)）。
+- 参数标定只使用 dev 切分（`--calibrate --split dev`）；所有最终运行日期均为 **2026-12-17**，原始 JSON 保存在本机 `data/eval/<run_id>-<split>.json`（标定运行为 `<run_id>-calibrate-<split>.json`；`data/` 被忽略，未入库；摘要与完整明细见 [docs/spike-results.md](docs/spike-results.md)）。
 - 项目按设计 v1.7 从零实现，未经历 v1.4→v1.5 打分改动，因此没有那组历史前后对比数据，不伪造对比表。
 - 抽取相关指标使用 `temperature=0` 非思考辅助调用；LLM 抽取存在轻微随机波动，回归与死代码结论在多次复跑中稳定。
 
@@ -167,28 +167,28 @@ curl http://127.0.0.1:8000/api/health
 
 | 指标 | 结果 | n | 运行 / 日期 / 时段 | 备注 |
 |---|---|---:|---|---|
-| 抽取 micro precision / recall | 1.000 / 0.991 | n_expected=107, n_actual=106 | `20261217-131950` / 2026-12-17 / 非计费 | tp=106, fp=0, fn=1 |
-| 抽取 macro precision / recall | 1.000 / 0.983 | n=12 对话 | `20261217-131950` / 2026-12-17 / 非计费 | 空-空对话按完美弃权 |
-| 误记率（负例被记 active） | 0.000 | 0/81 | `20261217-131950` / 2026-12-17 / 非计费 | 空预期轮 73 + 被否定/替代旧事实 8 |
-| 检索 profile 档 hit@1 / hit@k(5) | 0.346 / 0.731 | n=26 | `20261217-131950` / 2026-12-17 / 非计费 | 目标 fact 进入档案段比例 0.962 |
-| 检索 chunk 档 hit@1 / hit@k(5) | 0.765 / 1.000 | n=17 | `20261217-131950` / 2026-12-17 / 非计费 | 目标轮 chunk 命中 |
-| no-profile `full` retrieval_any hit@1 / hit@k(5) | 0.884 / 1.000 | n=43 | `20261217-131950` / 2026-12-17 / 非计费 | 验收 1、3 均 3/3 命中且 rank=1 |
-| no-profile `pinned-only` retrieval_any hit@1 / hit@k(5) | 0.884 / 1.000 | n=43 | `20261217-131950` / 2026-12-17 / 非计费 | `pinned-only` profile hit@1 / hit@k = 0.077 / 0.154（n=26） |
-| V40：无 dense 命中却进 top-5 占比 | 0.011 | 2/186 | `20261217-131950` / 2026-12-17 / 非计费 | 标定前 0/215 |
-| V42：时间表达式规则命中率 | 0.800 | 4/5 | `20261217-131950` / 2026-12-17 / 非计费 | 1 条复杂表达走 LLM 改写 |
-| V43：订单号两种写法最终 top-k hit@1 | 通过 | n=3 订单号查询（另 1 条冷门英文名） | `20261217-131950` / 2026-12-17 / 非计费 | `SKU-20261208-A7` / `SKU20261208A7` / `d08_id_content` 均 hit@1；`Balatro` rank=1 |
-| 7 条回归断言 | 7/7 PASS | — | `20261217-131950` / 2026-12-17 / 非计费 | 软删除标注、stale、时间、mid-rank、fact_81、chunk 配额、标识符 |
+| 抽取 micro precision / recall | 1.000 / 0.991 | n_expected=107, n_actual=106 | `20261217-131950` / 2026-12-17 / 未记录（未纳入成本核算） | tp=106, fp=0, fn=1 |
+| 抽取 macro precision / recall | 1.000 / 0.983 | n=12 对话 | `20261217-131950` / 2026-12-17 / 未记录（未纳入成本核算） | 空-空对话按完美弃权 |
+| 误记率（负例被记 active） | 0.000 | 0/81 | `20261217-131950` / 2026-12-17 / 未记录（未纳入成本核算） | 空预期轮 73 + 被否定/替代旧事实 8 |
+| 检索 profile 档 hit@1 / hit@k(5) | 0.346 / 0.731 | n=26 | `20261217-131950` / 2026-12-17 / 未记录（未纳入成本核算） | 目标 fact 进入档案段比例 0.962 |
+| 检索 chunk 档 hit@1 / hit@k(5) | 0.765 / 1.000 | n=17 | `20261217-131950` / 2026-12-17 / 未记录（未纳入成本核算） | 目标轮 chunk 命中 |
+| no-profile `full` retrieval_any hit@1 / hit@k(5) | 0.884 / 1.000 | n=43 | `20261217-131950` / 2026-12-17 / 未记录（未纳入成本核算） | 验收 1、3 均 3/3 命中且 rank=1 |
+| no-profile `pinned-only` retrieval_any hit@1 / hit@k(5) | 0.884 / 1.000 | n=43 | `20261217-131950` / 2026-12-17 / 未记录（未纳入成本核算） | `pinned-only` profile hit@1 / hit@k = 0.077 / 0.154（n=26） |
+| V40：无 dense 命中却进 top-5 占比 | 0.011 | 2/186 | `20261217-131950` / 2026-12-17 / 未记录（未纳入成本核算） | 标定前 0/215 |
+| V42：时间表达式规则命中率 | 0.800 | 4/5 | `20261217-131950` / 2026-12-17 / 未记录（未纳入成本核算） | 1 条复杂表达走 LLM 改写 |
+| V43：订单号两种写法最终 top-k hit@1 | 通过 | n=3 订单号查询（另 1 条冷门英文名） | `20261217-131950` / 2026-12-17 / 未记录（未纳入成本核算） | `SKU-20261208-A7` / `SKU20261208A7` / `d08_id_content` 均 hit@1；`Balatro` rank=1 |
+| 7 条回归断言 | 7/7 PASS | — | `20261217-131950` / 2026-12-17 / 未记录（未纳入成本核算） | 软删除标注、stale、时间、mid-rank、fact_81、chunk 配额、标识符 |
 
 ### Held-out 报数（`20261217-132454`，不参与调参）
 
 | 指标 | 结果 | n | 运行 / 日期 / 时段 | 备注 |
 |---|---|---:|---|---|
-| 抽取 micro precision / recall | 1.000 / 1.000 | n_expected=5, n_actual=5 | `20261217-132454` / 2026-12-17 / 非计费 | 仅报数 |
-| 误记率 | 0.000 | 0/3 | `20261217-132454` / 2026-12-17 / 非计费 | 仅报数 |
-| 检索 profile 档 hit@1 / hit@k(5) | 0.167 / 1.000 | n=6 | `20261217-132454` / 2026-12-17 / 非计费 | LLM 抽取有轻微波动（另次运行 `20261217-132348` 出现 fp=1、profile hit@k=0.833） |
-| 检索 chunk 档 hit@1 / hit@k(5) | 0.750 / 1.000 | n=4 | `20261217-132454` / 2026-12-17 / 非计费 | 仅报数 |
-| no-profile `full` / `pinned-only` retrieval_any hit@1 / hit@k(5) | 0.800 / 1.000 | n=10 查询 | `20261217-132454` / 2026-12-17 / 非计费 | 仅报数，不参与拟合 |
-| V40 dense=miss 进 top-5 | 0.000 | 0/34 | `20261217-132454` / 2026-12-17 / 非计费 | V42 1/1 |
+| 抽取 micro precision / recall | 1.000 / 1.000 | n_expected=5, n_actual=5 | `20261217-132454` / 2026-12-17 / 未记录（未纳入成本核算） | 仅报数 |
+| 误记率 | 0.000 | 0/3 | `20261217-132454` / 2026-12-17 / 未记录（未纳入成本核算） | 仅报数 |
+| 检索 profile 档 hit@1 / hit@k(5) | 0.167 / 1.000 | n=6 | `20261217-132454` / 2026-12-17 / 未记录（未纳入成本核算） | LLM 抽取有轻微波动（另次运行 `20261217-132348` 出现 fp=1、profile hit@k=0.833） |
+| 检索 chunk 档 hit@1 / hit@k(5) | 0.750 / 1.000 | n=4 | `20261217-132454` / 2026-12-17 / 未记录（未纳入成本核算） | 仅报数 |
+| no-profile `full` / `pinned-only` retrieval_any hit@1 / hit@k(5) | 0.800 / 1.000 | n=10 查询 | `20261217-132454` / 2026-12-17 / 未记录（未纳入成本核算） | 仅报数，不参与拟合 |
+| V40 dense=miss 进 top-5 | 0.000 | 0/34 | `20261217-132454` / 2026-12-17 / 未记录（未纳入成本核算） | V42 1/1 |
 
 ### 死代码开/关差异比例（dev `20261217-131950`，8/8 均 > 0）
 
@@ -220,10 +220,10 @@ curl http://127.0.0.1:8000/api/health
 
 | 检查 | 结果 | 明细（含样本量） | 运行 / 日期 / 时段 |
 |---|---|---|---|
-| 备份 dump 可恢复 | PASS | dump 38,825 bytes；临时库 `pg_restore` 后各表行数与备份前一致：sessions 12 / turns 111 / messages 222 / chunks 111 / facts 113 / summaries 2 / reflections 2 / persona 1；`alembic_version=0007` | `20261217-170025` / 2026-12-17 / 非计费 |
-| Milvus 从 PG 重建 | PASS | 临时 collection 重建 chunks 111 + active facts 105 = 216 实体，与临时库一致 | `20261217-170025` / 2026-12-17 / 非计费 |
-| 恢复后 eval 一致 | PASS | 基线 vs 恢复后确定性 eval 逐字段 diff=0（两份 JSON 逐字节相同，182,263 bytes），7 条回归全 PASS | `20261217-170025` / 2026-12-17 / 非计费 |
-| 隔离与零改动 | PASS | 临时库 `memory_bank_drill_*` 与临时 collection 全部清理（4 项 dropped）；正式库与正式 collection 前后快照相等 | `20261217-170025` / 2026-12-17 / 非计费 |
+| 备份 dump 可恢复 | PASS | dump 38,825 bytes；临时库 `pg_restore` 后各表行数与备份前一致：sessions 12 / turns 111 / messages 222 / chunks 111 / facts 113 / summaries 2 / reflections 2 / persona 1；`alembic_version=0007` | `20261217-170025` / 2026-12-17 / 未记录（未纳入成本核算） |
+| Milvus 从 PG 重建 | PASS | 临时 collection 重建 chunks 111 + active facts 105 = 216 实体，与临时库一致 | `20261217-170025` / 2026-12-17 / 未记录（未纳入成本核算） |
+| 恢复后 eval 一致 | PASS | 基线 vs 恢复后确定性 eval 逐字段 diff=0（两份 JSON 逐字节相同，182,263 bytes），7 条回归全 PASS | `20261217-170025` / 2026-12-17 / 未记录（未纳入成本核算） |
+| 隔离与零改动 | PASS | 临时库 `memory_bank_drill_*` 与临时 collection 全部清理（4 项 dropped）；正式库与正式 collection 前后快照相等 | `20261217-170025` / 2026-12-17 / 未记录（未纳入成本核算） |
 
 > 恢复演练默认在临时源库灌入 T6.1 dev 合成语料与标注的确定性夹具（无 LLM、仅查询向量化调用 embedding），再导出 dump 并回放到临时目标库，因此可逐字段/逐字节比对；它也支持 `--dump <path>` 回放已有正式备份。详见 `docs/spike-results.md` §T6.6。
 
@@ -282,7 +282,7 @@ cd backend && uv run python scripts/backup.py --trigger manual --dry-run
 cd backend && uv run python scripts/restore_drill.py
 cd backend && uv run python scripts/restore_drill.py --dump ../data/backups/memory-bank-<时间戳>.dump
 
-# 重建派生视图；--only index 只重切 chunk 与重灌 active facts 索引，--only facts 只重灌 facts 索引
+# 重建派生视图；--only index 只重切 chunk 与重灌 active facts 索引（不清 stale），--only facts 只重灌 active facts 索引（不重跑 LLM 抽取/消解），--only summary 重算摘要/反思
 cd backend && uv run python scripts/rebuild.py --only index
 
 # 评测：语料/标注校验（不需要服务）；完整评测与标定（需空库/空 collection + 真 Key，结束后清理）
