@@ -100,7 +100,7 @@ async def _run_startup_backup(cfg: Settings) -> None:
         logger.warning("startup backup failed: %s", type(exc).__name__)
 
 
-#创建 FastAPI 应用对象
+# 创建 FastAPI 应用对象
 app = FastAPI(title="Memory Bank", lifespan=lifespan)
 
 
