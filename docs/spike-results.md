@@ -594,3 +594,16 @@ passed=True
   - 绿跑 `50076511279`（main@`575430a`）→ **success**：backend 33s 全绿；security 22s 全绿，日志：gitleaks `113 commits scanned`、`no leaks found`；bandit `1.9.4`、`Code scanned: Total lines of code: 14192`、`Low: 23 / Medium: 0 / High: 0`；pip-audit `2.10.1`、`No known vulnerabilities found, 4 ignored`
 - 结论：T7.3 验收命令与期望输出满足；V82 已裁决并落盘（含 orjson 风险接受记录）。
 - 审计收尾（非阻塞建议，已合并入下一次提交）：gitleaks 解压目录改为 `$RUNNER_TEMP/bin` 且只将该子目录加入 `GITHUB_PATH`；workflow 注释补齐"本地 Milvus、数据自产"风险理由；V82 追加 B608 后续项与 win32 环境标记说明。另记：`gitleaks` 日志显示 `113 commits scanned` 而仓库有 114 个提交，差 1 为纯重命名/无内容 diff 的 `bc63871`（gitleaks 只统计有内容变更的提交），非漏扫。
+
+## §T7.4 frontend CI job（T7.4）
+
+- 时间：2026-12-17；产出：`.github/workflows/ci.yml` 新增 `frontend` job；提交 `edd9fb5`（文档证据见本提交）
+- 固定版本（V13 / V83）：`actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce`（v7.2.0）；`actions/checkout` 复用 v7.0.1 pin；Node 版本由 `node-version-file: frontend/.nvmrc`（内容 `22`）解析；`cache: npm`、`cache-dependency-path: frontend/package-lock.json`；`working-directory: frontend`、`timeout-minutes: 10`；无 Secret，不调用 `scripts/smoke.mjs`
+- 步骤：`npm ci` → `npm run typecheck`（`vue-tsc --noEmit`）→ `npm run test`（vitest，全 mock）→ `npm run build`（`vue-tsc --noEmit && vite build`）
+- 本地验收（Node v24.15.0 / npm 11.16.0；工作目录 `frontend`）：
+  - `npm ci` → `added 98 packages, and audited 99 packages`；`5 moderate severity vulnerabilities`（npm audit 提示，未纳入本卡门禁，记为已知边界）
+  - `npm run typecheck` → 退出码 0（无输出）
+  - `npm run test` → `Test Files 12 passed (12)`、`Tests 118 passed (118)`、`Duration 1.65s`
+  - `npm run build` → `✓ 44 modules transformed`、`dist/index.html 0.69 kB`、`dist/assets/index-BXuzPDA3.css 15.79 kB (gzip 3.29 kB)`、`dist/assets/index-DxLqs3Nx.js 115.47 kB (gzip 40.30 kB)`、`✓ built in 285ms`
+- CI 绿跑 `50078940675`（main@`edd9fb5`）→ **success**（https://github.com/LT326/memory-bank/actions/runs/50078940675）：backend 33s、security 28s、frontend 19s 全绿；frontend 关键日志：`Found in cache @ /opt/hostedtoolcache/node/22.23.5/x64`、`node: v22.23.5`、`added 98 packages, and audited 99 packages in 3s`、typecheck 通过、`Test Files 12 passed (12)`、`Tests 118 passed (118)`、`Duration 3.15s`、build 产物与本地一致（`built in 255ms`）
+- 结论：T7.4 验收命令与期望输出全部满足；V83 已裁决并回填，V13 补充 setup-node pin。
