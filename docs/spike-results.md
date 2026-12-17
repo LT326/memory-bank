@@ -608,3 +608,16 @@ passed=True
 - CI 绿跑 `50078940675`（main@`edd9fb5`）→ **success**（https://github.com/LT326/memory-bank/actions/runs/50078940675）：backend 33s、security 28s、frontend 19s 全绿；frontend 关键日志：`Found in cache @ /opt/hostedtoolcache/node/22.23.5/x64`、`node: v22.23.5`、`added 98 packages, and audited 99 packages in 3s`、typecheck 通过、`Test Files 12 passed (12)`、`Tests 118 passed (118)`、`Duration 3.15s`、build 产物与本地一致（`built in 255ms`）
 - 结论：T7.4 验收命令与期望输出全部满足；V83 已裁决并回填，V13 补充 setup-node pin。
 - 审计备注（非阻塞）：本地验收使用系统 Node v24.15.0 / npm 11.16.0，CI 门禁运行时为 Node 22.23.5 / npm 10.9.9（Node 22 路径已由 CI run 覆盖）；日志 `Found in cache @ /opt/hostedtoolcache/node/22.23.5/x64` 是 setup-node 命中 runner 预装 toolcache，不是 npm 缓存命中（首次运行 `npm cache is not found` 属正常）；`npm run typecheck` 与 `npm run build` 内的 `vue-tsc --noEmit` 重复执行约 2s，按卡片要求保留。
+
+## §T7.5 README（T7.5）
+
+- 时间：2026-12-17；产出：根目录 `README.md`（350 行，中文）
+- 提交：`08281fe docs: add README with deployment guide, eval results and CI badge`；文档证据（V84 回填 + 本节）见后续提交
+- 内容核对：部署步骤按仓库实际入口核对（`docker compose up -d` → `cd backend && uv sync --frozen` → `init_milvus.py` → `init_pg_role.py` → `alembic upgrade head` → `uv run python -m app.main`；前端 `npm ci && npm run dev` 至 `127.0.0.1:5173`；preview `127.0.0.1:4173`；V64 生产形态写为静态托管 `dist` + `/api` 反代、后端不 CORS 不托管 dist）；端口/版本/脚本参数（backup `--trigger/--dry-run`、rebuild `--only`、restore_drill `--dump`、metrics `--validate/--run/--calibrate/--split`、soak `--turns/--kill-at`、smoke 探针名）均与源码/配置一致
+- 评测表数据来源：`docs/spike-results.md` 最终运行（均 2026-12-17）——`20261217-131610`（S7：相关 n=70 min .3416/median .6644/max .8411；不相关 n=401 min .1263/median .3613/max .8970；dense_miss 7；floor=0.34 balanced acc .7219；α 网格 0.3/0.4/0.5 时间 hit@1 1.000 n=5 → 保持 0.4）、`20261217-131950`（dev：micro P=1.000/R=0.991 n=107/106；macro 1.000/0.983 n=12；误记 0/81；profile .346/.731 n=26，chunk .765/1.000 n=17；full/pinned-only retrieval_any .884/1.000 n=43；V40 2/186=.011；V42 4/5=.800；V43 hit@1；7 回归 PASS；死代码 8/8）、`20261217-132454`（held-out 仅报数：抽取 n=5 P/R 1.000；误记 0/3；profile .167/1.000 n=6；chunk .750/1.000 n=4；full/pinned-only .800/1.000 n=10；V40 0/34；V42 1/1；注明另次运行波动）、`20261217-143451`（soak：peak 865≤1187，R10/R30/R60=223/391/654，growth 1.143/1.177；kill@30 恢复 5.97s；14 版摘要 actual completion max 214、diag 297、bigram max .878；验收 1–5 PASS；203 调用 prompt 94,875/completion 6,681；¥0.2205 全高峰，按 V75 假设价 2.0/8.0/0.5、日期 2026-12-17、闲时 00:30–08:30 五折、非官方账单）、`20261217-170025`（恢复演练：dump 38,825 bytes；12/111/222/111/113/2/2/1；alembic 0007；chunks 111/111、active facts 105/105、Milvus 216；eval diff 0 两份 182,263 bytes 逐字节相同；7 回归 PASS；4 资源 dropped；正式零改动）；明确合成语料、held-out 不参与拟合、无 v1.4→v1.5 历史对比（项目从 v1.7 起建，不伪造）
+- 卫生与链接检查：
+  - `grep -nE 'E:\|C:\|/home/|sk-[A-Za-z0-9_-]{16,}' README.md` → 无命中（NONE）
+  - 本地链接 `搭建方案.md`、`docs/开发文档.md`、`docs/spike-results.md`、`.github/workflows/ci.yml` 全部存在
+  - `gh api repos/LT326/memory-bank/actions/workflows/ci.yml` → `{"name":"CI","state":"active"}`；`curl -sIL .../badge.svg` → `HTTP/1.1 200 OK`
+- CI：README 提交 `08281fe` 的 run `50080824218` → **success**，backend / security / frontend 三 job 全绿（https://github.com/LT326/memory-bank/actions/runs/50080824218）；security 全历史扫描 README 后仍 0 泄漏
+- 已知边界已写入 README：LLM 波动、合成集规模、V42 时间解析边界、V29/V34①、CI 不做 PG service/docker-build、mypy advisory、npm audit 5 moderate 未纳入门禁、orjson 4 PYSEC 显式忽略待上游修复、单用户本机无鉴权形态
