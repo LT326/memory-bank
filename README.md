@@ -267,7 +267,7 @@ cd backend && uv run python scripts/smoke_bm25.py
 |---|---|
 | `backend` | `uv sync --frozen` → `ruff check .` → `ruff format --check .` → mypy（`mypy app`，advisory：类型错误仅报告不阻断，工具缺失/运行失败会失败）→ `pytest -q`（全 mock） |
 | `security` | gitleaks `fetch-depth: 0` 全历史扫描（固定版本 + SHA256 校验）→ bandit（`app` + `scripts`，medium+，审阅后跳过静态 SQL 误报 B608）→ pip-audit（审计 `uv.lock` 导出的 50 个 pinned 依赖，OSV；当前显式忽略 4 个上游无修复版本的 orjson PYSEC，待上游修复后移除） |
-| `frontend` | `actions/setup-node` + `.nvmrc`（Node 22）→ `npm ci` → `npm run typecheck` → `npm run test`（Vitest）→ `npm run build` |
+| `frontend` | `actions/setup-node` + `.nvmrc`（Node 22）→ `npm ci` → `npm audit --audit-level=high` → `npm run typecheck` → `npm run test`（Vitest）→ `npm run build` |
 
 actions 与 uv 版本均已精确 pin（commit SHA 或精确版本号）。CI 徽章位于本 README 顶部。
 
@@ -338,13 +338,14 @@ cd backend && uv run python ../eval/soak.py --turns 60 --kill-at 30
 
 - **LLM 波动**：抽取/摘要/反思走真实模型，temperature=0 仍可能有轻微抖动（见 held-out 两次运行差异）；回归断言与死代码结论稳定。
 - **合成评测集规模有限**：dev 12 对话 / 111 轮 / 43 查询、held-out 10 查询，指标带 n 解读，不代表开放域泛化。
-- **时间表达式解析**：确定性规则覆盖有限词表；不在词表的变体交给 LLM 改写兜底，子串匹配存在已知边界（`docs/开发文档.md` §C V42）。
-- **stale 溯源单值**：`summaries` / `reflections` 的 `stale_reason` 当前只记录单个 fact id（V29）；chunk 侧暂无 `recall_count` 加固字段（V34①）。
-- **CI 范围**：不启动 PostgreSQL service、不做 docker-build（§13.2 可选进阶，一期不做）；mypy 只 advisory；`npm ci` 输出 5 个 moderate npm audit 提示尚未纳入门禁；security job 显式忽略 `orjson 3.13.0` 4 个上游无修复版本 PYSEC（`PYSEC-2026-4403/4404/4405/4406`，随 `pymilvus 2.6.18` 传递引入），待上游修复后移除。
+- **时间表达式解析**：确定性规则覆盖有限词表；不在词表的变体交给 LLM 改写兜底，子串匹配存在已知边界（`docs/开发文档.md` §C V42，已作为 v1.7 已知边界接受）。
+- **stale 溯源单值 / chunk 加固**：`summaries` / `reflections` 的 `stale_reason` 当前只记录单个 fact id（V29）；chunk 侧暂无 `recall_count` 加固字段（V34①）；两者已作为 v1.7 已知边界接受（防霸榜依靠门槛 + kind 配额）。
+- **CI 范围**：不启动 PostgreSQL service、不做 docker-build（§13.2 可选进阶，一期不做）；mypy 只 advisory；`npm ci` 输出 5 个 moderate npm audit 提示（均来自 devDependency `@vue/test-utils` 测试链，修复建议是降级旧版，不强制执行），前端 CI 使用 `npm audit --audit-level=high` 门禁（阻断 high/critical、容忍 moderate）；security job 显式忽略 `orjson 3.13.0` 4 个上游无修复版本 PYSEC（`PYSEC-2026-4403/4404/4405/4406`，随 `pymilvus 2.6.18` 传递引入），待上游修复后移除。
 - **单用户本机形态**：无登录鉴权、无多租户；如需公网部署请自行在前面加认证与反向代理/HTTPS，并评估备份加密与密钥托管。
 
 ## 文档索引
 
 - [搭建方案.md](搭建方案.md)：v1.7 冻结设计（三层记忆、检索、冲突消解、流水线、验收口径）。
+- [docs/架构与面试要点.md](docs/架构与面试要点.md)：项目架构详解、数据模型、设计取舍与面试问答。
 - [docs/开发文档.md](docs/开发文档.md)：Step 1–7 任务卡、验收命令与 §C 决策记录（V1–V84）。
 - [docs/spike-results.md](docs/spike-results.md)：各步骤真实验收输出、S1–S7 前置实验、评测/压测/备份/恢复演练证据。

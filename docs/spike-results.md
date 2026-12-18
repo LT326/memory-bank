@@ -622,3 +622,11 @@ passed=True
 - CI：README 提交 `08281fe` 的 run `50080824218` → **success**，backend / security / frontend 三 job 全绿（https://github.com/LT326/memory-bank/actions/runs/50080824218）；security 全历史扫描 README 后仍 0 泄漏
 - 已知边界已写入 README：LLM 波动、合成集规模、V42 时间解析边界、V29/V34①、CI 不做 PG service/docker-build、mypy advisory、npm audit 5 moderate 未纳入门禁、orjson 4 PYSEC 显式忽略待上游修复、单用户本机无鉴权形态
 - 审计收尾（非阻塞建议，已合并入下一次提交）：① `--only facts` 经核对实现/V53 确为「仅重灌 active facts 索引、不重放 LLM 抽取/消解」，README 原表述正确，但 `backend/scripts/rebuild.py` 顶部模块 docstring 与实现/V52/V53 矛盾（旧写"重新抽取+消解"/"index 清 stale"），已同步修正为与 `rebuild()` docstring 一致；README 运维命令注释补充「不清 stale / 不重跑 LLM / --only summary 重算摘要反思」；② dev / held-out / 恢复演练表的时段列「非计费」改为「未记录（未纳入成本核算）」；③ 反思画像更正为每 10 轮触发（增量=上一版画像+新原文；每 5 版或 stale 时全量原文重算）；④ 情景记忆顺序更正为「三路分路召回（每路按 kind 配额）→ 加权 RRF → 余弦门槛 → 时间加分 → top-5」，并补充标定 JSON 文件名 `-calibrate-` 中缀。
+
+## §结项整理（2026-12-17）
+
+- 用户指示：补一份详细介绍架构与项目的说明文档（README 类）；其余两项由主代理按专业判断处理。
+- 新增 `docs/架构与面试要点.md`（补齐 `搭建方案.md` §8 目录树）：项目定位与 5 条硬验收证据、总体架构与聊天/流水线时序、PostgreSQL 9 表与 Milvus schema、三层记忆（短期/事实档案/情景检索/反思/Prompt 组装）、幂等与事务边界、API/SSE/前端、评测与压测/备份恢复、CI 工程化、关键取舍与踩坑、面试高频问答、代码阅读路线、已知边界；根 README 文档索引已加入链接。无密钥/本机绝对路径，链接均为仓库内相对路径。
+- §C 取舍项正式收口（依据用户授权按专业判断）：**V29** 接受为 v1.7 已知边界（`stale_reason` 单值，多事实先后触发时保留最后一条 fact id；`stale=true` 与重算机制不受影响）；**V34①** 接受为 v1.7 已知边界（chunk 侧不新增 `last_recalled_at`/`recall_count` 列，防霸榜由 `COSINE_FLOOR` + kind 配额 + top-k 承担）；**V42** 接受为 v1.7 已知边界（保留保守规则解析 + LLM 兜底，不引入分词/新依赖；dev 4/5、held-out 1/1）。
+- npm audit 处置：本地 `npm audit --json` 显示 5 moderate（0 high / 0 critical）全部来自 devDependency `@vue/test-utils@2.6.0` 的测试链（`js-beautify` → `editorconfig` / `glob` / `minimatch`），`fixAvailable` 是把 `@vue/test-utils` 降到 `2.4.11`（semver-major 旧版本），不强制执行、不引入 breaking 降级；前端 CI 增加 `npm audit --audit-level=high` 门禁（本地实测 rc=0，只放行 moderate、阻断 high/critical），README 与 §C V83 已同步。
+- 可选进阶维持设计口径：CI 启动 PostgreSQL service、docker-build job、semgrep 一期不做；orjson `PYSEC-2026-4403/4404/4405/4406` 维持显式 `--ignore-vuln`，待上游发布修复版本后升级并移除忽略项。
